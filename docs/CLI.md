@@ -101,7 +101,7 @@ opt-in Responses loop.
 | `--host-expert-layers <N>` | `LLMCUDA_HOST_EXPERT_LAYERS` | `0` | `qwen4exp` on the HIP build only: keep the routed experts of the first N layers in host memory (0.26 GiB a layer of a `UD-IQ2_S` file), where the device reads the experts a decode step selects across the bus and copies a layer's in for a wide pass — for a context whose cache does not fit beside every expert. llama.cpp's `--n-cpu-moe` keeps them off the card the same way, but runs them on the processor. Refused for other architectures and on the CUDA build. |
 | `--host-expert-cache <N>` | `LLMCUDA_HOST_EXPERT_CACHE` | `32` | With `--host-expert-layers`: how many of its 256 experts each of those layers also keeps on the device — the ones its decode steps selected last, which text selects again and again, so a step reads across the bus only what a layer has not used lately. A multiple of 32 up to 256, or `0` for none; 32 is an eighth of what the layer would take on the device, and the plan counts it. Nothing computed changes. Measured in [TOOLCHAIN.md](TOOLCHAIN.md#qwen4exp-on-this-card): at 200K, ten host layers 81–84 tokens/s without, 92–96 at 32, 97–102 at 64; every layer in host memory with 64 cached, 86–90 in 9.4 GiB. |
 | `--prefill-slice <N>` | `LLMCUDA_PREFILL_SLICE` | the GDN retention interval (2048); a decision model: the prefill chunk | Most prefill tokens one session is granted per step, so several sessions share a step; `0` gives the whole step to one session. A decision model keeps no snapshots, so nothing stops its pass at the retention interval. |
-| `--cache-vram <SIZE\|full>` | `LLMCUDA_CACHE_VRAM` | `0` (host memory) | Memory of each card for checkpoints of its sequences; `--cache-ram`, if given too, holds the rest. `muse-glimmer`, `qwen4exp`, `hy_v4_flash` and `nemochonk` only. Counted in the VRAM budget. See [Checkpoints](#checkpoints). |
+| `--cache-vram <SIZE\|full>` | `LLMCUDA_CACHE_VRAM` | `0` (host memory) | Memory of each card for checkpoints of its sequences; `--cache-ram`, if given too, holds the rest. `full` takes what each card has left, less 1.5 GiB. `muse-glimmer`, `qwen4exp`, `hy_v4_flash` and `nemochonk` only. Counted in the VRAM budget. See [Checkpoints](#checkpoints). |
 | `--max-step-ms <N>` | `LLMCUDA_MAX_STEP_MS` | `300` | Longest a step may take that loads a prompt while another session on the card is generating: the pause between two of that session's tokens. How much prompt fits is measured from the steps themselves, so the same limit suits any model and card, and is never less than one cache block (256 tokens). Shorter is smoother and loads the prompt slower; a prompt that loads with nobody generating is not affected. `0` sets no limit. See [SCHEDULER.md](SCHEDULER.md#the-step-limit). |
 | `--decode-share <PERCENT>` | `LLMCUDA_DECODE_SHARE` | `50` | Part of the time that generating sessions keep while a prompt loads beside them on the card, 0 to 90. At 50 they write at about half their speed and the prompt loads at about half of its own; at `0` they get a turn with every piece of the prompt and none between, a few tokens a second. A prompt that fits one step, or that loads with nobody generating, is not held up. See [SCHEDULER.md](SCHEDULER.md#the-decode-share). |
 | `--decision-max-tokens <N>` | `LLMCUDA_DECISION_MAX_TOKENS` | `16384` | Decision models only: the longest `/v1/systemone` prompt. A longer one is truncated to fit, as the model's reference encoder does; the decision head's workspace is sized for this many positions. |
@@ -284,14 +284,24 @@ llmcuda -m Muse-Glimmer-1.5-30B-IQ4_XS.gguf -c 1048576 -s 1 --cache-vram 12GiB
 The budget is per card, holds as many checkpoints as fit in it and no more
 than there are boundaries, and counts in the VRAM preflight checks before
 anything loads, so one that does not fit beside the context is refused there.
-A budget smaller than one checkpoint is refused as well. Alone, it is all
-there is: nothing is kept in host memory, and when it runs out the newest is
-kept and the earlier ones are thinned, as above. With `--cache-ram` as well,
-the card's are used first and host memory holds as many of the rest as its
-budget buys, so `--cache-vram 8GiB --cache-ram full` covers every
-boundary for 8 GiB less RAM a card. A sequence resumes from either alike.
-`qwen4exp` on CUDA has no checkpoints in host memory: `--cache-ram` is for its
-snapshots there, which are what another card resumes from.
+A budget smaller than one checkpoint is refused as well.
+
+`--cache-vram full` is never what does not fit: it is as many checkpoints as
+the card has room for beside the model and the context asked for. 1.5 GiB stay
+free for what preflight does not count, such as an image's activations, and
+the vision tower's size as well where `--mmproj-on-demand` brings it in for a
+request. Preflight says how many that is, and where it is none the server
+starts as without the option. What `full` takes is not there for a prompt
+longer than a slot's share, which is served from memory that is free.
+
+Alone, `--cache-vram` is all there is: nothing is kept in host memory, and
+when it runs out the newest is kept and the earlier ones are thinned, as
+above. With `--cache-ram` as well, the card's are used first and host memory
+holds as many of the rest as its budget buys, so `--cache-vram 8GiB
+--cache-ram full` covers every boundary for 8 GiB less RAM a card. A sequence
+resumes from either alike. `qwen4exp` on CUDA has no checkpoints in host
+memory: `--cache-ram` is for its snapshots there, which are what another card
+resumes from.
 
 A kept sequence's caches are a slot's share of the context, so a request
 takes one over only if it fits there: **a conversation longer than a

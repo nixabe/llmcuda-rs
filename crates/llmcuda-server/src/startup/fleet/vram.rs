@@ -10,6 +10,21 @@ use tracing::info;
 
 use super::Side;
 
+/// What `--cache-vram full` leaves free of a card's memory, for what a plan
+/// does not count: an image's activations, and what the driver takes beyond
+/// the half GiB it is given. `qwen4exp` with three slots full and images read
+/// uses 0.75 GiB more than its plan, `muse-glimmer` 0.8 less.
+pub(super) const FULL_LEAVES: u64 = 3 << 29;
+
+/// What a worker holds of its cards' memory.
+pub(super) struct Planned {
+    /// Of each card, in the order of their ranks.
+    pub(super) cards: Vec<VramPlan>,
+    /// Checkpoints of its sequences on them, counted in `cards`. Of one the
+    /// cards share, each has its part.
+    pub(super) checkpoints: usize,
+}
+
 /// Whether every card has room for its plan.
 pub(super) fn fits(plans: &[VramPlan], cards: &[Card]) -> bool {
     let mut pairs = plans.iter().zip(cards);
@@ -18,34 +33,45 @@ pub(super) fn fits(plans: &[VramPlan], cards: &[Card]) -> bool {
 
 /// The VRAM budget of each of `cards`, which are one worker with `context`
 /// positions.
-pub(super) fn vram_plan(
-    side: &Side,
-    cards: &[Card],
-    context: u32,
-) -> Result<Vec<VramPlan>, String> {
+pub(super) fn vram_plan(side: &Side, cards: &[Card], context: u32) -> Result<Planned, String> {
     let mut plans = plan_as(side, cards, side.split(), context)?;
-    if side.args.cache_vram > 0 {
-        let checkpoints = vram_checkpoints(side, &plans, context);
-        if checkpoints == 0 {
-            let most = plans.iter().map(|plan| plan.checkpoint_bytes).max();
-            return Err(format!(
-                "--cache-vram holds no checkpoint: one is {:.2} MiB",
-                most.unwrap_or(0) as f64 / (1024.0 * 1024.0)
-            ));
-        }
-        for plan in &mut plans {
-            let each = plan.checkpoint_bytes;
-            plan.budget.compute_buffer_bytes += checkpoints as u64 * each;
+    let asked = side.args.cache_vram;
+    if asked == 0 {
+        return Ok(Planned {
+            cards: plans,
+            checkpoints: 0,
+        });
+    }
+    let full = asked == size::FULL_COVERAGE;
+    let checkpoints = vram_checkpoints(side, &plans, cards, context);
+    if checkpoints == 0 && !full {
+        let most = plans.iter().map(|plan| plan.checkpoint_bytes).max();
+        return Err(format!(
+            "--cache-vram holds no checkpoint: one is {:.2} MiB",
+            most.unwrap_or(0) as f64 / (1024.0 * 1024.0)
+        ));
+    }
+    let all = boundaries(side, context);
+    for plan in &mut plans {
+        let each = plan.checkpoint_bytes;
+        plan.budget.compute_buffer_bytes += checkpoints as u64 * each;
+        plan.notes.push(format!(
+            "checkpoints      {:.2} GiB on the card — {checkpoints} at {:.2} MiB, of the {all} \
+             that cover every slot's context",
+            size::gib(checkpoints as u64 * each),
+            each as f64 / (1024.0 * 1024.0),
+        ));
+        if full && checkpoints < all {
             plan.notes.push(format!(
-                "checkpoints      {:.2} GiB on the card — {checkpoints} at {:.2} MiB, of the {} \
-                 that cover every slot's context",
-                size::gib(checkpoints as u64 * each),
-                each as f64 / (1024.0 * 1024.0),
-                boundaries(side, context),
+                "                 what there is room for: `--cache-vram full` leaves {:.2} GiB free",
+                size::gib(plan.set_aside_bytes + FULL_LEAVES),
             ));
         }
     }
-    Ok(plans)
+    Ok(Planned {
+        cards: plans,
+        checkpoints,
+    })
 }
 
 /// What the model says each of `cards` would hold of it, split over them by
@@ -70,6 +96,7 @@ pub(super) fn plan_as(
         notes: Vec::new(),
         vision_noted: false,
         checkpoint_bytes: snapshot_bytes_per_state(&served.model) as u64,
+        set_aside_bytes: 0,
     };
     let capacities: Vec<u64> = cards.iter().map(|card| card.total_memory).collect();
     let plans = served
@@ -95,13 +122,25 @@ fn boundaries(side: &Side, context: u32) -> usize {
 }
 
 /// Checkpoints `--cache-vram` buys a worker with `context` positions, whose
-/// cards hold what `plans` say: no more than there are places to take one.
+/// `cards` hold what `plans` say without any: no more than there are places
+/// to take one.
 ///
-/// The option is each card's memory. Cards that share a model each keep
-/// their part of every checkpoint, so the one with the largest part decides.
-pub(super) fn vram_checkpoints(side: &Side, plans: &[VramPlan], context: u32) -> usize {
-    let each = plans.iter().map(|plan| plan.checkpoint_bytes).max();
-    let bought = side.args.cache_vram / each.unwrap_or(0).max(1);
+/// The option is each card's memory, or with `full` what its plan leaves of
+/// it, less what the plan sets aside and [`FULL_LEAVES`]. Cards that share a
+/// model each keep their part of every checkpoint, so the one with room for
+/// the fewest decides.
+fn vram_checkpoints(side: &Side, plans: &[VramPlan], cards: &[Card], context: u32) -> usize {
+    let buys = |(plan, card): (&VramPlan, &Card)| {
+        let memory = match side.args.cache_vram {
+            size::FULL_COVERAGE => card
+                .total_memory
+                .saturating_sub(plan.budget.total_bytes())
+                .saturating_sub(plan.set_aside_bytes + FULL_LEAVES),
+            budget => budget,
+        };
+        memory / plan.checkpoint_bytes.max(1)
+    };
+    let bought = plans.iter().zip(cards).map(buys).min().unwrap_or(0);
     usize::try_from(bought)
         .unwrap_or(usize::MAX)
         .min(boundaries(side, context))
@@ -109,15 +148,15 @@ pub(super) fn vram_checkpoints(side: &Side, plans: &[VramPlan], context: u32) ->
 
 /// The most context under the one asked for that fits all of `cards`, in
 /// whole retention intervals a slot, if any does.
-pub(super) fn largest_context(side: &Side, cards: &[Card]) -> Option<(u32, Vec<VramPlan>)> {
+pub(super) fn largest_context(side: &Side, cards: &[Card]) -> Option<(u32, Planned)> {
     let unit = side
         .cache
         .gdn_retention_interval()
         .max(side.cache.attention_block_size())
         .saturating_mul(side.args.slots_per_worker.max(1));
     let fitting = |units: u32| {
-        let plans = vram_plan(side, cards, units * unit).ok()?;
-        fits(&plans, cards).then_some((units * unit, plans))
+        let planned = vram_plan(side, cards, units * unit).ok()?;
+        fits(&planned.cards, cards).then_some((units * unit, planned))
     };
     // `low` fits, `high` does not.
     let (mut low, mut high) = (0, side.args.total_context.div_ceil(unit));

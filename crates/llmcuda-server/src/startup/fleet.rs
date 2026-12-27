@@ -8,7 +8,6 @@ use std::process::ExitCode;
 
 use llmcuda_cache::config::CacheConfig;
 use llmcuda_engine::backends::{self, Card, Fleet};
-use llmcuda_engine::models::VramPlan;
 use llmcuda_engine::models::images::ImageInput;
 use llmcuda_engine::{Devices, ServingConfig, WorkerPlan};
 use llmcuda_model::split::MAX_CARDS;
@@ -18,7 +17,7 @@ use llmcuda_server::cli::Args;
 use llmcuda_server::size;
 use tracing::{error, info, warn};
 
-use self::vram::{fits, largest_context, plan_as, report, vram_checkpoints, vram_plan};
+use self::vram::{Planned, fits, largest_context, plan_as, report, vram_plan};
 use super::launch;
 use super::memory::prefix_arena;
 use super::preflight::{self, Checked, Served};
@@ -222,7 +221,7 @@ struct Sized<'a> {
     side: &'a Side,
     cards: &'a [Card],
     context: u32,
-    plans: Vec<VramPlan>,
+    planned: Planned,
 }
 
 /// `card 1`, or `cards 1 and 2`, by what the backend calls them.
@@ -251,22 +250,22 @@ pub(crate) fn workers(sides: &[Side]) -> Checked<Workers> {
             .iter()
             .flat_map(|side| side.copies().map(move |cards| (side, cards)))
     };
-    let mut planned = Vec::new();
+    let mut tried = Vec::new();
     for (side, cards) in copies() {
         let asked = side.args.total_context;
-        let plans = match vram_plan(side, cards, asked) {
-            Ok(plans) => plans,
+        let planned = match vram_plan(side, cards, asked) {
+            Ok(planned) => planned,
             Err(e) => {
                 error!("vram             FAIL — {e}");
                 return Err(ExitCode::FAILURE);
             }
         };
-        let fits = fits(&plans, cards);
-        planned.push((side, cards, plans, fits));
+        let fits = fits(&planned.cards, cards);
+        tried.push((side, cards, planned, fits));
     }
-    if !planned.iter().any(|(.., fits)| *fits) {
-        for (side, cards, plans, _) in &planned {
-            report(side, cards, plans);
+    if !tried.iter().any(|(.., fits)| *fits) {
+        for (side, cards, planned, _) in &tried {
+            report(side, cards, &planned.cards);
         }
         error!("\nPreflight failed: this configuration does not fit in VRAM.");
         for side in sides {
@@ -277,9 +276,9 @@ pub(crate) fn workers(sides: &[Side]) -> Checked<Workers> {
         return Err(ExitCode::FAILURE);
     }
 
-    let mut sized: Vec<Sized<'_>> = Vec::with_capacity(planned.len());
+    let mut sized: Vec<Sized<'_>> = Vec::with_capacity(tried.len());
     let mut told: Vec<(&Side, &[Card])> = Vec::new();
-    for (side, cards, plans, fits) in planned {
+    for (side, cards, planned, fits) in tried {
         let first = !told.iter().any(|(s, others)| {
             let mut pairs = others.iter().zip(cards);
             s.backend == side.backend
@@ -287,8 +286,8 @@ pub(crate) fn workers(sides: &[Side]) -> Checked<Workers> {
         });
         told.push((side, cards));
         let asked = side.args.total_context;
-        let (context, plans) = if fits {
-            (asked, plans)
+        let (context, planned) = if fits {
+            (asked, planned)
         } else if let Some(smaller) = largest_context(side, cards) {
             smaller
         } else {
@@ -305,7 +304,7 @@ pub(crate) fn workers(sides: &[Side]) -> Checked<Workers> {
             continue;
         };
         if first {
-            report(side, cards, &plans);
+            report(side, cards, &planned.cards);
         }
         if context < asked {
             warn!(
@@ -318,7 +317,7 @@ pub(crate) fn workers(sides: &[Side]) -> Checked<Workers> {
             side,
             cards,
             context,
-            plans,
+            planned,
         });
     }
     Ok(bind(&sized))
@@ -364,7 +363,7 @@ fn bind(sized: &[Sized<'_>]) -> Workers {
         side,
         cards,
         context,
-        plans,
+        planned,
     } in sized
     {
         let context = *context;
@@ -377,9 +376,9 @@ fn bind(sized: &[Sized<'_>]) -> Workers {
             ..
         } = side;
         let first = !told.contains(&(*backend, context));
-        let vram_checkpoints = vram_checkpoints(side, plans, context);
+        let vram_checkpoints = planned.checkpoints;
         // In host memory each card's part of a checkpoint is a copy of its own.
-        let each: u64 = plans.iter().map(|plan| plan.checkpoint_bytes).sum();
+        let each: u64 = planned.cards.iter().map(|plan| plan.checkpoint_bytes).sum();
         told.push((*backend, context));
         let retention = cache.gdn_retention_interval() as usize;
         let arena = prefix_arena(

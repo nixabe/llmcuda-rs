@@ -88,6 +88,9 @@ pub struct VramPlan {
     /// that takes them: all of it, or its part where cards share the model.
     /// Not in `budget`, whose owner says how many there are.
     pub checkpoint_bytes: u64,
+    /// Bytes that are not in `budget` and that a request needs free for a
+    /// time: what is not to be given to anything that stays.
+    pub set_aside_bytes: u64,
 }
 
 /// The sampling a file recommends, `general.sampling.*`: what a request that
@@ -296,6 +299,7 @@ pub(crate) fn plan_tower(options: &ServingOptions, plan: &mut VramPlan) {
     };
     let tower = file_bytes(path);
     plan.notes.push(if options.vision_on_demand {
+        plan.set_aside_bytes += tower;
         format!(
             "vision           {:.2} GiB tower on the device only while a request's images are \
              encoded: not counted, and needed as headroom then",

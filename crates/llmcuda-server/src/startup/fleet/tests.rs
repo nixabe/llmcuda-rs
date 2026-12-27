@@ -1,4 +1,5 @@
 use clap::Parser;
+use llmcuda_engine::models::VramPlan;
 use llmcuda_engine::{DeviceId, Speculation, models, snapshot_bytes_per_state};
 use llmcuda_model::PrefixReuse;
 
@@ -71,41 +72,86 @@ fn each_card_takes_the_context_it_has_room_for() {
     // It is the most that fits.
     let side = on_cards(&[36]);
     let fits = |context| {
-        let plans = vram_plan(&side, &side.cards, context).unwrap();
-        plans[0].budget.headroom_bytes(36 * GIB) >= 0
+        let planned = vram_plan(&side, &side.cards, context).unwrap();
+        planned.cards[0].budget.headroom_bytes(36 * GIB) >= 0
     };
     assert!(fits(context) && !fits(context + 6144));
 }
 
+/// Checkpoints on the card and what all it holds comes to, with `budget` for
+/// them on a card of `memory` bytes.
+fn with_cache_vram(budget: u64, memory: u64) -> Result<(usize, u64), String> {
+    let mut side = on_cards(&[48]);
+    side.args.cache_vram = budget;
+    side.cards[0].total_memory = memory;
+    let planned = vram_plan(&side, &side.cards, 393_216)?;
+    Ok((planned.checkpoints, planned.cards[0].budget.total_bytes()))
+}
+
 #[test]
 fn checkpoints_on_the_card_count_in_its_budget() {
-    let with = |budget| {
-        let mut side = on_cards(&[48]);
-        side.args.cache_vram = budget;
-        side
-    };
-    let bytes = |side: &Side| {
-        vram_plan(side, &side.cards, 393_216)
-            .map(|plans| plans[0].budget.total_bytes())
-            .unwrap()
-    };
-    let vram_checkpoints = |side: &Side, context| {
-        let plans = plan_as(side, &side.cards, SplitMode::None, context).unwrap();
-        vram_checkpoints(side, &plans, context)
-    };
-    let none = with(0);
-    let each = snapshot_bytes_per_state(&none.served.model) as u64;
-    assert_eq!(vram_checkpoints(&none, 393_216), 0);
+    let each = snapshot_bytes_per_state(&on_cards(&[48]).served.model) as u64;
+    let with = |budget| with_cache_vram(budget, 48 * GIB);
+    let (none, alone) = with(0).unwrap();
+    assert_eq!(none, 0);
     // What the budget holds, and no more than there are boundaries.
-    let some = with(10 * each + 1);
-    assert_eq!(vram_checkpoints(&some, 393_216), 10);
-    assert_eq!(bytes(&some), bytes(&none) + 10 * each);
-    let all = with(size::FULL_COVERAGE);
-    assert_eq!(vram_checkpoints(&all, 393_216), 192);
-    assert_eq!(bytes(&all), bytes(&none) + 192 * each);
+    assert_eq!(with(10 * each + 1).unwrap(), (10, alone + 10 * each));
+    assert_eq!(with(500 * each).unwrap(), (192, alone + 192 * each));
     // One that holds none is a mistake, not a way to keep none.
-    let mistaken = with(each - 1);
-    assert!(vram_plan(&mistaken, &mistaken.cards, 393_216).is_err());
+    assert!(with(each - 1).is_err());
+}
+
+#[test]
+fn full_is_the_checkpoints_a_card_has_room_for() {
+    let each = snapshot_bytes_per_state(&on_cards(&[48]).served.model) as u64;
+    let (_, alone) = with_cache_vram(0, 48 * GIB).unwrap();
+    // On a card with room for `spare` bytes of them beside what stays free.
+    let full = |spare| {
+        let memory = alone + vram::FULL_LEAVES + spare;
+        with_cache_vram(size::FULL_COVERAGE, memory).unwrap()
+    };
+    assert_eq!(full(500 * each), (192, alone + 192 * each));
+    assert_eq!(full(192 * each), (192, alone + 192 * each));
+    assert_eq!(full(192 * each - 1), (191, alone + 191 * each));
+    assert_eq!(full(10 * each), (10, alone + 10 * each));
+    // Room for none is no reason to refuse the model.
+    assert_eq!(full(each - 1), (0, alone));
+    let tight = with_cache_vram(size::FULL_COVERAGE, alone).unwrap();
+    assert_eq!(tight, (0, alone));
+}
+
+/// The checkpoints are what gives way, not the context.
+#[test]
+fn full_takes_nothing_from_the_context() {
+    let sized = |memory: &[u64], vram| {
+        let mut side = on_cards(memory);
+        side.served.features.reuse = PrefixReuse::Checkpoints;
+        side.args.cache_vram = vram;
+        side.args.cache_ram = Some(size::FULL_COVERAGE);
+        let workers = workers(&[side]).ok()?;
+        let each = workers.plans.iter().zip(&workers.serving);
+        let each = each.map(|(plan, (_, serving))| {
+            let context = plan.attention_blocks * plan.cache.attention_block_size();
+            let boundaries = context.div_ceil(2048) as usize;
+            let on_card = serving.vram_checkpoints;
+            assert_eq!(serving.snapshot_slots.states, boundaries - on_card);
+            (context, on_card)
+        });
+        Some(each.collect::<Vec<_>>())
+    };
+    let full = size::FULL_COVERAGE;
+    // Asked for in bytes, all of them are more than this card holds.
+    let each = snapshot_bytes_per_state(&on_cards(&[48]).served.model) as u64;
+    assert_eq!(sized(&[42], 192 * each), None);
+    let some = sized(&[42], full).unwrap()[0];
+    assert_eq!(some.0, 393_216);
+    assert!((1..192).contains(&some.1), "{some:?}");
+    // A card with room for part of the context keeps as much of it.
+    let (without, with) = (sized(&[36, 48], 0), sized(&[36, 48], full));
+    let contexts = |sized: &[(u32, usize)]| sized.iter().map(|w| w.0).collect::<Vec<_>>();
+    assert_eq!(contexts(&with.unwrap()), contexts(&without.unwrap()));
+    // One that does not hold the model is refused as it was.
+    assert_eq!(sized(&[24], full), None);
 }
 
 #[test]
@@ -168,6 +214,7 @@ impl models::ModelSpec for Splits {
         for (card, plan) in (0u64..).zip(&mut plans) {
             let head = if card + 1 == cards { GIB } else { 0 };
             plan.budget.weights_bytes = layers / cards * GIB + head;
+            plan.set_aside_bytes = u64::from(options.vision_on_demand) * GIB;
             // Every card has a part of each layer, and all of its cache.
             if options.split != SplitMode::Tensor {
                 plan.budget.kv_pool_bytes /= cards;
@@ -258,8 +305,9 @@ fn cards_that_share_a_model_each_hold_their_part_of_a_checkpoint() {
     let added = |split| {
         let bytes = |vram| {
             let side = with(split, vram, None);
-            let plans = vram_plan(&side, side.copies().next().unwrap(), ALL).unwrap();
-            plans.into_iter().map(|plan| plan.budget.total_bytes())
+            let planned = vram_plan(&side, side.copies().next().unwrap(), ALL).unwrap();
+            let cards = planned.cards.into_iter();
+            cards.map(|plan| plan.budget.total_bytes())
         };
         let pairs = bytes(9 * whole).zip(bytes(0));
         pairs.map(|(some, none)| some - none).collect::<Vec<_>>()
@@ -280,6 +328,28 @@ fn cards_that_share_a_model_each_hold_their_part_of_a_checkpoint() {
     assert_eq!(kept(Layer, Some(20 * whole)), (12, 20));
     // Every card of a tensor split has a copy of its own to keep.
     assert_eq!(kept(Tensor, Some(20 * whole)), (9, 10));
+
+    // Of what the cards have left, by the one with room for the fewest.
+    let mut side = with(Layer, size::FULL_COVERAGE, None);
+    let alone = plan_as(&side, &side.cards, Layer, ALL).unwrap();
+    for (card, (plan, holds)) in side.cards.iter_mut().zip(alone.iter().zip([100, 150])) {
+        card.total_memory =
+            plan.budget.total_bytes() + vram::FULL_LEAVES + holds * plan.checkpoint_bytes;
+    }
+    let planned = vram_plan(&side, &side.cards, ALL).unwrap();
+    assert_eq!(planned.checkpoints, 100);
+    let headroom = |i: usize| {
+        planned.cards[i]
+            .budget
+            .headroom_bytes(side.cards[i].total_memory)
+    };
+    assert_eq!(headroom(0), vram::FULL_LEAVES as i64);
+    assert!(headroom(1) > headroom(0));
+    // Nor of what a request needs free for a time.
+    let part = planned.cards[0].checkpoint_bytes;
+    side.served.options.vision_on_demand = true;
+    let planned = vram_plan(&side, &side.cards, ALL).unwrap();
+    assert_eq!(planned.checkpoints as u64, 100 - GIB.div_ceil(part));
 }
 
 /// The last card has the head, so it is what decides.
@@ -300,7 +370,7 @@ fn the_fullest_card_decides_the_context_of_all() {
     let side = splitting(60, &[48, 36], SplitMode::Tensor, None);
     let holds = |context| {
         fits(
-            &vram_plan(&side, &side.cards, context).unwrap(),
+            &vram_plan(&side, &side.cards, context).unwrap().cards,
             &side.cards,
         )
     };

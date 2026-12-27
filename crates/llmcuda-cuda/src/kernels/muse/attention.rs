@@ -52,6 +52,20 @@ pub const fn decode_splits(visible: usize) -> usize {
     visible.div_ceil(decode_chunk(visible))
 }
 
+/// The most splits a row of at most `most` visible keys is cut into: what a
+/// workspace has to hold for every depth up to there.
+///
+/// Not [`decode_splits`]`(most)`. A split takes 64 more keys each time there
+/// would be over [`DECODE_MAX_SPLITS`] of them, and the number of splits
+/// falls there: 614,400 keys are 960, and 65,536 are 1,024.
+pub const fn decode_splits_within(most: usize) -> usize {
+    if most >= DECODE_MAX_SPLITS * 64 {
+        DECODE_MAX_SPLITS
+    } else {
+        decode_splits(most)
+    }
+}
+
 /// Floats of decode attention workspace for `rows` rows of at most
 /// `max_splits` splits: a part of four splits, merged on the way out.
 pub const fn decode_workspace(rows: usize, kv_heads: usize, max_splits: usize) -> usize {
@@ -329,5 +343,25 @@ impl MuseKernels {
         // lengths checked above.
         unsafe { c.launch(cfg((shape.q_heads, rows, 1), HEAD_DIM as u32, 0)) }?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A sequence is given its workspace once, for its longest, and passes
+    /// every depth up to it.
+    #[test]
+    fn a_workspace_for_a_sequences_longest_holds_every_depth_before_it() {
+        let mut most = 0;
+        for visible in 1..=1usize << 20 {
+            most = most.max(decode_splits(visible));
+            assert_eq!(decode_splits_within(visible), most, "{visible} keys");
+        }
+        // Where the longest is not the depth with the most splits.
+        assert_eq!(decode_splits(614_400), 960);
+        assert_eq!(decode_splits(61_441), 961);
+        assert_eq!(decode_splits_within(614_400), DECODE_MAX_SPLITS);
     }
 }

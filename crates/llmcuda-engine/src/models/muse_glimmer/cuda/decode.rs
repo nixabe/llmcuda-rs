@@ -201,9 +201,9 @@ impl MusePass {
                 most.min(self.rows)
             )));
         }
-        let deepest = positions.iter().map(|&p| p + 1).max().unwrap_or(1);
-        let splits = decode_splits(deepest);
-        if splits > self.attn_splits {
+        // Of every row, for the deepest is not always the one cut the finest.
+        let splits = positions.iter().map(|&p| decode_splits(p + 1)).max();
+        if splits.unwrap_or(1) > self.attn_splits {
             return Err(err("a sequence deeper than the pass was reserved for"));
         }
         let mut ids = [0i32; MAX_VERIFY_ROWS];

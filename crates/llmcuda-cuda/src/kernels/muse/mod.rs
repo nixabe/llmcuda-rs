@@ -24,7 +24,7 @@ mod shape;
 
 pub use attention::{
     DECODE_GROUP, DECODE_MAX_SPLITS, PREFILL_MAX_RUNS, decode_chunk, decode_splits,
-    decode_workspace, prefill_workspace,
+    decode_splits_within, decode_workspace, prefill_workspace,
 };
 pub use kernels::{HEAD_DIM, MAX_ROW, MAX_TOP_K, MuseKernels, top_k_scratch};
 pub use products::{GEMV_MAX_ROWS, GEMV_ROWS, MMA_MAX_ROWS};

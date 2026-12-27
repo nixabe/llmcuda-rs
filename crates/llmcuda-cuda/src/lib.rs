@@ -44,7 +44,7 @@ pub mod spike;
 
 pub use arena::{ALIGNMENT, Allocation, ArenaError, DeviceArena, memory_info};
 pub use backend::{Cuda, CudaGemmError, CudaGemmLibrary, CudaGemmPlan, CudaHostBuffer, CudaLaunch};
-pub use comm::{Comm, CommConfig, CommError, CommPath, Rank, Team, TeamError};
+pub use comm::{Comm, CommConfig, CommError, CommPath, Link, Rank, Team, TeamError};
 pub use device::{
     ComputeCapability, DeviceInfo, GateFailure, MIN_COMPUTE_CAPABILITY, check_gate,
     driver_available, probe_all,

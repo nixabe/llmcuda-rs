@@ -45,6 +45,7 @@
 
 mod crew;
 mod kernels;
+mod link;
 mod mailbox;
 mod runs;
 mod team;
@@ -59,6 +60,7 @@ use llmcuda_backend::{Backend, Collective, Element};
 use crate::backend::Cuda;
 pub use kernels::Joint;
 use kernels::{Exchange, Kernels};
+pub use link::Link;
 pub use mailbox::{JOINT_BLOCKS, JOINT_THREADS};
 use mailbox::{Relay, Shared, Signal};
 pub use runs::AHEAD as RUNS_AHEAD;

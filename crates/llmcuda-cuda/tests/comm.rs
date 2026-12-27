@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use llmcuda_backend::{Backend, CaptureScope, Collective, Element, GraphCapture};
 use llmcuda_cuda::comm::{Cause, RUNS_AHEAD};
-use llmcuda_cuda::{Comm, CommConfig, CommError, CommPath, Cuda, Rank, Team};
+use llmcuda_cuda::{Comm, CommConfig, CommError, CommPath, Cuda, Link, Rank, Team};
 
 /// A kernel that waits holds its card, and teams of other tests with it.
 static CARDS: Mutex<()> = Mutex::new(());
@@ -760,4 +760,50 @@ fn a_card_by_itself_has_nothing_to_do() {
     rank.comm.send_next(&x, 0, 2).unwrap();
     rank.comm.recv_prev(&mut x, 0, 2).unwrap();
     assert_eq!(Cuda::download(&rank.stream, &x).unwrap(), [1.0, 2.0]);
+}
+
+/// Messages from one card to the next, each written over behind its send and
+/// sent before the last was looked at, the receiver a message behind on a
+/// queue of its own.
+#[test]
+fn a_link_carries_each_message_whole_and_in_order() {
+    let Some((cards, _exclusive)) = cards() else {
+        return;
+    };
+    const LEN: usize = 1 << 20;
+    const MESSAGES: usize = 6;
+    let open = |rank: usize| Cuda::new_stream(&Cuda::open(rank % cards).unwrap()).unwrap();
+    let (from, to) = (open(0), open(1));
+    for path in PATHS {
+        let link = Link::new(&from, &to, 4 * LEN, path).unwrap();
+        println!("{path:?}: card to card {}", link.is_direct());
+        assert!(link.is_direct() || cards > 1 || path == CommPath::Host);
+        let sent: Vec<Vec<f32>> = (0..MESSAGES).map(|m| floats(m, LEN - m)).collect();
+        let on_card: Vec<_> = sent
+            .iter()
+            .map(|m| Cuda::upload(&from, m).unwrap())
+            .collect();
+        let mut message = Cuda::alloc_zeros::<f32>(&from, LEN).unwrap();
+        let mut inbox = Cuda::alloc_zeros::<f32>(&to, LEN).unwrap();
+        let mut kept: Vec<_> = (0..MESSAGES)
+            .map(|_| Cuda::alloc_zeros::<f32>(&to, LEN).unwrap())
+            .collect();
+        let mut busy = Cuda::alloc_zeros::<f32>(&to, 64 * LEN).unwrap();
+        for (m, kept) in kept.iter_mut().enumerate() {
+            let len = LEN - m;
+            Cuda::copy(&from, &on_card[m], 0, &mut message, 0, len).unwrap();
+            link.send(&message, len).unwrap();
+            Cuda::zero(&from, &mut message).unwrap();
+            for _ in 0..8 {
+                Cuda::zero(&to, &mut busy).unwrap();
+            }
+            link.receive(&mut inbox, len).unwrap();
+            Cuda::copy(&to, &inbox, 0, kept, 0, len).unwrap();
+        }
+        for (m, (kept, sent)) in kept.iter().zip(&sent).enumerate() {
+            let got = Cuda::download(&to, kept).unwrap();
+            assert_eq!(differs(&got[..sent.len()], sent), None, "message {m}");
+            assert!(got[sent.len()..].iter().all(|&v| v == 0.0));
+        }
+    }
 }

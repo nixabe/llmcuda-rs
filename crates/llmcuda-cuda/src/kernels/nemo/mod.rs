@@ -19,6 +19,8 @@ mod kernels;
 mod products;
 mod rows;
 mod stack;
+mod step;
+mod wired;
 
 pub use attention::{Attend, CacheRow, HEAD_DIM, INDEX_DIM, INDEX_HEADS, KeyValue, Q_HEADS};
 pub use delta::{
@@ -30,4 +32,5 @@ pub use each::RowAt;
 pub use kernels::NemoKernels;
 pub use products::{GEMV_MAX_ROWS, NemoWeight};
 pub use rows::{BlockOutput, MAX_ROW, StreamRead, StreamWrite};
-pub use stack::{STACK_RUNS, StackRun, StackWeight};
+pub use stack::{STACK_BLOCK, STACK_RUNS, StackRun, StackWeight, TAKEN_RUNS, TakenRun, WiredRun};
+pub use step::{Between, WiredOutput};

@@ -1,0 +1,420 @@
+//! `nemochonk`'s kernels of a narrow pass that two cards work on, against
+//! the same on one: to the bit, for whether a pass is shared may not show.
+//!
+//! The words go from card to card, and by way of host memory. With one card
+//! two streams of it stand for two. Skips without a device, and says so.
+
+use std::sync::Arc;
+
+use cudarc::driver::{CudaSlice, CudaStream};
+use llmcuda_backend::{Backend, Element};
+use llmcuda_cuda::comm::{Swaps, WireIn, WireOut, Wires};
+use llmcuda_cuda::device::driver_available;
+use llmcuda_cuda::kernels::hgemm::LowBit;
+use llmcuda_cuda::kernels::muse::Act22;
+use llmcuda_cuda::kernels::nemo::{
+    Between, NemoKernels, NemoWeight, STACK_BLOCK, StackRun, StackWeight, StreamRead, StreamWrite,
+    TakenRun, WiredRun,
+};
+use llmcuda_cuda::{CommPath, Cuda};
+use llmcuda_kernels::rng::Xorshift64Star;
+
+/// Width of the rows.
+const N: usize = 3072;
+
+struct End {
+    stream: Arc<CudaStream>,
+    k: NemoKernels,
+}
+
+impl End {
+    fn up<T: Element>(&self, host: &[T]) -> CudaSlice<T> {
+        Cuda::upload(&self.stream, host).unwrap()
+    }
+
+    fn zeros(&self, len: usize) -> CudaSlice<f32> {
+        Cuda::alloc_zeros(&self.stream, len).unwrap()
+    }
+
+    fn planes(&self, rows: usize, k: usize) -> Act22 {
+        Act22::new(&self.stream, rows * k).unwrap()
+    }
+
+    fn bits(&self, buffer: &CudaSlice<f32>) -> Vec<u32> {
+        let values = Cuda::download(&self.stream, buffer).unwrap();
+        assert!(values.iter().all(|v| v.is_finite()));
+        values.iter().map(|v| v.to_bits()).collect()
+    }
+}
+
+/// Two cards, or two streams of the one there is.
+fn ends() -> Option<[End; 2]> {
+    if !driver_available() {
+        println!("SKIPPED: no CUDA driver on this host");
+        return None;
+    }
+    let first = Cuda::open(0).expect("device 0 opens");
+    let two = Cuda::device_count().expect("the driver counts its devices") > 1;
+    println!("over {}", if two { "two cards" } else { "one card" });
+    let second = match two {
+        true => Cuda::default_stream(&Cuda::open(1).expect("device 1 opens")),
+        false => Cuda::new_stream(&first).expect("a second stream"),
+    };
+    let end = |stream: Arc<CudaStream>| {
+        let k = NemoKernels::new(stream.context()).expect("the kernels compile");
+        End { stream, k }
+    };
+    Some([end(Cuda::default_stream(&first)), end(second)])
+}
+
+/// Random superblocks of `bytes` each with a sane scale at `at`: any bits are
+/// a block then.
+fn blocks(count: usize, bytes: usize, at: usize, rng: &mut Xorshift64Star) -> Vec<u8> {
+    let mut all = Vec::with_capacity(count * bytes);
+    for _ in 0..count {
+        let d = half::f16::from_f32(rng.next_f32_range(1e-4, 1e-2));
+        let from = all.len();
+        all.extend((0..bytes).map(|_| rng.next_u64() as u8));
+        all[from + at..][..2].copy_from_slice(&d.to_le_bytes());
+    }
+    all
+}
+
+/// A matrix `[rows][N]` in one of two formats, as its bytes in the file.
+struct Host {
+    q6k: bool,
+    rows: usize,
+    bytes: Vec<u8>,
+}
+
+impl Host {
+    fn new(q6k: bool, rows: usize, rng: &mut Xorshift64Star) -> Self {
+        let (size, at) = if q6k { (210, 208) } else { (144, 2) };
+        let mut bytes = blocks(rows * N / 256, size, at, rng);
+        if !q6k {
+            // Q4_K's second scale is of its minimums.
+            for block in bytes.chunks_mut(size) {
+                let d = half::f16::from_f32(rng.next_f32_range(1e-4, 1e-2));
+                block[..2].copy_from_slice(&d.to_le_bytes());
+            }
+        }
+        Self { q6k, rows, bytes }
+    }
+
+    /// Rows `from ..` on a card.
+    fn on(&self, end: &End, from: usize) -> CudaSlice<u8> {
+        let row = self.bytes.len() / self.rows;
+        let (rows, bytes) = (self.rows - from, &self.bytes[from * row..]);
+        match self.q6k {
+            true => end.up(&LowBit::Q6K.planes(bytes, rows, N)),
+            false => end.up(bytes),
+        }
+    }
+
+    fn weight<'a>(
+        &self,
+        bytes: &'a CudaSlice<u8>,
+        codebooks: &'a CudaSlice<u64>,
+    ) -> StackWeight<'a> {
+        match self.q6k {
+            true => StackWeight::Nemo(NemoWeight::LowBit {
+                format: LowBit::Q6K,
+                bytes,
+                codebooks,
+            }),
+            false => StackWeight::Q4K(bytes),
+        }
+    }
+}
+
+const PATHS: [CommPath; 2] = [CommPath::Auto, CommPath::Host];
+
+/// The first of two cards contracts with the first rows of every matrix, from
+/// activations it has, and the second with the others, from the rows the
+/// first leaves it.
+#[test]
+fn a_stack_in_two_parts_is_the_whole_ones_bits() {
+    let Some([a, b]) = ends() else {
+        return;
+    };
+    let mut rng = Xorshift64Star::new(71);
+    // `own` of each is the first card's.
+    let hosts = [(false, 1536, 816), (true, 2304, 1232), (false, 4608, 4608)];
+    let hosts = hosts.map(|(q6k, rows, own)| (Host::new(q6k, rows, &mut rng), own));
+    assert!(hosts.iter().all(|(_, own)| own % STACK_BLOCK == 0));
+    let books = [&a, &b].map(|end| Cuda::alloc_zeros::<u64>(&end.stream, 4096).unwrap());
+    let whole = hosts.each_ref().map(|(host, _)| host.on(&a, 0));
+    let rests = hosts
+        .each_ref()
+        .map(|(host, own)| (host.rows > *own).then(|| host.on(&b, *own)));
+    for path in PATHS {
+        let wires = Wires::new([&a.stream, &b.stream], [4 * 8448, 4 * N], path).unwrap();
+        for rows in 1..=4 {
+            let x = a.up(&rng.vec_f32(rows * N, -3.0, 3.0));
+            let mut planes = a.planes(rows, N);
+            a.k.quantize(&a.stream, &x, &mut planes, rows, N).unwrap();
+            let mut want = hosts.each_ref().map(|(host, _)| a.zeros(rows * host.rows));
+            let mut runs: Vec<_> = (hosts.iter().zip(&whole).zip(&mut want))
+                .map(|(((host, _), bytes), out)| StackRun {
+                    w: host.weight(bytes, &books[0]),
+                    out,
+                    rows: host.rows,
+                })
+                .collect();
+            a.k.stack(&a.stream, &planes, &x, &mut runs, rows, N)
+                .unwrap();
+
+            let there = wires.next(1, rows * N);
+            // SAFETY: a message as long as the rows.
+            unsafe { a.k.leave(&a.stream, &x, there.leave, rows * N) }.unwrap();
+            let mut taken = b.planes(rows, N);
+            // SAFETY: the same, on the other card.
+            unsafe { b.k.take_planes(&b.stream, there.take, &mut taken, rows, N) }.unwrap();
+            let same = |end: &End, planes: &Act22| planes.download(&end.stream, rows * N).unwrap();
+            let lent: usize = hosts.iter().map(|(host, own)| host.rows - own).sum();
+            let back = wires.next(0, rows * lent);
+            let (mut runs, mut takes, mut at) = (Vec::new(), Vec::new(), 0);
+            let got = hosts.each_ref().map(|(host, _)| a.zeros(rows * host.rows));
+            for (((host, own), rest), out) in hosts.iter().zip(&rests).zip(&got) {
+                let Some(rest) = rest else { continue };
+                let count = host.rows - own;
+                runs.push(WiredRun {
+                    w: host.weight(rest, &books[1]),
+                    rows: count,
+                    some: count,
+                    out: 0,
+                    apart: count,
+                    to: back.leave.past(at),
+                });
+                takes.push(TakenRun {
+                    from: back.take.past(at),
+                    rows: count,
+                    out: Cuda::address(out, &a.stream).raw() + (own * size_of::<f32>()) as u64,
+                    apart: host.rows,
+                });
+                at += rows * count;
+            }
+            // SAFETY: nothing is written on `b` but the message, of as many
+            // words as `a` takes.
+            unsafe {
+                b.k.stack_wired(&b.stream, &taken, None, &runs, &[], rows, N)
+            }
+            .unwrap();
+            let runs =
+                (hosts.iter().zip(&whole).zip(&got)).map(|(((host, own), bytes), out)| WiredRun {
+                    w: host.weight(bytes, &books[0]),
+                    rows: host.rows,
+                    some: *own,
+                    out: Cuda::address(out, &a.stream).raw(),
+                    apart: host.rows,
+                    to: WireOut::NONE,
+                });
+            let runs: Vec<_> = runs.collect();
+            // SAFETY: each output has `rows` rows of its matrix's.
+            unsafe {
+                a.k.stack_wired(&a.stream, &planes, Some(&x), &runs, &takes, rows, N)
+            }
+            .unwrap();
+            for (i, (got, want)) in got.iter().zip(&want).enumerate() {
+                assert!(
+                    a.bits(got) == a.bits(want),
+                    "{path:?}, {rows} rows, matrix {i}"
+                );
+            }
+            assert!(same(&a, &planes) == same(&b, &taken), "the planes there");
+            wires.check().unwrap();
+        }
+    }
+}
+
+/// What a step leaves: the streams, and a read's floats and planes.
+struct Stepped {
+    h: CudaSlice<f32>,
+    full: [CudaSlice<f32>; 2],
+    planes: [Act22; 2],
+}
+
+struct Step<'a> {
+    h: &'a [f32],
+    write: StreamWrite,
+    norms: [Vec<f32>; 2],
+    weights: [[f32; 3]; 2],
+    u2: Option<Vec<f32>>,
+    rows: usize,
+}
+
+impl Step<'_> {
+    fn on(&self, end: &End, u: Option<&[f32]>, between: Between) -> Stepped {
+        let rows = self.rows;
+        let mut to = Stepped {
+            h: end.up(self.h),
+            full: [end.zeros(rows * N), end.zeros(rows * N)],
+            planes: [end.planes(rows, N), end.planes(rows, N)],
+        };
+        let norms = self.norms.each_ref().map(|norm| end.up(norm));
+        let (u, u2) = (u.map(|u| end.up(u)), self.u2.as_ref().map(|u| end.up(u)));
+        let [first, second] = &mut to.full;
+        let [first_planes, second_planes] = &mut to.planes;
+        let read = |i: usize, out32, planes| {
+            Some(StreamRead {
+                weight: self.weights[i],
+                norm: &norms[i],
+                out16: None,
+                out32: Some(out32),
+                planes: Some(planes),
+            })
+        };
+        let reads = [read(0, first, first_planes), read(1, second, second_planes)];
+        let write = Some((&self.write, u.as_ref(), u2.as_ref()));
+        // SAFETY: the messages are the caller's, of `rows` rows.
+        unsafe {
+            (end.k).step_between(&end.stream, &mut to.h, write, reads, rows, N, 1e-5, between)
+        }
+        .unwrap();
+        to
+    }
+}
+
+/// The bits of all that a step left.
+fn all_of(end: &End, to: &Stepped, rows: usize) -> (Vec<Vec<u32>>, bool) {
+    let floats = [&to.h, &to.full[0], &to.full[1]].map(|b| end.bits(b));
+    let mut alone = end.planes(rows, N);
+    let mut whole = true;
+    for (full, planes) in to.full.iter().zip(&to.planes) {
+        end.k
+            .quantize(&end.stream, full, &mut alone, rows, N)
+            .unwrap();
+        let host = |p: &Act22| p.download(&end.stream, rows * N).unwrap();
+        whole &= host(planes) == host(&alone);
+    }
+    (floats.to_vec(), whole)
+}
+
+/// Two cards that each have a part of a block's output step to the bits of
+/// one that has the sum; and one that has none of it, but another's message,
+/// to those of one that has it, and leaves its first read there.
+#[test]
+fn a_step_between_two_cards_is_the_step_of_one() {
+    let Some([a, b]) = ends() else {
+        return;
+    };
+    let mut rng = Xorshift64Star::new(72);
+    for path in PATHS {
+        let swaps = Swaps::new([&a.stream, &b.stream], 4 * N, path).unwrap();
+        let wires = Wires::new([&a.stream, &b.stream], [4 * N; 2], path).unwrap();
+        for rows in 1..=4 {
+            let h = rng.vec_f32(3 * rows * N, -2.0, 2.0);
+            let step = Step {
+                h: &h,
+                write: StreamWrite {
+                    mix: rng.vec_f32(9, -1.0, 1.0).try_into().unwrap(),
+                    weight: rng.vec_f32(3, -1.0, 1.0).try_into().unwrap(),
+                },
+                norms: [rng.vec_f32(N, 0.0, 2.0), rng.vec_f32(N, 0.0, 2.0)],
+                weights: [0, 1].map(|_| rng.vec_f32(3, -1.0, 1.0).try_into().unwrap()),
+                u2: (rows % 2 == 0).then(|| rng.vec_f32(rows * N, -4.0, 4.0)),
+                rows,
+            };
+            let parts = [0, 1].map(|_| rng.vec_f32(rows * N, -4.0, 4.0));
+            let sum: Vec<f32> = parts[0].iter().zip(&parts[1]).map(|(a, b)| a + b).collect();
+            let (want, whole) = all_of(&a, &step.on(&a, Some(&sum), Between::NONE), rows);
+            assert!(whole, "the planes of a read");
+
+            let made = [&a, &b].into_iter().zip(&parts).enumerate();
+            let made: Vec<_> = made
+                .map(|(card, (end, part))| {
+                    let (take, part_to) = swaps.next(card, rows * N);
+                    let between = Between {
+                        take,
+                        part: part_to,
+                        leave: WireOut::NONE,
+                    };
+                    step.on(end, Some(part), between)
+                })
+                .collect();
+            for (card, (end, made)) in [&a, &b].into_iter().zip(&made).enumerate() {
+                let (got, whole) = all_of(end, made, rows);
+                assert!(got == want, "{path:?}, {rows} rows, card {card}'s part");
+                assert!(whole, "the planes of a read");
+            }
+            swaps.check().unwrap();
+
+            // The output comes from `b` whole, and the first read goes there.
+            let output = wires.next(0, rows * N);
+            let read = wires.next(1, rows * N);
+            let there = b.up(&sum);
+            // SAFETY: a message as long as the rows.
+            unsafe { b.k.leave(&b.stream, &there, output.leave, rows * N) }.unwrap();
+            let between = Between {
+                take: output.take,
+                part: WireOut::NONE,
+                leave: read.leave,
+            };
+            let made = step.on(&a, None, between);
+            let mut taken = b.planes(rows, N);
+            // SAFETY: the same, on the other card.
+            unsafe { b.k.take_planes(&b.stream, read.take, &mut taken, rows, N) }.unwrap();
+            let (got, whole) = all_of(&a, &made, rows);
+            assert!(got == want && whole, "{path:?}, {rows} rows, by message");
+            let host = |end: &End, p: &Act22| p.download(&end.stream, rows * N).unwrap();
+            assert!(
+                host(&b, &taken) == host(&a, &made.planes[0]),
+                "the read there"
+            );
+            wires.check().unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_norm_of_two_cards_parts_is_the_norm_of_their_sum() {
+    let Some([a, b]) = ends() else {
+        return;
+    };
+    const LATENT: usize = 768;
+    let mut rng = Xorshift64Star::new(73);
+    for path in PATHS {
+        let swaps = Swaps::new([&a.stream, &b.stream], 4 * LATENT, path).unwrap();
+        for rows in 1..=4 {
+            let weight = rng.vec_f32(LATENT, 0.0, 2.0);
+            let parts = [0, 1].map(|_| rng.vec_f32(rows * LATENT, -4.0, 4.0));
+            let sum: Vec<f32> = parts[0].iter().zip(&parts[1]).map(|(a, b)| a + b).collect();
+            let norm = |end: &End, x: &[f32], between: Option<Between>| {
+                let (x, w) = (end.up(x), end.up(&weight));
+                let (mut out, mut planes) = (end.zeros(rows * LATENT), end.planes(rows, LATENT));
+                let (s, k, n) = (&end.stream, &end.k, LATENT);
+                match between {
+                    None => k.norm(s, &x, &w, &mut out, &mut planes, rows, n, 1e-5),
+                    // SAFETY: messages of as many words, between the two.
+                    Some(between) => unsafe {
+                        k.norm_between(s, &x, &w, &mut out, &mut planes, rows, n, 1e-5, between)
+                    },
+                }
+                .unwrap();
+                (out, planes)
+            };
+            let made: Vec<_> = [&a, &b]
+                .into_iter()
+                .zip(&parts)
+                .enumerate()
+                .map(|(card, (end, part))| {
+                    let (take, to) = swaps.next(card, rows * LATENT);
+                    assert_ne!(take, WireIn::NONE);
+                    let between = Between {
+                        take,
+                        part: to,
+                        leave: WireOut::NONE,
+                    };
+                    norm(end, part, Some(between))
+                })
+                .collect();
+            let (want, planes) = norm(&a, &sum, None);
+            let host = |end: &End, p: &Act22| p.download(&end.stream, rows * LATENT).unwrap();
+            for (end, (got, got_planes)) in [&a, &b].into_iter().zip(&made) {
+                assert!(end.bits(got) == a.bits(&want), "{path:?}, {rows} rows");
+                assert!(host(end, got_planes) == host(&a, &planes));
+            }
+            swaps.check().unwrap();
+        }
+    }
+}

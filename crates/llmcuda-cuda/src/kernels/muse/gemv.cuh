@@ -20,9 +20,19 @@
 // trip's activation loads. Each row of activations is contracted the
 // same way whatever R, and the lanes are summed by a fixed butterfly, so a
 // row's result does not depend on the rows beside it.
+//
+// `Y`, everywhere below, is `float*` for `y`, or what else `muse_out` leaves
+// a product in (`nemo/stack.cuh`).
 // ---------------------------------------------------------------------------
 
 #define MUSE_IWARPS 4
+
+// Product `n` of row `r` of activations, of `n_rows` each has. Without the
+// `__restrict__` half of a kernel's loads are no longer taken for loads of
+// what nothing writes.
+__device__ __forceinline__ void muse_out(float* __restrict__ y, int r, int n_rows, int n, float v) {
+    y[(long long)r * n_rows + n] = v;
+}
 
 // A small non-negative integer as a float without a conversion: it is the
 // mantissa of 2^23.
@@ -34,11 +44,11 @@ __device__ __forceinline__ float muse_small(unsigned int v) {
 // are the `block`-th block's of n_rows / (MUSE_IWARPS * RPW). Block:
 // MUSE_IWARPS warps. `n_rows % RPW == 0`. The entries are in
 // `gemv_entries.cuh`; `nemo/stack.cuh` has others.
-template <int R, int RPW>
+template <int R, int RPW, class Y>
 __device__ __forceinline__ void muse_gemv_q4k_impl(
     const unsigned char* __restrict__ w, const signed char* __restrict__ xh,
     const unsigned char* __restrict__ xm, const unsigned char* __restrict__ xl,
-    const float* __restrict__ xd, const float* __restrict__ xs, float* __restrict__ y, int n_rows,
+    const float* __restrict__ xd, const float* __restrict__ xs, Y y, int n_rows,
     int k, int block) {
     const int lane = threadIdx.x & 31;
     const int n0 = (block * MUSE_IWARPS + (threadIdx.x >> 5)) * RPW;
@@ -110,7 +120,7 @@ __device__ __forceinline__ void muse_gemv_q4k_impl(
             float v = acc[j][r];
 #pragma unroll
             for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffff, v, o);
-            if (lane == 0) y[(long long)r * n_rows + n0 + j] = v;
+            if (lane == 0) muse_out(y, r, n_rows, n0 + j, v);
         }
 }
 
@@ -172,12 +182,12 @@ __device__ __forceinline__ void muse_stage_store(const uint4 (&st)[MuseStage<R>:
     }
 }
 
-template <int R, int RPW>
+template <int R, int RPW, class Y>
 __device__ __forceinline__ void muse_gemv_q4k_staged_impl(
     unsigned char (*sx)[R * MUSE_XROW],
     const unsigned char* __restrict__ w, const signed char* __restrict__ xh,
     const unsigned char* __restrict__ xm, const unsigned char* __restrict__ xl,
-    const float* __restrict__ xd, const float* __restrict__ xs, float* __restrict__ y, int n_rows,
+    const float* __restrict__ xd, const float* __restrict__ xs, Y y, int n_rows,
     int k, int block) {
     const int lane = threadIdx.x & 31;
     const int n0 = (block * MUSE_IWARPS + (threadIdx.x >> 5)) * RPW;
@@ -265,7 +275,7 @@ __device__ __forceinline__ void muse_gemv_q4k_staged_impl(
             float v = acc[j][r];
 #pragma unroll
             for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffff, v, o);
-            if (lane == 0) y[(long long)r * n_rows + n0 + j] = v;
+            if (lane == 0) muse_out(y, r, n_rows, n0 + j, v);
         }
 }
 
@@ -309,11 +319,11 @@ __device__ __forceinline__ void muse_iq4_codes(const unsigned char* p, int j, in
     ds = muse_h2f(hd.x & 0xffff) * (float)iq4_scale(hd.x, hd.y, j);
 }
 
-template <int R, int RPW>
+template <int R, int RPW, class Y>
 __device__ __forceinline__ void muse_gemv_iq4_impl(
     const unsigned char* __restrict__ w, const signed char* __restrict__ xh,
     const unsigned char* __restrict__ xm, const unsigned char* __restrict__ xl,
-    const float* __restrict__ xd, float* __restrict__ y, int n_rows, int k, int block) {
+    const float* __restrict__ xd, Y y, int n_rows, int k, int block) {
     const int lane = threadIdx.x & 31;
     const int n0 = (block * MUSE_IWARPS + (threadIdx.x >> 5)) * RPW;
     if (n0 >= n_rows) return;
@@ -350,18 +360,18 @@ __device__ __forceinline__ void muse_gemv_iq4_impl(
             float v = acc[a][r];
 #pragma unroll
             for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffff, v, o);
-            if (lane == 0) y[(long long)r * n_rows + n0 + a] = v;
+            if (lane == 0) muse_out(y, r, n_rows, n0 + a, v);
         }
 }
 
 // One row, the activations staged as `muse_gemv_q4k_staged_impl` stages
 // them (the sums too, unread). `k % 512 == 0`.
-template <int R, int RPW>
+template <int R, int RPW, class Y>
 __device__ __forceinline__ void muse_gemv_iq4_staged_impl(
     unsigned char (*sx)[R * MUSE_XROW],
     const unsigned char* __restrict__ w, const signed char* __restrict__ xh,
     const unsigned char* __restrict__ xm, const unsigned char* __restrict__ xl,
-    const float* __restrict__ xd, const float* __restrict__ xs, float* __restrict__ y, int n_rows,
+    const float* __restrict__ xd, const float* __restrict__ xs, Y y, int n_rows,
     int k, int block) {
     const int lane = threadIdx.x & 31;
     const int n0 = (block * MUSE_IWARPS + (threadIdx.x >> 5)) * RPW;
@@ -411,6 +421,6 @@ __device__ __forceinline__ void muse_gemv_iq4_staged_impl(
             float v = acc[a][r];
 #pragma unroll
             for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffff, v, o);
-            if (lane == 0) y[(long long)r * n_rows + n0 + a] = v;
+            if (lane == 0) muse_out(y, r, n_rows, n0 + a, v);
         }
 }

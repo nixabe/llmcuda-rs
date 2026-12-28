@@ -6,17 +6,21 @@ use llmcuda_backend::Backend;
 
 use super::super::inkling::InklingError;
 use super::products::GEMV_MAX_ROWS;
+use super::step::Meet;
 use crate::dev::{Cuda, CudaContext, CudaFunction};
 
 const SRC: &str = concat!(
     "\n",
+    include_str!("../../comm/words.cuh"),
     include_str!("../muse/planes.cuh"),
     include_str!("../hgemm/low_bit.cuh"),
     include_str!("../iq4.cuh"),
     include_str!("../muse/gemv.cuh"),
     include_str!("gemv.cuh"),
     include_str!("stack.cuh"),
+    include_str!("wired.cuh"),
     include_str!("rows.cuh"),
+    include_str!("step.cuh"),
     include_str!("delta.cuh"),
     include_str!("turn.cuh"),
     include_str!("attn.cuh"),
@@ -35,15 +39,22 @@ pub struct NemoKernels {
     pub(super) half: [CudaFunction; 6],
     pub(super) gemv_bf16: CudaFunction,
     pub(super) gemv_f32: CudaFunction,
+    pub(super) widen: CudaFunction,
     /// By rows of activations: of matrices in any format but Q6_K, and in
     /// any but the codebook ones.
     pub(super) stack: [[CudaFunction; GEMV_MAX_ROWS]; 2],
     pub(super) fan_out: CudaFunction,
     pub(super) step: CudaFunction,
+    /// The same of a narrow pass, a row over several blocks, which meet.
+    pub(super) step_narrow: CudaFunction,
+    pub(super) meet: Meet,
+    pub(super) leave: CudaFunction,
+    pub(super) take_planes: CudaFunction,
     pub(super) act: CudaFunction,
     pub(super) route: CudaFunction,
     pub(super) route_quant: CudaFunction,
     pub(super) norm: CudaFunction,
+    pub(super) norm_sum: CudaFunction,
     pub(super) conv: CudaFunction,
     pub(super) carry: CudaFunction,
     pub(super) scan: CudaFunction,
@@ -115,13 +126,19 @@ impl NemoKernels {
             ],
             gemv_bf16: k("nemo_gemv_bf16")?,
             gemv_f32: k("nemo_gemv_f32")?,
+            widen: k("nemo_widen")?,
             stack: [by_rows("nemo_stack")?, by_rows("nemo_stack_q6k")?],
             fan_out: k("nemo_fan_out")?,
             step: k("nemo_step")?,
+            step_narrow: k("nemo_step_narrow")?,
+            meet: Meet::new(ctx)?,
+            leave: k("nemo_leave")?,
+            take_planes: k("nemo_take_planes")?,
             act: k("nemo_act")?,
             route: k("nemo_route")?,
             route_quant: k("nemo_route_quant")?,
             norm: k("nemo_norm")?,
+            norm_sum: k("nemo_norm_sum")?,
             conv: k("nemo_conv")?,
             carry: k("nemo_carry")?,
             scan: k("nemo_scan")?,

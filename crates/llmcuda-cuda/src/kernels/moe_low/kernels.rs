@@ -212,7 +212,7 @@ impl LowExperts {
             .iter()
             .find(|l| l.formats == stacks.formats)
             .ok_or(LowError::Formats(stacks.formats))?;
-        if buffers.shape != *s {
+        if !buffers.shape.has_room_for(s) {
             return Err(LowError::Shape(buffers.shape, "buffers of another shape"));
         }
         let pairs = tokens * s.top_k;

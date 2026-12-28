@@ -102,6 +102,16 @@ pub enum LowMatrix {
 }
 
 impl LowShape {
+    /// Whether buffers for passes over experts of this shape do for `other`'s:
+    /// of as many experts and of the same width outside, and no wider inside.
+    pub fn has_room_for(&self, other: &Self) -> bool {
+        let narrowed = Self {
+            intermediate: other.intermediate,
+            ..*self
+        };
+        narrowed == *other && other.intermediate <= self.intermediate
+    }
+
     /// How this card's part of a file's stack is laid out: `ff_total` is the
     /// file's intermediate width and `ff_start` where this card's
     /// [`Self::intermediate`] of it begins, a multiple of 256.

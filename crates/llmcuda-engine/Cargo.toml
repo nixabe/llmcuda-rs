@@ -483,6 +483,10 @@ name = "nemochonk_split"
 required-features = ["cuda"]
 
 [[test]]
+name = "nemochonk_between_differential"
+required-features = ["cuda"]
+
+[[test]]
 name = "nemochonk_rows_differential"
 required-features = ["cuda"]
 

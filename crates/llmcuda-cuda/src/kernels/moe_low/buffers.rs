@@ -126,7 +126,9 @@ impl Plan {
 }
 
 impl LowBuffers {
-    pub(super) fn new(
+    /// For passes of up to `max_tokens` tokens over experts of `shape`, or
+    /// narrower inside ([`LowShape::has_room_for`]).
+    pub fn new(
         stream: &Arc<CudaStream>,
         shape: LowShape,
         max_tokens: usize,

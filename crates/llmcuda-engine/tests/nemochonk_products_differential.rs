@@ -301,7 +301,7 @@ fn the_four_bit_formats_of_a_wide_pass_match_their_staged_values() {
     let muse = MuseKernels::new(&ctx).unwrap();
     let hg = HgemmKernels::new(&ctx).unwrap();
     let mut rng = Xorshift64Star::new(59);
-    for (n, k) in [(264, 768), (72, 3072)] {
+    for (n, k) in [(264, 768), (72, 3072), (36, 3072), (12, 3072), (4, 3072)] {
         for q4 in [true, false] {
             let name = if q4 { "Q4_K" } else { "IQ4_XS" };
             let (bytes, staged) = if q4 {
@@ -326,7 +326,7 @@ fn the_four_bit_formats_of_a_wide_pass_match_their_staged_values() {
                 let got = half::f16::from_bits(*got).to_f32();
                 assert_eq!(got, *want, "{name} {n} x {k}: weight {i}");
             }
-            for tokens in [9, 200] {
+            for tokens in [9, 200, 1000] {
                 let x = rng.vec_f32(tokens * k, -3.0, 3.0);
                 let xd = Cuda::upload(&stream, &x).unwrap();
                 let mut xh = Cuda::alloc_zeros::<u16>(&stream, tokens * k).unwrap();
@@ -375,9 +375,15 @@ fn a_stack_of_matrices_has_each_ones_own_bits() {
     let grids = codebooks(&stream);
     let mut rng = Xorshift64Star::new(53);
     let k = 1536;
-    // Rows by format, every one, with runs shorter than a block and odd
-    // ones of the float formats.
-    let sizes = [40, 8, 72, 256, 48, 24, 104, 136, 72, 4];
+    // Rows by format, every one, with runs shorter than a block, some of
+    // whole tiles of four alone, and odd ones of the float formats.
+    let sizes = [40, 12, 72, 256, 36, 20, 104, 136, 72, 4];
+    // Of `muse`'s, whose own launch takes eight at a time, the last four are
+    // left out of the stack.
+    let taken = |i: usize| match i {
+        6 | 7 => sizes[i] - 4,
+        _ => sizes[i],
+    };
     let low: Vec<_> = LowBit::ALL
         .iter()
         .zip(sizes)
@@ -427,22 +433,22 @@ fn a_stack_of_matrices_has_each_ones_own_bits() {
             &[4, 6, 6, 4, 6, 6],
             &[2],
         ] {
-            let make = |&i: &usize| Cuda::alloc_zeros::<f32>(&stream, rows * sizes[i]).unwrap();
-            let mut outs: Vec<_> = picked.iter().map(make).collect();
+            let make = |n: usize| Cuda::alloc_zeros::<f32>(&stream, rows * n).unwrap();
+            let mut outs: Vec<_> = picked.iter().map(|&i| make(taken(i))).collect();
             let mut runs: Vec<_> = picked
                 .iter()
                 .zip(&mut outs)
                 .map(|(&i, out)| StackRun {
                     w: weight(i),
                     out,
-                    rows: sizes[i],
+                    rows: taken(i),
                 })
                 .collect();
             nemo.stack(&stream, &planes, &x, &mut runs, rows, k)
                 .unwrap();
             for (i, out) in picked.iter().zip(&outs) {
                 let n = sizes[*i];
-                let mut alone = make(i);
+                let mut alone = make(n);
                 let y = &mut alone;
                 match weight(*i) {
                     StackWeight::Nemo(w) => nemo.gemv(&stream, w, &planes, y, rows, n, k),
@@ -461,8 +467,48 @@ fn a_stack_of_matrices_has_each_ones_own_bits() {
                     values.iter().map(|v| v.to_bits()).collect()
                 };
                 let alone = bits(&alone);
+                let alone = alone.chunks(n).flat_map(|row| &row[..taken(*i)]);
+                let alone: Vec<u32> = alone.copied().collect();
                 assert!(alone.iter().any(|&b| b != 0), "format {i} made nothing");
                 assert!(bits(out) == alone, "{rows} rows, format {i} of {picked:?}");
+            }
+        }
+    }
+}
+
+/// A matrix of a few rows is less than a tile of the wide product, which may
+/// read what lies behind it and has to leave that out.
+#[test]
+fn a_short_matrix_is_not_mixed_with_what_lies_behind_it() {
+    let Some((ctx, stream)) = device() else {
+        return;
+    };
+    let hg = HgemmKernels::new(&ctx).unwrap();
+    let mut rng = Xorshift64Star::new(61);
+    let k = 3072;
+    for n in [4, 12, 20, 36, 72] {
+        let bytes = blocks(n, k, 144, 2, &mut rng);
+        for tokens in [9, 200, 452, 1000] {
+            let x = Cuda::upload(&stream, &rng.vec_f32(tokens * k, -3.0, 3.0)).unwrap();
+            let mut xh = Cuda::alloc_zeros::<u16>(&stream, tokens * k).unwrap();
+            hg.to_half(&stream, &x, &mut xh, tokens * k).unwrap();
+            let room = hg.workspace_elems(tokens, n, k).max(1);
+            let mut with = |behind: u8| -> Vec<u32> {
+                let mut all = bytes.clone();
+                all.resize(bytes.len() + 128 * k / 256 * 144, behind);
+                let all = Cuda::upload(&stream, &all).unwrap();
+                let mut out = Cuda::alloc_zeros::<f32>(&stream, tokens * n).unwrap();
+                let mut ws = Cuda::alloc_zeros::<f32>(&stream, room).unwrap();
+                let w = HalfWeight::Q4K { bytes: &all };
+                let ws = Some(&mut ws);
+                hg.gemm(&stream, w, &xh, &mut out, ws, tokens, n, k, n, false)
+                    .unwrap();
+                let out = Cuda::download(&stream, &out).unwrap();
+                out.iter().map(|v| v.to_bits()).collect()
+            };
+            let clean = with(0);
+            for behind in [0x7f, 0xff, 0x55] {
+                assert!(with(behind) == clean, "{tokens} x {n}, {behind:#x} behind");
             }
         }
     }

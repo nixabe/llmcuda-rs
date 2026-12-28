@@ -9,11 +9,21 @@ use super::super::hgemm::LowBit;
 use super::super::inkling::{InklingError, cfg, need};
 use super::super::muse::Act22;
 use super::kernels::NemoKernels;
-use super::products::{GEMV_MAX_ROWS, NemoWeight, TILES, WARPS};
+use super::products::{GEMV_MAX_ROWS, NemoWeight, TILE, WARPS};
+use super::rows::address;
+use crate::comm::{WireIn, WireOut};
 use crate::dev::{Cuda, CudaFunction, CudaSlice, CudaStream};
 
-/// Most matrices a launch multiplies by. Mirrors `NK_RUNS`.
+/// Most matrices a launch multiplies by, and most whose rows it takes from
+/// another card.
 pub const STACK_RUNS: usize = 6;
+pub const TAKEN_RUNS: usize = 4;
+/// `NK_RUNS`, `NK_TAKE` and `NK_WORDS`.
+const RUNS: usize = STACK_RUNS + TAKEN_RUNS;
+const TAKE: i32 = 10;
+const TAKEN_WORDS: usize = 4;
+/// `NK_FLOAT_ROWS`.
+const FLOAT_ROWS: usize = 1;
 
 /// Bytes of a superblock of 256 weights.
 const Q4K_BYTES: usize = 144;
@@ -79,16 +89,55 @@ pub struct StackRun<'a> {
     pub rows: usize,
 }
 
+/// One matrix of a [`NemoKernels::stack_wired`], and the first of its rows,
+/// which are what this card contracts with.
+#[derive(Debug, Clone, Copy)]
+pub struct WiredRun<'a> {
+    pub w: StackWeight<'a>,
+    /// Rows of the matrix, and those contracted with: as many, or a multiple
+    /// of [`STACK_BLOCK`].
+    pub rows: usize,
+    pub some: usize,
+    /// Where the products go here: the address of `[positions][apart]`
+    /// floats, a row's from the first of them on; or null.
+    pub out: u64,
+    pub apart: usize,
+    /// Where they go for the other card, `[positions][some]` words, or
+    /// [`WireOut::NONE`]. All of a launch's are of one message.
+    pub to: WireOut,
+}
+
+/// Rows of a matrix that the other card contracts with.
+#[derive(Debug, Clone, Copy)]
+pub struct TakenRun {
+    /// Its products, `[positions][rows]` words. All of a launch's are of one
+    /// message.
+    pub from: WireIn,
+    pub rows: usize,
+    /// As a [`WiredRun`]'s.
+    pub out: u64,
+    pub apart: usize,
+}
+
+/// Rows a block takes at most: those that some of a matrix are in wholes of.
+pub const STACK_BLOCK: usize = WARPS * TILE;
+
 /// `NemoStack` of `stack.cuh`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 struct StackArg {
-    w: [u64; STACK_RUNS],
-    aux: [u64; STACK_RUNS],
-    out: [u64; STACK_RUNS],
-    format: [i32; STACK_RUNS],
-    rows: [i32; STACK_RUNS],
-    end: [i32; STACK_RUNS],
+    w: [u64; RUNS],
+    aux: [u64; RUNS],
+    out: [u64; RUNS],
+    to: [u64; RUNS],
+    format: [i32; RUNS],
+    rows: [i32; RUNS],
+    apart: [i32; RUNS],
+    sent: [i32; RUNS],
+    end: [i32; RUNS],
+    from: WireIn,
+    turn: u32,
+    pad: u32,
 }
 
 // SAFETY: `repr(C)`, with the field order and sizes of `stack.cuh`'s
@@ -101,7 +150,7 @@ impl NemoKernels {
     /// formats, `x` `[positions][k]` for the rest. Each product has the bits
     /// of its own launch ([`Self::gemv`], `muse`'s, [`Self::gemv_bf16`]).
     /// `k` is a multiple of 512, and the rows of a run in a block format of
-    /// eight.
+    /// four.
     pub fn stack(
         &self,
         stream: &Arc<CudaStream>,
@@ -111,85 +160,173 @@ impl NemoKernels {
         positions: usize,
         k: usize,
     ) -> Result<(), InklingError> {
-        if runs.is_empty() || runs.len() > STACK_RUNS || positions > GEMV_MAX_ROWS {
+        if runs.is_empty() {
+            return Err(InklingError::Shape("one to six matrices"));
+        }
+        for run in &*runs {
+            need("stack out", run.out.len(), positions * run.rows)?;
+        }
+        let wired = runs.iter().map(|run| WiredRun {
+            w: run.w,
+            rows: run.rows,
+            some: run.rows,
+            out: Cuda::address(&*run.out, stream).raw(),
+            apart: run.rows,
+            to: WireOut::NONE,
+        });
+        // SAFETY: the outputs hold what is written, checked above, and are
+        // borrowed until the launch is on `stream`, which orders it.
+        unsafe { self.stack_of(stream, planes, Some(x), wired, &[], positions, k) }
+    }
+
+    /// [`Self::stack`] of two cards, each with some rows of every matrix:
+    /// `runs` are this one's and `taken` what comes of the other's.
+    ///
+    /// # Safety
+    /// Every `out` holds the products of its rows, on `stream`'s device and in
+    /// its order. The wires are this stream's, and what is taken is left by
+    /// the other card in as many rows.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn stack_wired(
+        &self,
+        stream: &Arc<CudaStream>,
+        planes: &Act22,
+        x: Option<&CudaSlice<f32>>,
+        runs: &[WiredRun<'_>],
+        taken: &[TakenRun],
+        positions: usize,
+        k: usize,
+    ) -> Result<(), InklingError> {
+        // SAFETY: the caller's contract.
+        unsafe { self.stack_of(stream, planes, x, runs.iter().copied(), taken, positions, k) }
+    }
+
+    /// # Safety
+    /// As [`Self::stack_wired`].
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn stack_of<'a>(
+        &self,
+        stream: &Arc<CudaStream>,
+        planes: &Act22,
+        x: Option<&CudaSlice<f32>>,
+        runs: impl ExactSizeIterator<Item = WiredRun<'a>> + Clone,
+        taken: &[TakenRun],
+        positions: usize,
+        k: usize,
+    ) -> Result<(), InklingError> {
+        if runs.len() > STACK_RUNS || taken.len() > TAKEN_RUNS || positions > GEMV_MAX_ROWS {
             return Err(InklingError::Shape(
-                "one to six matrices, at most four rows",
+                "at most six matrices, four taken, four rows",
             ));
         }
-        let whole = |r: &StackRun<'_>| r.rows.is_multiple_of(8) || !r.w.is_blocks();
-        if !k.is_multiple_of(512) || !runs.iter().all(whole) {
+        let mut each = runs.clone();
+        let whole = each.all(|r| {
+            let some = r.some < r.rows && r.some.is_multiple_of(STACK_BLOCK);
+            (r.rows.is_multiple_of(TILE) || !r.w.is_blocks()) && (r.some == r.rows || some)
+        });
+        if !k.is_multiple_of(512) || !whole {
             return Err(InklingError::Shape(
-                "block formats in eights of rows, k a multiple of 512",
+                "block formats in fours of rows, k a multiple of 512",
             ));
         }
         if positions == 0 {
             return Ok(());
         }
-        if runs.iter().any(|r| r.w.is_blocks()) {
+        if runs.clone().any(|r| r.w.is_blocks()) {
             need("stack planes", planes.elements, positions * k)?;
         }
-        if runs.iter().any(|r| !r.w.is_blocks()) {
-            need("stack x", x.len(), positions * k)?;
+        if runs.clone().any(|r| !r.w.is_blocks()) {
+            need("stack x", x.map_or(0, |x| x.len()), positions * k)?;
         }
         // No kernel has Q6_K and the codebook formats, so a stack with both
-        // is two launches.
-        let q6k = runs.iter().any(|r| r.w.is_low_bit(true));
+        // is two launches. What is taken goes with the last.
+        let q6k = runs.clone().any(|r| r.w.is_low_bit(true));
         for (with_q6k, kernels) in [false, true].into_iter().zip(&self.stack) {
-            let here = |r: &&StackRun<'_>| (q6k && !r.w.is_low_bit(false)) == with_q6k;
-            let here = runs.iter().filter(here);
-            let kernel = &kernels[positions - 1];
-            launch(kernel, stream, planes, x, here, positions, k)?;
+            let here = |r: &WiredRun<'_>| (q6k && !r.w.is_low_bit(false)) == with_q6k;
+            let taken = if with_q6k == q6k { taken } else { &[] };
+            let of = StackArg::new(stream, runs.clone().filter(here), taken, positions, k)?;
+            launch(&kernels[positions - 1], stream, planes, x, &of, k)?;
         }
         Ok(())
     }
 }
 
-/// One launch of `kernel` over `runs`, if there are any, in formats it has.
-fn launch<'a, 'b: 'a>(
+impl StackArg {
+    /// `runs`, in formats one kernel has, and then `taken`.
+    fn new<'a>(
+        stream: &Arc<CudaStream>,
+        runs: impl Iterator<Item = WiredRun<'a>>,
+        taken: &[TakenRun],
+        positions: usize,
+        k: usize,
+    ) -> Result<Self, InklingError> {
+        // A block past the last run is none.
+        let mut of = Self {
+            w: [0; RUNS],
+            aux: [0; RUNS],
+            out: [0; RUNS],
+            to: [0; RUNS],
+            format: [0; RUNS],
+            rows: [1; RUNS],
+            apart: [0; RUNS],
+            sent: [0; RUNS],
+            end: [0; RUNS],
+            from: taken.first().map_or(WireIn::NONE, |t| t.from),
+            turn: 0,
+            pad: 0,
+        };
+        let (mut blocks, mut i) = (0, 0);
+        for run in runs {
+            let (format, [w, aux]) = run.w.parts(stream, run.rows, k)?;
+            let tile = if run.w.is_blocks() { TILE } else { FLOAT_ROWS };
+            blocks += run.some.div_ceil(WARPS * tile);
+            (of.w[i], of.aux[i], of.format[i]) = (w, aux, format);
+            (of.out[i], of.to[i]) = (run.out, run.to.address());
+            of.rows[i] = run.rows as i32;
+            of.apart[i] = run.apart as i32;
+            of.sent[i] = run.some as i32;
+            of.end[i] = blocks as i32;
+            of.turn = of.turn.max(run.to.turn());
+            i += 1;
+        }
+        for run in taken {
+            blocks += (positions * run.rows).div_ceil(TAKEN_WORDS * WARPS * 32);
+            (of.w[i], of.out[i], of.format[i]) = (run.from.address(), run.out, TAKE);
+            (of.rows[i], of.apart[i]) = (run.rows as i32, run.apart as i32);
+            of.end[i] = blocks as i32;
+            i += 1;
+        }
+        of.end[i..].fill(blocks as i32);
+        Ok(of)
+    }
+}
+
+/// One launch of `kernel` over the runs of `of`, if they have any rows.
+fn launch(
     kernel: &CudaFunction,
     stream: &Arc<CudaStream>,
     planes: &Act22,
-    x: &CudaSlice<f32>,
-    runs: impl Iterator<Item = &'a StackRun<'b>>,
-    positions: usize,
+    x: Option<&CudaSlice<f32>>,
+    of: &StackArg,
     k: usize,
 ) -> Result<(), InklingError> {
-    let block = WARPS * TILES[positions - 1];
-    let mut of = StackArg {
-        w: [0; STACK_RUNS],
-        aux: [0; STACK_RUNS],
-        out: [0; STACK_RUNS],
-        format: [0; STACK_RUNS],
-        rows: [0; STACK_RUNS],
-        end: [i32::MAX; STACK_RUNS],
-    };
-    let mut blocks = 0;
-    for (i, run) in runs.enumerate() {
-        need("stack out", run.out.len(), positions * run.rows)?;
-        let (format, [w, aux]) = run.w.parts(stream, run.rows, k)?;
-        blocks += run.rows.div_ceil(block);
-        (of.w[i], of.aux[i], of.format[i]) = (w, aux, format);
-        of.out[i] = Cuda::address(&*run.out, stream).raw();
-        of.rows[i] = run.rows as i32;
-        of.end[i] = blocks as i32;
-    }
+    let blocks = of.end[RUNS - 1] as usize;
     if blocks == 0 {
         return Ok(());
     }
-    // A block past the last run is none.
-    let k_i = k as i32;
+    let (k_i, x) = (k as i32, address(x, stream));
     let mut l = Cuda::launch(stream, kernel);
-    l.value(&of)
+    l.value(of)
         .arg(&planes.hi)
         .arg(&planes.mid)
         .arg(&planes.lo)
         .arg(&planes.d)
         .arg(&planes.sum)
-        .arg(x)
+        .arg(&x)
         .arg(&k_i);
-    // SAFETY: a warp its rows of one run, all inside the lengths checked here
-    // and by the caller; the runs' matrices and outputs, reached by address,
-    // are borrowed until the launch is on `stream`, which orders it.
+    // SAFETY: a warp its rows of one run, all inside the lengths checked by
+    // the callers; the runs' matrices and outputs, reached by address, are
+    // borrowed until the launch is on `stream`, which orders it.
     unsafe { l.launch(cfg((blocks, 1, 1), 32 * WARPS as u32, 0)) }?;
     Ok(())
 }

@@ -9,6 +9,8 @@ use super::super::inkling::{InklingError, cfg, need};
 use super::super::moe_low::Quantized;
 use super::super::muse::{Act22, need_planes, push_planes};
 use super::kernels::NemoKernels;
+use super::products::GEMV_MAX_ROWS;
+use super::step::Between;
 use crate::dev::{Cuda, CudaSlice, CudaStream};
 
 /// Threads of a row kernel, and the widest row one takes. Mirror
@@ -49,7 +51,7 @@ pub struct StreamRead<'a> {
 /// `NemoRead` of `rows.cuh`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
-struct ReadArg {
+pub(super) struct ReadArg {
     weight: [f32; 3],
     pad: i32,
     norm: u64,
@@ -74,7 +76,7 @@ impl ReadArg {
         planes: [0; 5],
     };
 
-    fn of(
+    pub(super) fn of(
         read: Option<&StreamRead<'_>>,
         stream: &Arc<CudaStream>,
         rows: usize,
@@ -151,6 +153,13 @@ impl NemoKernels {
         n: usize,
         eps: f32,
     ) -> Result<(), InklingError> {
+        if rows <= GEMV_MAX_ROWS {
+            let write = write.map(|(w, u, u2)| (w, Some(u), u2));
+            // SAFETY: there are no messages.
+            return unsafe {
+                self.step_between(stream, h, write, reads, rows, n, eps, Between::NONE)
+            };
+        }
         if n > MAX_ROW {
             return Err(InklingError::Shape("a row the stream kernel holds"));
         }

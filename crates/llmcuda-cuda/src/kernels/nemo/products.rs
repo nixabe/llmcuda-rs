@@ -14,9 +14,8 @@ use crate::dev::{Cuda, CudaSlice, CudaStream};
 /// Most rows one launch contracts.
 pub const GEMV_MAX_ROWS: usize = 4;
 
-/// Output rows a warp takes, by rows of activations, and warps a block:
-/// what `gemv.cuh` instantiates.
-pub(super) const TILES: [usize; GEMV_MAX_ROWS] = [4, 8, 8, 8];
+/// Output rows a warp takes, and warps a block: what `gemv.cuh` instantiates.
+pub(super) const TILE: usize = 4;
 pub(super) const WARPS: usize = 4;
 
 /// A matrix `[n_rows][k]` the decode products read.
@@ -120,7 +119,7 @@ impl NemoKernels {
 
     /// `y[r][n] = sum_k x[r][k] w[n][k]` for `rows` (at most
     /// [`GEMV_MAX_ROWS`]) rows of activations. A row's result does not
-    /// depend on the rows beside it. `n_rows` is a multiple of eight and `k`
+    /// depend on the rows beside it. `n_rows` is a multiple of four and `k`
     /// of 256.
     #[allow(clippy::too_many_arguments)]
     pub fn gemv(
@@ -133,9 +132,9 @@ impl NemoKernels {
         n_rows: usize,
         k: usize,
     ) -> Result<(), InklingError> {
-        if rows > GEMV_MAX_ROWS || !k.is_multiple_of(256) || !n_rows.is_multiple_of(8) {
+        if rows > GEMV_MAX_ROWS || !k.is_multiple_of(256) || !n_rows.is_multiple_of(TILE) {
             return Err(InklingError::Shape(
-                "at most four rows against whole superblocks, a multiple of eight of them",
+                "at most four rows against whole superblocks, a multiple of four of them",
             ));
         }
         need("gemv planes", planes.elements, rows * k)?;
@@ -154,7 +153,7 @@ impl NemoKernels {
             .arg(&mut *y)
             .arg(&n_i)
             .arg(&k_i);
-        let grid = n_rows.div_ceil(TILES[rows - 1] * WARPS);
+        let grid = n_rows.div_ceil(TILE * WARPS);
         // SAFETY: a warp its tile of output rows below `n_rows`, a multiple
         // of it; it reads those rows of `w` and every activation row, and
         // writes their columns of `y`, inside the lengths checked above.
@@ -210,6 +209,27 @@ impl NemoKernels {
     ) -> Result<(), InklingError> {
         need("gemv bf16 weights", w.len(), 2 * n_rows * k)?;
         self.float_gemv(stream, &self.gemv_bf16, w, x, y, rows, n_rows, k)
+    }
+
+    /// The first `count` values of `w`, bf16, as fp32: a multiple of four.
+    pub fn widen(
+        &self,
+        stream: &Arc<CudaStream>,
+        w: &CudaSlice<u8>,
+        out: &mut CudaSlice<f32>,
+        count: usize,
+    ) -> Result<(), InklingError> {
+        if !count.is_multiple_of(4) {
+            return Err(InklingError::Shape("bf16 values in fours"));
+        }
+        need("widened weights", w.len(), 2 * count)?;
+        need("fp32 weights", out.len(), count)?;
+        let count_i = count as i64;
+        let mut l = Cuda::launch(stream, &self.widen);
+        l.arg(w).arg(out).arg(&count_i);
+        // SAFETY: a thread four values below `count`, which both have.
+        unsafe { l.launch(cfg((count.div_ceil(1024), 1, 1), 256, 0)) }?;
+        Ok(())
     }
 
     /// [`Self::gemv_bf16`] for an fp32 matrix.

@@ -76,6 +76,14 @@ impl WireOut {
             ..self
         }
     }
+
+    pub(crate) fn address(self) -> u64 {
+        self.at
+    }
+
+    pub(crate) fn turn(self) -> u32 {
+        self.turn
+    }
 }
 
 impl WireIn {
@@ -95,6 +103,10 @@ impl WireIn {
             at: self.at + (words * WORD) as u64,
             ..self
         }
+    }
+
+    pub(crate) fn address(self) -> u64 {
+        self.at
     }
 }
 

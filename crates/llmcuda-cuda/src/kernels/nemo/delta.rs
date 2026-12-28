@@ -80,9 +80,11 @@ pub const DELTA_STEPS: usize = 3;
 pub const DELTA_RECORD: usize = DELTA_KEY + DELTA_STEPS * (DELTA_KEY + DELTA_VALUE);
 /// What the scan has beside a record: `ND_GATE`.
 const DELTA_GATES: usize = 12;
-/// Columns of a head's state that a block of the scan has. Mirrors
+/// Columns of a head's state that a warp of the scan has. Mirrors
 /// `ND_COLS`.
 const SCAN_COLS: usize = 8;
+/// Warps of a block of it: half of a head's.
+const SCAN_WARPS: usize = 4;
 /// Rows of a head that a block of the convolution walks down. Mirrors
 /// `ND_RUN`.
 const CONV_RUN: usize = 16;
@@ -180,16 +182,33 @@ impl NemoKernels {
         rows: usize,
         heads: usize,
     ) -> Result<(), InklingError> {
+        let DeltaCarried { hist, state } = of;
+        self.delta_records(stream, x, r, w, hist, mixed, rows, heads)?;
+        self.delta_scan(stream, mixed, state, out, rows, heads)
+    }
+
+    /// The first part of [`Self::delta`]: what the rule reads of every row,
+    /// into `mixed`, and the history moved on.
+    #[allow(clippy::too_many_arguments)]
+    pub fn delta_records(
+        &self,
+        stream: &Arc<CudaStream>,
+        x: DeltaInputs<'_>,
+        r: DeltaRates<'_>,
+        w: DeltaWeights<'_>,
+        hist: &mut CudaSlice<f32>,
+        mixed: &mut CudaSlice<f32>,
+        rows: usize,
+        heads: usize,
+    ) -> Result<(), InklingError> {
         let channels = heads * DELTA_RECORD;
         check(x, r, w, rows, heads)?;
-        of.check(heads)?;
-        let DeltaCarried { hist, state } = of;
+        need("delta history", hist.len(), 3 * channels)?;
         need(
             "delta mixed",
             mixed.len(),
             Self::delta_workspace(rows, heads),
         )?;
-        need("delta out", out.len(), rows * heads * DELTA_VALUE)?;
         if rows == 0 {
             return Ok(());
         }
@@ -222,16 +241,46 @@ impl NemoKernels {
             .arg(&rows_i);
         // SAFETY: a thread a channel, after the convolution on `stream`.
         unsafe { l.launch(cfg((channels.div_ceil(256), 1, 1), 256, 0)) }?;
+        Ok(())
+    }
+
+    /// The rest of it: the rule over the rows, one after another.
+    ///
+    /// It takes its time for the order of the rows and not for the card, most
+    /// of which is free for a kernel that begins behind it on another stream.
+    pub fn delta_scan(
+        &self,
+        stream: &Arc<CudaStream>,
+        mixed: &CudaSlice<f32>,
+        state: &mut CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        rows: usize,
+        heads: usize,
+    ) -> Result<(), InklingError> {
+        need(
+            "delta mixed",
+            mixed.len(),
+            Self::delta_workspace(rows, heads),
+        )?;
+        need("delta state", state.len(), heads * DELTA_KEY * DELTA_VALUE)?;
+        need("delta out", out.len(), rows * heads * DELTA_VALUE)?;
+        if rows == 0 {
+            return Ok(());
+        }
+        let (heads_i, rows_i) = (heads as i32, rows as i32);
+        let records = 4 * rows * heads * DELTA_RECORD;
+        let gates = Cuda::address(mixed, stream).raw() + records as u64;
         let mut l = Cuda::launch(stream, &self.scan);
-        l.arg(&*mixed)
+        l.arg(mixed)
             .arg(&gates)
-            .arg(&mut *state)
-            .arg(&mut *out)
+            .arg(state)
+            .arg(out)
             .arg(&heads_i)
             .arg(&rows_i);
         // SAFETY: a block its own columns of the state; every length checked
         // above.
-        unsafe { l.launch(cfg((heads, DELTA_VALUE / SCAN_COLS, 1), 32, 0)) }?;
+        let blocks = DELTA_VALUE / (SCAN_COLS * SCAN_WARPS);
+        unsafe { l.launch(cfg((heads, blocks, 1), 32 * SCAN_WARPS as u32, 0)) }?;
         Ok(())
     }
 

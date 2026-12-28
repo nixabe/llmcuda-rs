@@ -215,7 +215,12 @@ extern "C" __global__ void nemo_carry(const float* __restrict__ q, const float* 
 // and not once a column. Slot `c` of lane `l` is column `c ^ (l / ND_TEAM)`:
 // what a lane sends to be summed is then what the other one keeps, and a
 // column's sums end in a team of its own.
-// grid: (heads, ND_V / ND_COLS); block: a warp.
+//
+// Most of the card has nothing to do meanwhile, and another stream's kernel
+// can use it if there is room on a processor beside this one's blocks. So a
+// block has several of a head's warps, and there are fewer processors with
+// one. grid: (heads, blocks of a head); block: a warp for every ND_COLS
+// columns.
 #define ND_COLS 8                // columns a warp
 #define ND_TEAM (32 / ND_COLS)   // lanes that correct one of them
 // What a lane reads of a token: its rows of the keys and, behind them, the
@@ -293,8 +298,9 @@ __device__ __forceinline__ float nd_turn(float4 (&s)[ND_COLS], const NdToken& no
 extern "C" __global__ void __launch_bounds__(256) nemo_scan(
     const float* __restrict__ mixed, const float* __restrict__ gates, float* __restrict__ state,
     float* __restrict__ out, int heads, int rows) {
-    const int lane = threadIdx.x, head = blockIdx.x, team = lane / ND_TEAM;
-    const int first = blockIdx.y * ND_COLS, col = first + team;
+    const int lane = threadIdx.x & 31, head = blockIdx.x, team = lane / ND_TEAM;
+    const int first = (blockIdx.y * (blockDim.x >> 5) + (threadIdx.x >> 5)) * ND_COLS;
+    const int col = first + team;
     float4* st = (float4*)(state + ((long long)head * ND_V + first) * ND_K) + lane;
     float4 s[ND_COLS];
 #pragma unroll

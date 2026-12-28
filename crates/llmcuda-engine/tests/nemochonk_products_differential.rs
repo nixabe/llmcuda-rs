@@ -493,7 +493,7 @@ fn a_short_matrix_is_not_mixed_with_what_lies_behind_it() {
             let mut xh = Cuda::alloc_zeros::<u16>(&stream, tokens * k).unwrap();
             hg.to_half(&stream, &x, &mut xh, tokens * k).unwrap();
             let room = hg.workspace_elems(tokens, n, k).max(1);
-            let mut with = |behind: u8| -> Vec<u32> {
+            let with = |behind: u8| -> Vec<u32> {
                 let mut all = bytes.clone();
                 all.resize(bytes.len() + 128 * k / 256 * 144, behind);
                 let all = Cuda::upload(&stream, &all).unwrap();

@@ -222,8 +222,11 @@ fn a_sum_by_runs_is_that_of_the_rounded_on_every_rank() {
         .iter()
         .map(|part| part.iter().map(|v| v.to_f32()).collect())
         .collect();
+    // A block that waits keeps its place on its card, and those of three
+    // ranks can fill one: a fourth there would not get to what they wait for.
+    let most = if cards == 1 { 3 } else { 4 };
     for path in PATHS {
-        for ranks in 2..=4 {
+        for ranks in 2..=most {
             let want = sum(&rounded[..ranks]);
             let config = on(path).with_runs(768 * 3072);
             let mut team = team(ranks, cards, &config);

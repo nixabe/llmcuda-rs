@@ -415,3 +415,14 @@ fn the_constraint_admits_the_reply_and_then_its_end() {
     let admitted = logits.iter().filter(|logit| logit.is_finite()).count();
     assert!(admitted == 1 && logits.last().expect("the end").is_finite());
 }
+
+#[tokio::test]
+async fn a_connection_sends_each_piece_when_it_is_written() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let mut listener = undelayed(listener);
+    let (client, (stream, _)) =
+        tokio::join!(tokio::net::TcpStream::connect(address), listener.accept());
+    client.unwrap();
+    assert!(stream.nodelay().unwrap());
+}

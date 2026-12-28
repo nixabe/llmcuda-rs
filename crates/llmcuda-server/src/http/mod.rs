@@ -40,6 +40,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use axum::Router;
 use axum::response::sse::Event;
 use axum::routing::{get, post};
+use axum::serve::{Listener, ListenerExt};
 use llmcuda_engine::{Engine, RuntimeError, WorkerId};
 use llmcuda_sched::request::RequestId;
 use serde::Serialize;
@@ -664,9 +665,22 @@ pub async fn serve(
         ),
         None => info!("                 text only — image parts are refused (no --mmproj)"),
     }
-    axum::serve(listener, app)
+    axum::serve(undelayed(listener), app)
         .await
         .map_err(|error| error.to_string())
+}
+
+/// `listener`, whose connections send a piece of a stream when it is written.
+/// By default TCP keeps a small piece until the one before it is
+/// acknowledged, which a client may put off for 40 ms: several passes.
+fn undelayed(
+    listener: tokio::net::TcpListener,
+) -> impl Listener<Io = tokio::net::TcpStream, Addr = std::net::SocketAddr> {
+    listener.tap_io(|stream| {
+        if let Err(error) = stream.set_nodelay(true) {
+            warn!("a connection's pieces may be held back: {error}");
+        }
+    })
 }
 
 #[cfg(test)]

@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use llmcuda_backend::{Backend, CaptureScope, Collective, Element, GraphCapture};
-use llmcuda_cuda::comm::{Cause, RUNS_AHEAD};
+use llmcuda_cuda::comm::{Cause, Pair, RUNS_AHEAD, Swaps, Wires};
 use llmcuda_cuda::{Comm, CommConfig, CommError, CommPath, Cuda, Link, Rank, Team};
 
 /// A kernel that waits holds its card, and teams of other tests with it.
@@ -806,4 +806,125 @@ fn a_link_carries_each_message_whole_and_in_order() {
             assert!(got[sent.len()..].iter().all(|&v| v == 0.0));
         }
     }
+}
+
+/// Two streams, of two cards where there are as many.
+fn two_streams(cards: usize) -> [<Cuda as Backend>::Stream; 2] {
+    let first = Cuda::open(0).expect("the first card opens");
+    let second = match cards {
+        1 => Cuda::new_stream(&first),
+        _ => Ok(Cuda::default_stream(
+            &Cuda::open(1).expect("the second card opens"),
+        )),
+    };
+    [
+        Cuda::default_stream(&first),
+        second.expect("a second stream"),
+    ]
+}
+
+/// One thread submits both ends of each exchange, one after the other.
+#[test]
+fn one_thread_drives_both_ends_of_a_pair() {
+    let Some((cards, _exclusive)) = cards() else {
+        return;
+    };
+    let streams = two_streams(cards);
+    let ends = [&streams[0], &streams[1]];
+    const LEN: usize = 3 * 4096;
+    for path in PATHS {
+        let pair = Pair::new(ends, &on(path)).expect("the cards join");
+        let half = |v: f32| half::f16::from_f32(v).to_f32();
+        for round in 0..20 {
+            let parts = [0, 1].map(|rank| floats(2 * round + rank, LEN));
+            let up = |rank: usize| Cuda::upload(ends[rank], &parts[rank]).unwrap();
+            let (mut sums, mut halves, mut rows) = (
+                [up(0), up(1)],
+                [up(0), up(1)],
+                // Each has its own half in place.
+                [up(0), up(1)],
+            );
+            for (rank, buffer) in sums.iter_mut().enumerate() {
+                pair.end(rank).all_reduce_sum(buffer, 0, LEN).unwrap();
+            }
+            for (rank, buffer) in halves.iter_mut().enumerate() {
+                pair.end(rank).all_reduce_sum_half(buffer, 0, LEN).unwrap();
+            }
+            for (rank, buffer) in rows.iter_mut().enumerate() {
+                pair.end(rank).all_gather(buffer, 0, LEN / 2).unwrap();
+            }
+            let want = sum(&parts);
+            let rounded = parts
+                .each_ref()
+                .map(|p| p.iter().map(|&v| half(v)).collect());
+            let want_half = sum(&rounded);
+            let mut want_rows = parts[0][..LEN / 2].to_vec();
+            want_rows.extend(&parts[1][LEN / 2..]);
+            for (rank, stream) in ends.into_iter().enumerate() {
+                Cuda::synchronize(stream).unwrap();
+                let read = |b: &<Cuda as Backend>::Buffer<f32>| Cuda::download(stream, b).unwrap();
+                assert_eq!(differs(&read(&sums[rank]), &want), None);
+                assert_eq!(differs(&read(&halves[rank]), &want_half), None);
+                assert_eq!(differs(&read(&rows[rank]), &want_rows), None);
+                pair.end(rank).check().unwrap();
+            }
+        }
+    }
+}
+
+/// An end that never gets its other half is let go, and the pair goes on.
+#[test]
+fn a_pair_that_lost_an_end_starts_over() {
+    let Some((cards, _exclusive)) = cards() else {
+        return;
+    };
+    let streams = two_streams(cards);
+    let ends = [&streams[0], &streams[1]];
+    let pair = Pair::new(ends, &CommConfig::tensor()).expect("the cards join");
+    for round in 0..3 {
+        let parts = [0, 1].map(|rank| floats(2 * round + rank, 64));
+        let up = |rank: usize| Cuda::upload(ends[rank], &parts[rank]).unwrap();
+        let mut lost = up(round % 2);
+        (pair.end(round % 2))
+            .all_reduce_sum(&mut lost, 0, 64)
+            .unwrap();
+        pair.reset().expect("both cards come to rest");
+        let mut both = [up(0), up(1)];
+        for (rank, buffer) in both.iter_mut().enumerate() {
+            pair.end(rank).all_reduce_sum(buffer, 0, 64).unwrap();
+        }
+        for (rank, stream) in ends.into_iter().enumerate() {
+            Cuda::synchronize(stream).unwrap();
+            let got = Cuda::download(stream, &both[rank]).unwrap();
+            assert_eq!(differs(&got, &sum(&parts)), None);
+            pair.end(rank).check().unwrap();
+        }
+    }
+}
+
+#[test]
+fn messages_have_numbers_of_their_own_each_way() {
+    let Some((cards, _exclusive)) = cards() else {
+        return;
+    };
+    let streams = two_streams(cards);
+    let ends = [&streams[0], &streams[1]];
+    for path in PATHS {
+        let wires = Wires::new(ends, [64, 1000], path).expect("the cards join");
+        assert!(path == CommPath::Auto || !wires.is_direct());
+        let (a, b, back) = (wires.next(1, 1000), wires.next(1, 8), wires.next(0, 64));
+        assert!(a.leave != b.leave && a.take != b.take && a.leave != back.leave);
+        wires.check().unwrap();
+        // What an end leaves is not what it takes, nor what the other leaves.
+        let swaps = Swaps::new(ends, 64, path).expect("the cards join");
+        for _ in 0..9 {
+            let [first, second] = [0, 1].map(|end| swaps.next(end, 64));
+            assert!(first.0 != second.0 && first.1 != second.1);
+        }
+        swaps.next(0, 64);
+        swaps.reset().expect("nothing waits");
+        swaps.check().unwrap();
+    }
+    assert_eq!(Wires::bytes_for([1, 17]), [4 * 16 * 8, 4 * 32 * 8]);
+    assert_eq!(Swaps::bytes_for(17), 4 * 32 * 8);
 }

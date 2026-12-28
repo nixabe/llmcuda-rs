@@ -106,7 +106,11 @@ pub(super) fn joint_source(ranks: usize) -> String {
         ("JOINT_AT", JOINT_AT),
         ("TURNS_JOINT", TURNS_JOINT),
     ];
-    let sources = [include_str!("links.cuh"), include_str!("joint.cuh")];
+    let sources = [
+        super::WORDS_SRC,
+        include_str!("links.cuh"),
+        include_str!("joint.cuh"),
+    ];
     defined(&sizes) + &sources.concat()
 }
 
@@ -132,7 +136,7 @@ fn source(ranks: usize) -> String {
         ("TURNS_SEND", 2 * LANES),
         ("TURNS_RECV", 3 * LANES),
     ];
-    defined(&sizes) + include_str!("links.cuh") + include_str!("comm.cu")
+    defined(&sizes) + super::WORDS_SRC + include_str!("links.cuh") + include_str!("comm.cu")
 }
 
 pub(super) fn grid(blocks: usize) -> LaunchConfig {

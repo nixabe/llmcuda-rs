@@ -3,15 +3,11 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
-use cudarc::driver::{CudaContext, CudaStream, DevicePtr};
-use llmcuda_backend::Backend;
+use cudarc::driver::{CudaContext, CudaStream};
 
 use super::crew::Crew;
-use super::kernels::{Kernels, Links, TURNS};
 use super::mailbox::{self, Shared, Signal, open_path};
-use super::runs::Runs;
 use super::{Comm, CommConfig, CommError, Joined, MAX_RANKS, open};
-use crate::backend::Cuda;
 
 /// One card of a team, as the code that runs on it sees it.
 pub struct Rank {
@@ -35,10 +31,8 @@ impl Rank {
 
     /// Wait until the card has done all the rank has given it.
     fn synchronize(&self) -> Result<(), CommError> {
-        self.stream.synchronize()?;
         let joined = self.comm.joined.as_ref();
-        let runs = joined.and_then(|j| j.runs.as_ref());
-        runs.map_or(Ok(()), Runs::synchronize)
+        joined.map_or_else(|| Ok(self.stream.synchronize()?), |j| j.synchronize())
     }
 }
 
@@ -340,39 +334,19 @@ impl<S: 'static> Team<S> {
         let made: Vec<_> = made.collect();
         self.each(|index, member| {
             let rank = member.rank.as_mut().expect("opened above");
-            let turns = Cuda::alloc_zeros::<u32>(&rank.stream, TURNS)?;
-            let clock = rank.device.attribute(
-                cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_CLOCK_RATE,
-            )?;
             let mut out = [0; MAX_RANKS];
             for (to, row) in at.iter().enumerate() {
                 out[to] = row[index];
             }
-            let links = Links {
-                out,
-                into: at[index],
-                turns: Cuda::address(&turns, &rank.stream).raw(),
-                halt: signal.halt_address(),
-                late: signal.late_address(index),
-                // The clock is in kHz.
-                patience: (config.patience.as_secs_f64() * f64::from(clock) * 1e3) as u64,
-            };
             let mailboxes = made[index].lock().ok().and_then(|mut m| m.take());
-            let kernels = Kernels::new(&rank.stream, links, index, size, config.word_limit)?;
-            let runs =
-                (config.run() > 0).then(|| Runs::new(&rank.stream, &kernels, links, config.run()));
-            let joined = Joined {
-                rank: index,
-                size,
-                kernels,
-                runs: runs.transpose()?,
-                stream: Arc::clone(&rank.stream),
-                relay: (config.relay_words > 0).then_some(relay),
-                signal: Arc::clone(&signal),
-                mailboxes: mailboxes.unwrap_or_default(),
-                turns,
-            };
-            joined.clear()?;
+            let joined = Joined::new(
+                (index, size),
+                &rank.stream,
+                config,
+                (out, at[index]),
+                &signal,
+                mailboxes.unwrap_or_default(),
+            )?;
             rank.comm = Comm {
                 joined: Some(Rc::new(joined)),
             };
@@ -393,32 +367,6 @@ impl Drop for Guard<'_> {
         if let Some(signal) = self.signal {
             signal.raise(self.rank);
         }
-    }
-}
-
-impl Joined {
-    /// Empty the mailboxes this rank reads, and count from zero again. No
-    /// rank may be using them.
-    fn clear(&self) -> Result<(), CommError> {
-        for mailbox in &self.mailboxes {
-            mailbox.clear(&self.stream)?;
-        }
-        let (turns, _record) = self.turns.device_ptr(&self.stream);
-        // SAFETY: the kernels alone write to the counts otherwise, and none
-        // is running.
-        unsafe {
-            cudarc::driver::result::memset_d8_async(
-                turns,
-                0,
-                self.turns.num_bytes(),
-                self.stream.cu_stream(),
-            )
-        }?;
-        self.stream.synchronize()?;
-        if let Some(runs) = &self.runs {
-            runs.clear();
-        }
-        Ok(())
     }
 }
 

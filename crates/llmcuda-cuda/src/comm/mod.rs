@@ -6,6 +6,10 @@
 //! over the cards for a model whose every layer is spread over them, and
 //! passes to the next card for one whose layers are.
 //!
+//! A thread that drives two cards by itself passes messages between their
+//! kernels with [`Wires`], and what one card is done with to the next with a
+//! [`Link`].
+//!
 //! ## How ranks meet
 //!
 //! On their cards, and not on the host. An operation is one kernel, which
@@ -47,25 +51,29 @@ mod crew;
 mod kernels;
 mod link;
 mod mailbox;
+mod pair;
 mod runs;
 mod team;
+mod wire;
 
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use cudarc::driver::{CudaContext, CudaSlice, CudaStream, DevicePtr, DriverError};
+use cudarc::driver::{CudaContext, CudaSlice, CudaStream, DevicePtr, DriverError, sys};
 use llmcuda_backend::{Backend, Collective, Element};
 
 use crate::backend::Cuda;
 pub use kernels::Joint;
-use kernels::{Exchange, Kernels};
+use kernels::{Exchange, Kernels, Links, TURNS};
 pub use link::Link;
 pub use mailbox::{JOINT_BLOCKS, JOINT_THREADS};
 use mailbox::{Relay, Shared, Signal};
+pub use pair::Pair;
 pub use runs::AHEAD as RUNS_AHEAD;
 use runs::Runs;
 pub use team::{Cause, Rank, Team, TeamError};
+pub use wire::{Message, Swaps, WireIn, WireOut, Wires};
 
 /// Cards one team may have.
 pub const MAX_RANKS: usize = 8;
@@ -74,6 +82,10 @@ pub const MAX_RANKS: usize = 8;
 /// carries eight bytes for every four, and saves the fence and the count
 /// that a large exchange ends with.
 const WORD_LIMIT: usize = 16 * 1024;
+
+/// How a kernel waits for a word of another card's, `words.cuh`: ahead of
+/// the source of any that does.
+pub(crate) const WORDS_SRC: &str = include_str!("words.cuh");
 
 /// Which memory ranks may meet in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -445,6 +457,82 @@ impl Collective<Cuda> for Comm {
         // SAFETY: as above.
         unsafe { self.relay(false, x, words) }
     }
+}
+
+impl Joined {
+    /// Rank `rank` of `size` on `stream`: `out` and `into` are where it
+    /// writes to each other rank and where it reads what they write, which is
+    /// in `mailboxes`, its own.
+    fn new(
+        (rank, size): (usize, usize),
+        stream: &Arc<CudaStream>,
+        config: &CommConfig,
+        (out, into): ([u64; MAX_RANKS], [u64; MAX_RANKS]),
+        signal: &Arc<Signal>,
+        mailboxes: Vec<Shared>,
+    ) -> Result<Self, CommError> {
+        let turns = Cuda::alloc_zeros::<u32>(stream, TURNS)?;
+        let links = Links {
+            out,
+            into,
+            turns: Cuda::address(&turns, stream).raw(),
+            halt: signal.halt_address(),
+            late: signal.late_address(rank),
+            patience: clocks(stream.context(), config.patience)?,
+        };
+        let kernels = Kernels::new(stream, links, rank, size, config.word_limit)?;
+        let runs = (config.run() > 0).then(|| Runs::new(stream, &kernels, links, config.run()));
+        let joined = Self {
+            rank,
+            size,
+            kernels,
+            runs: runs.transpose()?,
+            stream: Arc::clone(stream),
+            relay: (config.relay_words > 0).then_some(config.relay()),
+            signal: Arc::clone(signal),
+            mailboxes,
+            turns,
+        };
+        joined.clear()?;
+        Ok(joined)
+    }
+
+    /// Wait until the card has done all that the rank has given it.
+    fn synchronize(&self) -> Result<(), CommError> {
+        self.stream.synchronize()?;
+        self.runs.as_ref().map_or(Ok(()), Runs::synchronize)
+    }
+
+    /// Empty the mailboxes this rank reads, and count from zero again. No
+    /// rank may be using them.
+    fn clear(&self) -> Result<(), CommError> {
+        for mailbox in &self.mailboxes {
+            mailbox.clear(&self.stream)?;
+        }
+        let (turns, _record) = self.turns.device_ptr(&self.stream);
+        // SAFETY: the kernels alone write to the counts otherwise, and none
+        // is running.
+        unsafe {
+            cudarc::driver::result::memset_d8_async(
+                turns,
+                0,
+                self.turns.num_bytes(),
+                self.stream.cu_stream(),
+            )
+        }?;
+        self.stream.synchronize()?;
+        if let Some(runs) = &self.runs {
+            runs.clear();
+        }
+        Ok(())
+    }
+}
+
+/// `wait` in clocks of a card's shader modules.
+fn clocks(context: &Arc<CudaContext>, wait: Duration) -> Result<u64, DriverError> {
+    let rate = sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_CLOCK_RATE;
+    // The rate is in kHz.
+    Ok((wait.as_secs_f64() * f64::from(context.attribute(rate)?) * 1e3) as u64)
 }
 
 /// Open the card at `ordinal` for one rank.

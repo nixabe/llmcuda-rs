@@ -2056,17 +2056,17 @@ CUDA_VISIBLE_DEVICES=1,2 llmcuda \
 | | `tensor` | `layer` |
 | --- | --- | --- |
 | A card has | half of the recurrent heads, half the inner width of every feed-forward block, routed experts' too, and the attention layers' caches whole | layers 0 to 19, or 20 to 39, with their caches |
-| A prompt | is read by both cards, layer by layer: 4,900 to 5,500 tok/s from 7,000 tokens on | by both at once, one pass behind the other: 5,200 to 6,800 |
-| A token | both write, half of each layer: 138 to 160 tok/s, with drafts 155 to 207 | one card's layers after the other's, the idle card helping: 129 to 146, with drafts 131 to 165 |
-| Four sequences | 259 to 305 tok/s in all | 181 to 203 |
+| A prompt | is read by both cards, layer by layer: 5,600 to 5,900 tok/s from 7,000 tokens on | by both at once, one pass behind the other: 5,600 to 6,900 |
+| A token | both write, half of each layer: 149 to 174 tok/s, with drafts 167 to 231 | one card's layers after the other's, the idle card helping: 128 to 150, with drafts 142 to 182 |
+| Four sequences | 270 to 321 tok/s in all | 196 to 222 |
 | Positions of cache, over all slots | about 1.4 million in binary16, 2.4 in `q8_0` | 2.6 and 4.2 |
 
 ([BENCHMARKS.md](BENCHMARKS.md#q4_k_m-over-two-cards) has the figures by
 length.) So `tensor` unless most of the work is reading long prompts that are
 new, or many long conversations are to be kept. With drafts, a new prompt of
-144,000 tokens has its first token after 29 seconds and not 22, which some
-7,000 written tokens make up for; one of 30,000 has it after 5.8 and not 4.8,
-which 800 do, and one of 7,000 as soon. A conversation's next turn reads only
+144,000 tokens has its first token after 25 seconds and not 21, which some
+4,500 written tokens make up for; one of 30,000 has it after 5.2 and not 4.4,
+which 600 do, and one of 7,000 as soon. A conversation's next turn reads only
 what is new in it.
 
 Either way the first card has the image tower, the second the head and the MTP
@@ -2075,20 +2075,30 @@ tower and the block loaded:
 
 | Slots | Cache | `tensor` | `layer` |
 | --- | --- | ---: | ---: |
-| 1 of 614,400 | binary16 | 9.39 and 9.73 | 12.06 and 12.34 |
-| 1 of 1,048,576 | binary16 | 5.25 and 5.07 | 9.99 and 9.75 |
-| 4 of 262,144 | binary16 | 5.20 and 5.03 | 9.95 and 9.71 |
-| 2 of 1,048,576 | binary16 | does not fit | 4.98 and 3.49 |
-| | `q8_0` | 2.73 and 2.25 | 8.73 and 8.17 |
-| 4 of 614,400 | binary16 | does not fit | 3.23 and 1.31 |
-| 4 of 1,048,576 | `q8_0` | does not fit | 2.45 and 0.33 |
+| 1 of 614,400 | binary16 | 9.37 and 9.71 | 12.05 and 12.32 |
+| 1 of 1,048,576 | binary16 | 5.23 and 5.06 | 9.98 and 9.73 |
+| 4 of 262,144 | binary16 | 5.18 and 5.01 | 9.93 and 9.69 |
+| 3 of 614,400 | `q8_0` | 4.21 and 3.92 | 9.45 and 9.09 |
+| 4 of 600,064 | `q8_0` | 1.17 and 0.20 | 7.78 and 7.00 |
+| 4 of 614,400 | binary16 | does not fit | 3.21 and 1.29 |
+| | `q8_0` | does not fit | 7.61 and 6.78 |
+| 2 of 1,048,576 | binary16 | does not fit | 4.96 and 3.47 |
+| | `q8_0` | 2.71 and 2.23 | 8.71 and 8.15 |
+| 4 of 1,048,576 | `q8_0` | does not fit | 2.43 and 0.31 |
 
 Loaded and used, of these: one slot of 614,400 under either, with a prompt of
-589,000 tokens, and without the tower four of 262,144 under either, with
+589,000 tokens; the tensor split's three of 614,400 and four of 600,064, with
+555,000 in each; and without the tower four of 262,144 under either, with
 133,000 in each; the layer split's two of 1,048,576 and four of 614,400 before
 the cards helped each other, which takes 0.5 to 0.8 GiB of each. Where that is
-not left, a layer split does without it, and writes 109 tok/s where it would
-write 144 (3,231 tokens in, no drafts).
+not left, a layer split does without it, and writes 115 tok/s where it would
+write 147 (3,231 tokens in, no drafts).
+
+**Three or four conversations of 600,000 tokens** take the command above with
+`-c 1843200 -s 3` or `-c 2400256 -s 4`, and `-ctk q8_0 -ctv q8_0`. Three that
+write at once have 94 to 97 tok/s each up to 30,000 tokens and 58 at 557,000;
+four have 75 to 81 and 45. Four leave 0.2 GiB of the second card, so nothing
+else can use it.
 
 A tensor split is over two cards, no more and no fewer. In a layer split only
 two that reach each other's memory help each other.

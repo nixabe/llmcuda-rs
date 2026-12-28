@@ -280,6 +280,12 @@ same time. A row of a product is the same sum wherever it is computed, so the
 pass has the same bits shared or not, and it is shared whenever the other card
 is free. Prompts, caches and checkpoints know nothing of it.
 
+**A layer's routed experts run beside its mixer**, on a second stream of the
+card (`device/beside.rs`), with any split and none: both read the streams as
+the layer finds them. In a pass of a few rows they begin with the layer. In one
+of a prompt's they begin with the recurrent scan, which takes long and uses
+little of the card. So their part of a pass's scratch is no other block's.
+
 **Split by tensor, both cards run every layer** (`nemochonk/cuda/halves.rs`),
 each with half of the recurrent heads and half the inner width of every
 feed-forward block. The streams, the router and the attention layers' caches

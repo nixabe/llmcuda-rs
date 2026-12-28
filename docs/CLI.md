@@ -820,8 +820,8 @@ For `hy_v4_flash` on two cards `tensor` decodes a token in 13 ms where `layer`
 takes 20, and `layer` reads a long prompt about a sixth faster
 ([BENCHMARKS.md](BENCHMARKS.md#hy41-flash-hy_v4_flash)): `tensor`, unless the
 answers are short and the prompts long and new. For `nemochonk` it is the same
-choice: `tensor` writes 7 to 26% faster for one sequence and 34 to 53% for
-several, `layer` reads a long prompt 20 to 30% faster and has room for twice
+choice: `tensor` writes 16 to 28% faster for one sequence and 26 to 45% for
+several, `layer` reads a long prompt 16 to 21% faster and has room for twice
 the context ([MODEL.md](MODEL.md#q4_k_m-over-two-cards)).
 
 The names are llama.cpp's. **A model has to be written for a mode.**

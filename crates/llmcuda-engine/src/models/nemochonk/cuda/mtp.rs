@@ -35,7 +35,7 @@ use smallvec::{SmallVec, smallvec};
 use super::dims::Dims;
 use super::layer::{Run, Share, Shares, Then};
 use super::load::{ALONE, Loader, Place, Upload};
-use super::model::{Layer, NemoModel, Read};
+use super::model::{Layer, Mixer, NemoModel, Read};
 use super::pass::NemoPass;
 use super::share::Aid;
 use super::state::{DraftState, LayerState, NemoState, UNREAD_ROWS};
@@ -146,22 +146,33 @@ struct Trunk<'a> {
     rest: Option<&'a CudaSlice<f32>>,
 }
 
+/// What is wanted of the block's rows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Wanted {
+    /// What the ones after them read of them: it is one layer, so its keys
+    /// and values.
+    Cache,
+    /// The head's input of each too.
+    Rows,
+}
+
 impl NemoPass {
     /// See [`Self::note`]: a pass of drafts still fits after that many.
     pub const UNREAD: usize = UNREAD_ROWS - GEMV_MAX_ROWS;
 
     /// The block over the rows [`Self::pair`] made the streams of, those of
-    /// `shares`; leaves the head's input of each.
+    /// `shares`.
     fn over<'a>(
         &mut self,
         stream: &Arc<CudaStream>,
         model: &NemoModel,
         mtp: &'a NemoMtp,
         shares: Shares<'a>,
+        wanted: Wanted,
     ) -> Res<()> {
         // The block is whole on this card, also where the layers are halves.
         let apart = self.joint.take();
-        let done = self.over_alone(stream, model, mtp, shares);
+        let done = self.over_alone(stream, model, mtp, shares, wanted);
         self.joint = apart;
         done
     }
@@ -171,23 +182,15 @@ impl NemoPass {
         stream: &Arc<CudaStream>,
         model: &NemoModel,
         mtp: &'a NemoMtp,
-        shares: Shares<'a>,
+        mut shares: Shares<'a>,
+        wanted: Wanted,
     ) -> Res<()> {
         let rows = shares.iter().map(|share| share.rows).sum();
         let reads = [Some((&mtp.token.0, false)), Some((&mtp.trunk.0, false))];
         self.exchange(stream, model, None, reads, rows, None)?;
-        let mut p = Products {
-            stream,
-            model,
-            scratch: &self.scratch,
-            fp32: &mut self.fp32,
-            library: &mut self.library,
-            parts: &self.parts,
-            rows,
-            shared: None,
-            joint: None,
-            from: 0,
-        };
+        let (scratch, parts) = (&self.scratch, &self.parts);
+        let (fp32, library) = (&mut self.fp32, &mut self.library);
+        let mut p = Products::new(stream, model, scratch, fp32, library, parts, rows);
         p.run(&mtp.token.1, &self.x, &self.parts.out)?;
         p.run(&mtp.trunk.1, &self.routed, &self.parts.out2)?;
         let enter = Some(Wrote {
@@ -195,6 +198,14 @@ impl NemoPass {
             experts: true,
             part: false,
         });
+        if let (Wanted::Cache, Mixer::Attention(w)) = (wanted, &mtp.layer.mixer) {
+            let reads = [Some((&mtp.layer.read, false)), None];
+            self.exchange(stream, model, enter, reads, rows, None)?;
+            let (scratch, parts) = (&self.scratch, &self.parts);
+            let (fp32, library) = (&mut self.fp32, &mut self.library);
+            let mut p = Products::new(stream, model, scratch, fp32, library, parts, rows);
+            return self.mixer.remember(&mut p, w, &mut shares, &self.x);
+        }
         self.step(stream, model, enter, Then::Layer(&mtp.layer), rows, None)?;
         let run = Run {
             layer: &mtp.layer,
@@ -237,6 +248,31 @@ impl NemoPass {
         state: &mut NemoState,
         rows: usize,
     ) -> Res<()> {
+        self.follow_for(stream, model, mtp, state, rows, Wanted::Cache)
+    }
+
+    /// [`Self::follow`] to the block's end, which nothing reads of a prompt:
+    /// for a test, that finds its rows in [`Self::hidden`].
+    pub fn follow_through(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        model: &NemoModel,
+        mtp: &NemoMtp,
+        state: &mut NemoState,
+        rows: usize,
+    ) -> Res<()> {
+        self.follow_for(stream, model, mtp, state, rows, Wanted::Rows)
+    }
+
+    fn follow_for(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        model: &NemoModel,
+        mtp: &NemoMtp,
+        state: &mut NemoState,
+        rows: usize,
+        wanted: Wanted,
+    ) -> Res<()> {
         let n = model.hidden();
         let position = state.position;
         let draft = state.draft.as_mut().ok_or_else(|| err("no draft state"))?;
@@ -266,7 +302,7 @@ impl NemoPass {
             return Ok(());
         }
         let shares = alone(&mut draft.cache, first, count);
-        self.over(stream, model, mtp, shares)
+        self.over(stream, model, mtp, shares, wanted)
     }
 
     /// Leave `rows` rows of the last pass, a narrow one, from its row `from`
@@ -302,6 +338,18 @@ impl NemoPass {
         state: &mut NemoState,
         tokens: &[u32],
     ) -> Res<()> {
+        self.catch_up_for(stream, model, mtp, state, tokens, Wanted::Cache)
+    }
+
+    fn catch_up_for(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        model: &NemoModel,
+        mtp: &NemoMtp,
+        state: &mut NemoState,
+        tokens: &[u32],
+        wanted: Wanted,
+    ) -> Res<()> {
         let rows = tokens.len();
         let n = model.hidden();
         let draft = state.draft.as_mut().ok_or_else(|| err("no draft state"))?;
@@ -334,7 +382,8 @@ impl NemoPass {
             Cuda::copy(stream, trunk, rows * n, &mut aside, 0, len).map_err(err)?;
             Cuda::copy(stream, &aside, 0, trunk, 0, len).map_err(err)?;
         }
-        self.over(stream, model, mtp, alone(&mut draft.cache, first, rows))
+        let shares = alone(&mut draft.cache, first, rows);
+        self.over(stream, model, mtp, shares, wanted)
     }
 
     /// Draft what follows `tokens`, the ones after each of the trunk's rows
@@ -375,7 +424,7 @@ impl NemoPass {
             return Err(err("no row to draft from"));
         }
         let n = model.hidden();
-        self.catch_up(stream, model, mtp, state, tokens)?;
+        self.catch_up_for(stream, model, mtp, state, tokens, Wanted::Rows)?;
         let mut rows = tokens.len();
         loop {
             // The head's input is also what the next token's row reads.
@@ -399,7 +448,8 @@ impl NemoPass {
             self.pair(stream, model, &embedding, trunk)?;
             rows = 1;
             let draft = state.draft.as_mut().ok_or_else(|| err("no draft state"))?;
-            self.over(stream, model, mtp, alone(&mut draft.cache, at, 1))?;
+            let shares = alone(&mut draft.cache, at, 1);
+            self.over(stream, model, mtp, shares, Wanted::Rows)?;
         }
     }
 
@@ -469,7 +519,7 @@ impl NemoPass {
                 rows,
             }
         });
-        self.over(stream, model, mtp, shares.collect())?;
+        self.over(stream, model, mtp, shares.collect(), Wanted::Rows)?;
         let hidden = self.scratch.get(stream, &self.x.full);
         let mut last = self.scratch.get(stream, &self.last.full);
         let mut end = 0;

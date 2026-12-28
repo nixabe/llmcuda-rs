@@ -23,6 +23,7 @@ use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::device::driver_available;
 use llmcuda_engine::cache::buffer::Home;
+use llmcuda_engine::models::nemochonk::NemoError;
 use llmcuda_engine::models::nemochonk::cuda::{
     NemoCheckpoint, NemoModel, NemoMtp, NemoPass, NemoState,
 };
@@ -35,6 +36,16 @@ use nemochonk_common::FileWeights;
 const CAPACITY: usize = 2600;
 /// Greedy tokens decoded where the bits are compared.
 const TOKENS: usize = 90;
+
+/// [`NemoPass::follow`], or [`NemoPass::follow_through`].
+type Follow = fn(
+    &mut NemoPass,
+    &Arc<CudaStream>,
+    &NemoModel,
+    &NemoMtp,
+    &mut NemoState,
+    usize,
+) -> Result<(), NemoError>;
 
 struct Rig {
     stream: Arc<CudaStream>,
@@ -74,6 +85,10 @@ impl Rig {
     /// Read `prompt` in passes of `piece`, the block behind the trunk, and
     /// give the token after it.
     fn enter(&mut self, prompt: &[u32], piece: usize) -> u32 {
+        self.enter_with(prompt, piece, NemoPass::follow)
+    }
+
+    fn enter_with(&mut self, prompt: &[u32], piece: usize, follow: Follow) -> u32 {
         let (stream, model, state) = (&self.stream, &self.model, &mut self.state);
         state.reset(stream).unwrap();
         let mut next = 0;
@@ -82,9 +97,8 @@ impl Rig {
                 .run(stream, model, state, tokens, 1, None)
                 .unwrap();
             next = self.pass.greedy(stream, model, 1).unwrap()[0] as u32;
-            self.pass
-                .follow(stream, model, &self.mtp, state, tokens.len())
-                .unwrap();
+            let rows = tokens.len();
+            follow(&mut self.pass, stream, model, &self.mtp, state, rows).unwrap();
         }
         next
     }
@@ -137,7 +151,7 @@ impl Rig {
             .unwrap();
         let trunk = Cuda::download(stream, &self.pass.hidden(stream)).unwrap();
         self.pass
-            .follow(stream, model, &self.mtp, state, prompt.len())
+            .follow_through(stream, model, &self.mtp, state, prompt.len())
             .unwrap();
         // The last row waits for its token.
         let rows = prompt.len() - 1;
@@ -425,6 +439,18 @@ impl Rig {
         }
     }
 
+    /// The block takes from a prompt what its later rows read, and no more:
+    /// the same drafts, and as sure of them, as when it is taken through.
+    fn a_prompt_is_read_as_far_as_it_is_wanted(&mut self, prompt: &[u32], piece: usize) {
+        let mut text = prompt.to_vec();
+        text.push(self.enter(prompt, piece));
+        let drafted = self.draft(&text);
+        let next = self.enter_with(prompt, piece, NemoPass::follow_through);
+        assert_eq!(next, text[prompt.len()]);
+        assert_eq!(self.draft(&text), drafted, "in passes of {piece}");
+        println!("read for its cache or through, the block drafts {drafted:?}");
+    }
+
     /// The same drafts from a checkpoint as from where it was taken.
     fn a_checkpoint_holds_what_the_block_has_not_read(&mut self, prompt: &[u32]) {
         let mut text = prompt.to_vec();
@@ -510,6 +536,10 @@ fn drafts_are_good_and_leave_no_trace() {
     }
     rig.state = rig.new_state(KvCacheType::Q8_0);
     rig.a_checkpoint_holds_what_the_block_has_not_read(&text[..1500]);
+    // In wide passes, and with one of a few rows at the end.
+    for (prompt, piece) in [(1500, 700), (2403, 800)] {
+        rig.a_prompt_is_read_as_far_as_it_is_wanted(&text[..prompt], piece);
+    }
     let foreseen = [40, 1000, 2000].map(|prompt| rig.foreseen(&text[..prompt]));
     println!("of three tokens drafted the text's were {foreseen:.2?}");
     assert!(foreseen.iter().sum::<f64>() > 3.0, "{foreseen:?}");

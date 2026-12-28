@@ -317,6 +317,21 @@ impl MixerPass {
         }
     }
 
+    /// Of [`Self::attention`] only what the rows after these read of them:
+    /// their keys, values and index keys in the caches.
+    pub(super) fn remember(
+        &mut self,
+        p: &mut Products<'_>,
+        w: &Attention,
+        shares: &mut [Share<'_>],
+        x: &Input,
+    ) -> Res<()> {
+        let to = &self.attention;
+        let all = [(&w.k, &to.k), (&w.v, &to.v), (&w.index_k, &to.index_k)];
+        p.run_all(x, &all)?;
+        Reads::append(p, w, shares, to).map(drop)
+    }
+
     /// The positions each row past the budget reads.
     fn select(&mut self, p: &mut Products<'_>, w: &Attention, x: &Input, read: &Reads) -> Res<()> {
         let (stream, model, rows) = (p.stream, p.model, p.rows);

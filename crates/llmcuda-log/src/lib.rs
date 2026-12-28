@@ -55,6 +55,10 @@
 //! `INFO`, `DEBUG` and `TRACE` go to stdout; `WARN` and `ERROR` go to stderr.
 //! That keeps `gguf-info model.gguf | less` piping a clean table while a
 //! warning still reaches a terminal whose stdout has been redirected away.
+//! Whoever logs waits until the line is written, except in a server that is up
+//! ([`behind`]).
+
+mod behind;
 
 use std::fmt;
 use std::str::FromStr;
@@ -65,6 +69,9 @@ use tracing_subscriber::fmt::format::Writer;
 use tracing_subscriber::fmt::writer::MakeWriterExt;
 use tracing_subscriber::fmt::{FmtContext, FormatEvent, FormatFields};
 use tracing_subscriber::registry::LookupSpan;
+
+use behind::Console;
+pub use behind::{Behind, behind};
 
 /// The verbosity settings `--log-level` accepts.
 ///
@@ -224,9 +231,9 @@ pub fn init(level: LogLevel, explicit: bool) -> bool {
     // Tool output on stdout, diagnostics on stderr — the ordinary Unix split,
     // so `gguf-info model.gguf | less` still pipes a clean table and a warning
     // still reaches a terminal that has had its stdout redirected away.
-    let writer = std::io::stdout
+    let writer = (|| Console::Out)
         .with_min_level(Level::INFO)
-        .or_else(std::io::stderr.with_max_level(Level::WARN));
+        .or_else((|| Console::Err).with_max_level(Level::WARN));
 
     let installed = tracing_subscriber::fmt()
         .with_env_filter(filter)

@@ -139,7 +139,9 @@ Every binary takes the same flag, `--log-level info | debug | trace`
 every level the flag accepts, and offering them as values would only let a
 caller hide problems. `INFO`, `DEBUG` and `TRACE` go to stdout and
 `WARN`/`ERROR` to stderr, so piping a table somewhere still leaves
-diagnostics on the terminal. `RUST_LOG` is honoured when the flag is absent,
+diagnostics on the terminal. While a server answers requests a thread of its
+own writes its lines (`llmcuda_log::behind`), so that no card's thread waits
+for a disk or a pipe. `RUST_LOG` is honoured when the flag is absent,
 including per-target directives (`RUST_LOG=llmcuda_engine::weights=trace`); an
 explicit `--log-level` overrides it and says so.
 

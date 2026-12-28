@@ -106,6 +106,8 @@ fn run() -> Checked<()> {
         decisions,
         decision_max_length: args.decision_max_tokens as usize,
     };
+    // A card's thread logs the end of a request with its last tokens in hand.
+    let _behind = llmcuda_log::behind();
     match runtime.block_on(http::serve(engine, tokenizer, &address, server)) {
         Ok(()) => Ok(()),
         Err(failure) => {

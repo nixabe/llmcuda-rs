@@ -58,17 +58,15 @@ pub(super) enum Mixer {
 }
 
 impl Mixer {
-    /// Whether a matrix that reads the mixer's input is fp32.
+    /// Whether something reads the mixer's input in fp32: a matrix, or the
+    /// norm before the indexer's queries.
     pub(super) fn reads_fp32(&self) -> bool {
         match self {
             Self::Recurrent(w) => {
                 let all = [&w.q, &w.k, &w.v, &w.gate, &w.alpha, &w.beta];
                 all.iter().any(|m| m.in_fp32())
             }
-            Self::Attention(w) => {
-                let all = [&w.q, &w.k, &w.v, &w.index_k, &w.index_weight];
-                all.iter().any(|m| m.in_fp32())
-            }
+            Self::Attention(_) => true,
         }
     }
 }

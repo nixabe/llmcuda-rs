@@ -75,22 +75,31 @@ pub(super) struct Run<'a> {
 /// narrow one in what reads it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Phase {
+    /// The routed experts, which read what the mixer does and nothing it
+    /// makes: they begin here, on the second stream, and all up to
+    /// [`Self::Sum`] runs beside them.
+    Route,
     /// The mixer, up to its output.
     Mix,
     /// The streams' step to the feed-forward block.
     Enter,
-    /// The routed experts, up to their sum. In a narrow pass the MLP beside
-    /// them began with the step before.
-    Route,
-    /// The rest of the feed-forward block, up to its output.
+    /// The MLP, up to its output.
     Feed,
-    /// The streams' step to the next layer.
+    /// The end of the routed experts, and in a wide pass their sum.
+    Sum,
+    /// What they add, and the streams' step to the next layer.
     Leave,
 }
 
 impl Phase {
-    pub(super) const ALL: [Self; 5] =
-        [Self::Mix, Self::Enter, Self::Route, Self::Feed, Self::Leave];
+    pub(super) const ALL: [Self; 6] = [
+        Self::Route,
+        Self::Mix,
+        Self::Enter,
+        Self::Feed,
+        Self::Sum,
+        Self::Leave,
+    ];
 }
 
 impl<'a> Then<'a> {
@@ -158,13 +167,6 @@ impl<'a> Run<'a> {
     }
 }
 
-/// Whether the MLP of a block runs beside its routed experts, on a second
-/// stream: neither fills the card in a narrow pass. Another card that works
-/// on the pass has it instead.
-fn is_aside(f: &FeedForward, rows: usize, aid: Option<&Aid<'_>>) -> bool {
-    f.experts.is_some() && is_narrow(rows) && aid.is_none()
-}
-
 impl NemoPass {
     /// A layer whose inputs are read, and the inputs of what follows it.
     pub(super) fn layer(
@@ -182,7 +184,7 @@ impl NemoPass {
             match phase {
                 Phase::Mix => tap("read", run.l, &self.scratch.get(stream, &self.mixer.read))?,
                 Phase::Leave => tap("l_out", run.l, &self.scratch.get(stream, &self.parts.h))?,
-                Phase::Enter | Phase::Route | Phase::Feed => {}
+                Phase::Route | Phase::Enter | Phase::Feed | Phase::Sum => {}
             }
         }
         Ok(())
@@ -209,18 +211,14 @@ impl NemoPass {
         };
         match (phase, ffn) {
             (Phase::Enter, Some(f)) => {
-                let aside = is_aside(f, rows, aid.as_deref());
-                self.step(stream, model, Some(mixed), Then::Block(f), rows, aid)?;
-                if !aside {
-                    return Ok(());
-                }
-                let beside = Arc::clone(&self.beside);
-                beside.fork(stream)?;
-                return beside.run(|beside| self.block(beside, model, f, rows, None));
+                return self.step(stream, model, Some(mixed), Then::Block(f), rows, aid);
             }
             (Phase::Leave, _) => {
                 if let Some(aid) = &mut aid {
                     aid.go_on();
+                }
+                if let Some(e) = layer.experts() {
+                    self.widen(stream, model, e, rows)?;
                 }
                 let wrote = ffn.map_or(mixed, |f| Wrote {
                     write: &f.write,
@@ -229,53 +227,84 @@ impl NemoPass {
                 });
                 return self.step(stream, model, Some(wrote), run.then, rows, aid);
             }
+            (Phase::Feed, Some(f)) => {
+                return match aid {
+                    Some(aid) if aid.has_block() => Ok(()),
+                    aid => self.block(stream, model, f, rows, aid),
+                };
+            }
             _ => {}
         }
-        let mut p = Products {
-            stream,
-            model,
-            scratch: &self.scratch,
-            fp32: &mut self.fp32,
-            library: &mut self.library,
-            parts: &self.parts,
-            rows,
-            shared: None,
-            joint: self.joint.as_ref(),
-            from: 0,
-        };
+        let beside = Arc::clone(&self.beside);
+        let (scratch, parts) = (&self.scratch, &self.parts);
+        let (fp32, library) = (&mut self.fp32, &mut self.library);
+        let mut p = Products::new(stream, model, scratch, fp32, library, parts, rows);
+        p.joint = self.joint.as_ref();
         match (phase, ffn) {
             (Phase::Mix, _) => {
                 p.shared = aid.and_then(|aid| aid.products());
                 let (x, out, shares) = (&self.x, &self.parts.out, &mut run.shares);
+                // A wide pass's experts begin with the recurrence, which would
+                // have the card to itself.
+                let routed = layer.experts().filter(|_| !is_narrow(rows));
+                let experts = &mut self.experts;
+                let mut meanwhile = |p: &mut Products<'_>| {
+                    let Some(e) = routed else { return Ok(()) };
+                    beside.fork(stream)?;
+                    let mut p = p.on(&beside.stream);
+                    beside.run(|_| experts.run(&mut p, (e, run.experts)))
+                };
                 match &layer.mixer {
                     Mixer::Recurrent(w) => {
                         let parts = self.drafts.as_mut().zip(run.kept);
                         let kept = parts.map(|(parts, at)| parts.kept_at(at));
-                        self.mixer.recurrent(&mut p, w, shares, x, out, kept)
+                        self.mixer
+                            .recurrent(&mut p, w, shares, (x, out), kept, meanwhile)
                     }
-                    Mixer::Attention(w) => self.mixer.attention(&mut p, w, shares, x, out),
+                    Mixer::Attention(w) => {
+                        meanwhile(&mut p)?;
+                        self.mixer.attention(&mut p, w, shares, x, out)
+                    }
                 }
             }
-            (
-                Phase::Route,
-                Some(FeedForward {
-                    experts: Some(e), ..
-                }),
-            ) => self.experts.run(&mut p, (e, run.experts), &self.routed),
-            (Phase::Feed, Some(f)) => {
-                if let Some(e) = &f.experts {
-                    self.experts.widen(&mut p, e, &self.parts.out2)?;
+            (Phase::Route, Some(f)) => {
+                let Some(e) = &f.experts else { return Ok(()) };
+                if !is_narrow(rows) {
+                    return self.experts.pick(&mut p, (e, run.experts), &self.routed);
                 }
-                if is_aside(f, rows, aid.as_deref()) {
-                    return Ok(self.beside.join(stream)?);
-                }
-                match aid {
-                    Some(aid) if aid.has_block() => Ok(()),
-                    aid => self.block(stream, model, f, rows, aid),
-                }
+                beside.fork(stream)?;
+                p.stream = &beside.stream;
+                self.experts.pick(&mut p, (e, run.experts), &self.routed)?;
+                beside.run(|_| self.experts.run(&mut p, (e, run.experts)))
+            }
+            (Phase::Sum, Some(f)) if f.experts.is_some() && !is_narrow(rows) => {
+                beside.join(stream)?;
+                self.experts.add_up(&p, run.experts)
             }
             _ => Ok(()),
         }
+    }
+
+    /// What the routed experts add, of their sums.
+    fn widen(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        model: &NemoModel,
+        e: &Experts,
+        rows: usize,
+    ) -> Res<()> {
+        let beside = Arc::clone(&self.beside);
+        let narrow = is_narrow(rows);
+        let (scratch, parts) = (&self.scratch, &self.parts);
+        let (fp32, library) = (&mut self.fp32, &mut self.library);
+        let on = if narrow { &beside.stream } else { stream };
+        let mut p = Products::new(on, model, scratch, fp32, library, parts, rows);
+        p.joint = self.joint.as_ref();
+        if !narrow {
+            return self.experts.widen(&mut p, e, &self.parts.out2);
+        }
+        beside.run(|_| self.experts.widen(&mut p, e, &self.parts.out2))?;
+        Ok(beside.join(stream)?)
     }
 
     /// A block's MLP, some rows of its products another card's if there is an
@@ -288,23 +317,12 @@ impl NemoPass {
         rows: usize,
         aid: Option<&mut Aid<'_>>,
     ) -> Res<()> {
-        let mut p = Products {
-            stream,
-            model,
-            scratch: &self.scratch,
-            fp32: &mut self.fp32,
-            library: &mut self.library,
-            parts: &self.parts,
-            rows,
-            shared: None,
-            joint: self.joint.as_ref(),
-            from: 0,
-        };
+        let (scratch, parts) = (&self.scratch, &self.parts);
+        let (fp32, library) = (&mut self.fp32, &mut self.library);
+        let mut p = Products::new(stream, model, scratch, fp32, library, parts, rows);
+        p.joint = self.joint.as_ref();
         let mut aid = aid.filter(|aid| aid.has_rest());
-        let up = match is_narrow(rows) {
-            true => &self.parts.up_narrow,
-            false => &self.parts.up,
-        };
+        let up = &self.parts.up;
         match &mut aid {
             Some(aid) => {
                 let own = f.up.own();

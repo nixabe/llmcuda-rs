@@ -331,18 +331,11 @@ impl NemoPass {
             None => None,
         };
         self.last.quantize(stream, model, &self.scratch, rows, n)?;
-        let mut p = Products {
-            stream,
-            model,
-            scratch: &self.scratch,
-            fp32: &mut self.fp32,
-            library: &mut self.library,
-            parts: &self.parts,
-            rows,
-            shared,
-            joint: self.joint.as_ref(),
-            from: 0,
-        };
+        let (scratch, parts) = (&self.scratch, &self.parts);
+        let (fp32, library) = (&mut self.fp32, &mut self.library);
+        let mut p = Products::new(stream, model, scratch, fp32, library, parts, rows);
+        p.shared = shared;
+        p.joint = self.joint.as_ref();
         match shared {
             Some(_) => p.run_all(&self.last, &[(&head.output, &self.parts.logits)]),
             None => p.run(&head.output, &self.last, &self.parts.logits),

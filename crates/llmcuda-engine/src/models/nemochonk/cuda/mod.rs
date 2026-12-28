@@ -71,6 +71,12 @@ impl From<cudarc::driver::DriverError> for NemoError {
     }
 }
 
+impl From<llmcuda_cuda::CommError> for NemoError {
+    fn from(e: llmcuda_cuda::CommError) -> Self {
+        err(e)
+    }
+}
+
 impl From<llmcuda_cuda::kernels::inkling::InklingError> for NemoError {
     fn from(e: llmcuda_cuda::kernels::inkling::InklingError) -> Self {
         err(e)

@@ -152,9 +152,9 @@ impl MixerPass {
         p: &mut Products<'_>,
         w: &Recurrent,
         shares: &mut [Share<'_>],
-        x: &Input,
-        u: &Part<f32>,
+        (x, u): (&Input, &Part<f32>),
         kept: Option<DeltaKept<'_>>,
+        meanwhile: impl FnOnce(&mut Products<'_>) -> Res<()>,
     ) -> Res<()> {
         let runs = shares.iter_mut().map(|share| match share.state {
             LayerState::Recurrent { history, state } => Ok(DeltaRun {
@@ -215,11 +215,13 @@ impl MixerPass {
             let carried = alone
                 .ok_or_else(|| err("a wide pass of several sequences"))?
                 .of;
+            let DeltaCarried { hist, state } = carried;
             let (mut mixed, mut read) = (p.get(&to.mixed), p.get(&self.read));
-            k.delta(
-                stream, projected, rates, weights, carried, &mut mixed, &mut read, rows, heads,
-            )
-            .map_err(err)?;
+            k.delta_records(
+                stream, projected, rates, weights, hist, &mut mixed, rows, heads,
+            )?;
+            meanwhile(p)?;
+            k.delta_scan(stream, &mixed, state, &mut read, rows, heads)?;
             let mut half = p.get(&self.out.half);
             k.gated_norm(
                 stream,

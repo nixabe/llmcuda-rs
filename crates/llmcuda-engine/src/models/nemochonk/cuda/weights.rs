@@ -241,7 +241,43 @@ pub(super) fn is_narrow(rows: usize) -> bool {
     rows <= GEMV_MAX_ROWS
 }
 
+impl<'a> Products<'a> {
+    /// Of a pass of `rows` on one card, in the pass's memory.
+    pub(super) fn new(
+        stream: &'a Arc<CudaStream>,
+        model: &'a NemoModel,
+        scratch: &'a Scratch,
+        fp32: &'a mut Fp32Gemm,
+        library: &'a mut Option<LibraryGemm>,
+        parts: &'a Kept,
+        rows: usize,
+    ) -> Self {
+        Self {
+            stream,
+            model,
+            scratch,
+            fp32,
+            library,
+            parts,
+            rows,
+            shared: None,
+            joint: None,
+            from: 0,
+        }
+    }
+}
+
 impl Products<'_> {
+    /// The same on another of the card's streams.
+    pub(super) fn on<'b>(&'b mut self, stream: &'b Arc<CudaStream>) -> Products<'b> {
+        Products {
+            stream,
+            fp32: &mut *self.fp32,
+            library: &mut *self.library,
+            ..*self
+        }
+    }
+
     /// The buffer a part of the scratch names.
     pub(super) fn get<T: Element>(&self, part: &Part<T>) -> ManuallyDrop<CudaSlice<T>> {
         self.scratch.get(self.stream, part)
@@ -349,6 +385,26 @@ impl Products<'_> {
             },
             _ => 0..self.rows,
         }
+    }
+
+    /// The rows of a wide pass that are this card's to do for both, and those
+    /// it has from the other, where another works on the pass and as many
+    /// rows of `bytes` each can be sent at once. Of either as many as whole
+    /// sixteens of bytes need, which may be one more than there are.
+    pub(super) fn rows_to_send(&self, bytes: usize) -> Option<[Range<usize>; 2]> {
+        const FEW: usize = 256;
+        let rows = self.rows;
+        let joint = self.joint.filter(|_| rows > FEW)?;
+        let half = rows.div_ceil(2).next_multiple_of(8);
+        let parts = [0..half, half..rows.next_multiple_of(2)];
+        let room = size_of::<u16>() * joint.comm.run_room();
+        (half * bytes <= room).then(|| {
+            let [first, second] = parts;
+            match joint.comm.rank() {
+                0 => [first, second],
+                _ => [second, first],
+            }
+        })
     }
 
     /// [`Self::run`] for every matrix that reads `x`, at most

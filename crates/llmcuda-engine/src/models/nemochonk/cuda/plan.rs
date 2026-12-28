@@ -35,8 +35,7 @@ pub(super) struct Kept {
     pub(super) summed: Part<u16>,
     pub(super) logits: Part<f32>,
     pub(super) ids: Part<i32>,
-    /// The MLP's inner rows, of a narrow pass and of a wide one.
-    pub(super) up_narrow: Part<f32>,
+    /// The MLP's inner rows.
     pub(super) up: Part<f32>,
     pub(super) embedded: Part<f32>,
 }
@@ -79,14 +78,13 @@ impl Plan {
         let logits = to.part(GEMV_MAX_ROWS * dims.vocab);
         let ids = to.part(GEMV_MAX_ROWS);
         let embedded = to.over(|to| to.part(width * n));
-        // Apart from the experts' parts, which it runs beside.
-        let up_narrow = to.part(GEMV_MAX_ROWS * widest);
+        // Kept from the mixer's and the MLP's, which run beside them.
+        let experts = ExpertPlan::new(to, &dims.experts, width, wide);
         let (up, inner) = to.over(|to| {
             let up = to.part(width * widest);
             (up, InputPlan::new(to, width, 0, widest))
         });
         let mixer = to.over(|to| MixerPlan::new(to, dims, wide, capacity));
-        let experts = to.over(|to| ExpertPlan::new(to, &dims.experts, width, wide));
         let parts = Kept {
             h,
             out,
@@ -96,7 +94,6 @@ impl Plan {
             logits,
             ids,
             up,
-            up_narrow,
             embedded,
         };
         Self {

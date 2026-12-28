@@ -65,26 +65,60 @@ impl ExpertPlan {
 }
 
 impl ExpertPass {
-    /// The routed experts' sums over the rows `x` they read, on kernels of
-    /// their formats, a narrow pass's behind their norm already.
-    /// [`Self::widen`] makes of them what the block adds.
-    pub(super) fn run(
+    /// Which experts each of the rows `x` they read is for, and what those
+    /// read of it. A narrow pass's rows are in the experts' buffers then. Two
+    /// cards that divide a wide pass's experts each do half of its rows here,
+    /// and have the others from each other.
+    pub(super) fn pick(
         &mut self,
         p: &mut Products<'_>,
         (e, experts): (&Experts, &LowExperts),
         x: &Input,
     ) -> Res<()> {
-        let (stream, model, rows) = (p.stream, p.model, p.rows);
+        let rows = p.rows;
+        let s = experts.shape();
+        let room = self.latent.len() / s.hidden;
+        let parts = p.rows_to_send(4 * s.hidden);
+        let parts = parts.filter(|parts| parts.iter().all(|part| part.end <= room));
+        let Some([mine, others]) = parts else {
+            return self.pick_some(p, (e, experts), x);
+        };
+        (p.from, p.rows) = (mine.start, mine.len());
+        self.pick_some(p, (e, experts), x)?;
+        (p.from, p.rows) = (0, rows);
+        let joint = p.joint.ok_or_else(|| err("rows of no other card"))?;
+        let (mut latent, mut ids, mut weights) =
+            (p.get(&self.latent), p.get(&self.ids), p.get(&self.weights));
+        let (n, k, comm) = (s.hidden, s.top_k, &joint.comm);
+        comm.send_rows(&latent, mine.start * n, mine.len() * n)?;
+        comm.send_rows(&ids, mine.start * k, mine.len() * k)?;
+        comm.send_rows(&weights, mine.start * k, mine.len() * k)?;
+        comm.take_rows(&mut latent, others.start * n, others.len() * n)?;
+        comm.take_rows(&mut ids, others.start * k, others.len() * k)?;
+        comm.take_rows(&mut weights, others.start * k, others.len() * k)?;
+        Ok(())
+    }
+
+    /// [`Self::pick`] for the rows `p` names.
+    fn pick_some(
+        &mut self,
+        p: &mut Products<'_>,
+        (e, experts): (&Experts, &LowExperts),
+        x: &Input,
+    ) -> Res<()> {
+        let (stream, model, rows, from) = (p.stream, p.model, p.rows, p.from);
         let s = experts.shape();
         p.run_all(x, &[(&e.router, &self.logits), (&e.narrow, &self.latent)])?;
-        let narrow = is_narrow(rows);
         let latent = p.get(&self.latent);
         // A narrow pass quantizes the experts' rows beside the router.
-        let beside = narrow.then(|| self.buffers.quantized(stream, &latent));
-        let (mut ids, mut weights) = (p.get(&self.ids), p.get(&self.weights));
+        let beside = is_narrow(rows).then(|| self.buffers.quantized(stream, &latent));
+        let (mut ids, mut weights) = (
+            p.get(&self.ids.past(from * s.top_k)),
+            p.get(&self.weights.past(from * s.top_k)),
+        );
         model.nemo_kernels.route(
             stream,
-            &p.get(&self.logits),
+            &p.get(&self.logits.past(from * s.num_experts)),
             &e.bias,
             &mut ids,
             &mut weights,
@@ -95,8 +129,21 @@ impl ExpertPass {
             model.nemo.bias_on_logits,
             beside,
         )?;
-        let summed = &self.sum;
-        let mut sum = p.get(summed);
+        Ok(())
+    }
+
+    /// The sums of the experts [`Self::pick`] chose, on kernels of their
+    /// formats, a narrow pass's behind their norm already. [`Self::widen`]
+    /// makes of them what the block adds.
+    pub(super) fn run(
+        &mut self,
+        p: &mut Products<'_>,
+        (e, experts): (&Experts, &LowExperts),
+    ) -> Res<()> {
+        let (stream, model, rows) = (p.stream, p.model, p.rows);
+        let s = experts.shape();
+        let (ids, weights) = (p.get(&self.ids), p.get(&self.weights));
+        let mut sum = p.get(&self.sum);
         let stacks = LowStacks {
             formats: e.formats,
             gate: None,
@@ -104,13 +151,13 @@ impl ExpertPass {
             down: &e.down,
         };
         let buffers = &mut self.buffers;
-        if !narrow {
-            experts
+        if !is_narrow(rows) {
+            let latent = p.get(&self.latent);
+            return experts
                 .forward(
                     stream, buffers, &latent, &ids, &weights, &stacks, &mut sum, rows,
                 )
-                .map_err(err)?;
-            return p.sum(summed, s.output);
+                .map_err(err);
         }
         experts
             .forward_quantized(stream, buffers, &ids, &weights, &stacks, &mut sum, rows)
@@ -130,6 +177,12 @@ impl ExpertPass {
             )
         }
         .map_err(err)
+    }
+
+    /// Add to a wide pass's sums the other card's, if it has half of every
+    /// expert.
+    pub(super) fn add_up(&self, p: &Products<'_>, experts: &LowExperts) -> Res<()> {
+        p.sum(&self.sum, experts.shape().output)
     }
 
     /// The routed experts' part of a block's output, `[rows][hidden]`, from

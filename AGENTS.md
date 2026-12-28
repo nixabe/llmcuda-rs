@@ -31,10 +31,10 @@ list and `Features` says what each takes on each backend. Besides those above
 they are `k2-horizon`, `clef` (a decision model, not chat) and two large
 low-bit mixtures, on CUDA alone: `hy_v4_flash` (Hy4.1-flash, split over
 several cards by tensor or by layer, with a 33 GiB n-gram table in host
-memory) and `nemochonk` (NemoChonk Nano 95B A7B, on one card or split by layer
-over several). Those two have forwards of their own and share kernels with
-others: `moe_low` is both's, and `hgemm` most models'. Test a change to a
-shared kernel on every model that runs it.
+memory) and `nemochonk` (NemoChonk Nano 95B A7B, on one card, split by layer
+over several or by tensor over two). Those two have forwards of their own and
+share kernels with others: `moe_low` is both's, and `hgemm` most models'. Test
+a change to a shared kernel on every model that runs it.
 
 Its one *structural* advantage over running three `llama-server` processes is
 that the prefix cache lives in one address space. Every other claim — fused MoE

@@ -244,15 +244,16 @@ what is computed from it on each card is the same to the bit. A rank whose job
 fails sets a word that every waiting kernel reads, so the others stop too, and
 the first error is the one reported.
 
-**`nemochonk` is split by layer alone, and one thread drives its cards**
-(`nemochonk/cuda/cards.rs`). They take turns at a pass, so what is submitted to
-the second is submitted while the first computes, and costs no time that a
-thread of its own would save. Each card has a pass and its part of a sequence's
-state, as the only card of an unsplit model has; between two of them is a
-`Link` (`llmcuda-cuda::comm::link`), an inbox on the second card's memory. The
-first copies its hidden states there on its own stream, over NVLink or PCIe or
-by way of the host, the second waits for that on its own, and an event each way
-keeps them in order.
+**One thread drives the cards of `nemochonk`** (`nemochonk/cuda/cards.rs`),
+in either split. Each card has a pass and its part of a sequence's state, as
+the only card of an unsplit model has.
+
+Split by layer, the cards take turns at a pass, so what is submitted to the
+second is submitted while the first computes. Between two of them is a `Link`
+(`llmcuda-cuda::comm::link`), an inbox on the second card's memory. The first
+copies its hidden states there on its own stream, over NVLink or PCIe or by way
+of the host, the second waits for that on its own, and an event each way keeps
+them in order.
 
 **A prompt goes through a layer split as a pipeline**, a piece on every card
 at once, if nothing on the way makes the host wait for one. The device thread
@@ -269,8 +270,35 @@ cards take turns
 On one card nothing is counted and nothing more is waited for: its next step
 could not start sooner.
 
-A decoded token has no such overlap: it passes through the cards one after
-the other.
+**A decoded token has no such overlap, so the other card helps with it**
+(`nemochonk/cuda/share.rs`). With two cards, and room for it on both, each has
+a copy of some of the other's dense matrices: about half the rows of a mixer's
+projections, of a dense block and of the head, and the whole MLP that stands
+beside a layer's routed experts. In a pass of up to four rows the card whose
+layer it is contracts with the first rows and the other with the last, at the
+same time. A row of a product is the same sum wherever it is computed, so the
+pass has the same bits shared or not, and it is shared whenever the other card
+is free. Prompts, caches and checkpoints know nothing of it.
+
+**Split by tensor, both cards run every layer** (`nemochonk/cuda/halves.rs`),
+each with half of the recurrent heads and half the inner width of every
+feed-forward block. The streams, the router and the attention layers' caches
+are on both. They add up what they made one to three times a layer.
+
+**What two cards exchange within a layer goes inside the kernels**
+(`llmcuda-cuda::comm::wire`, `words.cuh`). A launch costs some 3 us whatever it
+does, and a decode step split by tensor has 92 exchanges, each of 12 KiB or
+less. So the kernel that makes a value writes it to the other card's memory
+with the number of its message beside every word, and the kernel that reads it
+there waits for that number. Passes of a prompt add up as a `Team`'s do, a run
+of rows at a time.
+
+One thread driving both sides has a rule to keep: a card whose last kernel
+waits for the other must be given nothing more until the other has been given
+what it waits for. A launch can block the thread, when its kernel is loaded for
+the first time or the queue is full, and the thread is what the other card is
+waiting for. A layer is therefore submitted in parts (`layer.rs`, `Phase`), one
+card's and then the other's, each with its waiting kernel last.
 
 ### Why decode is one graph replay
 

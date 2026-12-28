@@ -1509,57 +1509,97 @@ over it runs out of memory. In binary16 the largest that was tried and ran is
 786,432, at `-ub 512`; 1,048,576 did not fit at 512, 2,048 or 4,096. How fast it is there was
 not measured.
 
+**The decode columns of this file's tables, here and below, are too low by
+now.** They were taken before a narrow pass had its present kernels, and have
+not been taken again; prompts are read as fast as then. `bench_nemo_mtp` in
+`q8_0`, no server, three loads of three rounds, writes 1.07 times as fast as
+with the kernels before, and 1.12 to 1.18 times drafting:
+
+| Tokens in | Prefill | Plain decode | Drafting |
+| ---: | ---: | ---: | ---: |
+| 438 | | 119–120 | 147–150 |
+| 3,000 | 3,427–3,455 | 114–115 | 161–163 |
+| 8,192 | 3,575–3,629 | 113–114 | 149–151 |
+
+A pass of 1, 2, 3 and 4 rows takes 8.46, 10.24, 11.87 and 13.96 ms there after
+434 tokens, and a draft of 1, 2 and 3 tokens 1.10, 2.20 and 3.29.
+
 ### `Q4_K_M` over two cards
 
 `NemoChonk-Nano-95B-A7B-Preview-Uncensored-Q4_K_M` (55 GiB in two files,
 [`AtomicChat/NemoChonk-Nano-95B-A7B-Uncensored-GGUF`](https://huggingface.co/AtomicChat/NemoChonk-Nano-95B-A7B-Uncensored-GGUF))
-on two of three Quadro RTX 8000 that NVLink joins, layers 0–19 and 20–39. Both
-engines through their servers, one sequence, caches in binary16: a text of
-documentation and source to each length, nothing of it reused, and 300 greedy
-tokens after it; streamed tokens, tok/s. In turns, each engine loaded twice,
-two rounds a load (llama.cpp at 144,000: one); the ranges. llama.cpp is
-`79513e8`, `-sm layer -ts 1,1 -fa on -bs -b 16384 -ub 4096`: of `-ub 1024`,
-`2048` and `4096`, one run each, the last read 30,000 tokens fastest, and only
-the second length went better with another (1,531 at `2048`). Its decode does
-not depend on it, and it has no `-sm tensor` for this model. This engine
-with `--split-mode layer --prefill-chunk 2048 -c 614400`, and with the
-publisher's MTP block (`--spec-type draft-mtp`):
+on two of three Quadro RTX 8000 that NVLink joins, in either split. Through the
+servers, caches in binary16: a text of documentation and source to each length,
+nothing of it reused, and 300 greedy tokens after it; streamed tokens, tok/s.
+The two splits in turns, each loaded twice, two rounds a load (at 144,004
+tokens one); the ranges. `--split-cards 2 --prefill-chunk 2048 -c 614400`, and
+with the publisher's MTP block (`--spec-type draft-mtp`):
 
-| Prompt | llama.cpp prefill | llmcuda-rs prefill | drafting | llama.cpp decode | llmcuda-rs decode | drafting |
-| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1,823 | 1,287–1,370 | **3,264–3,674** (2.5–2.7×) | 3,021–3,367 | 81.2–81.7 | **102.8–103.1** (1.26×) | 122–132 |
-| 6,990 | 1,469–1,475 | **5,611–5,630** (3.7–3.8×) | 5,292–5,332 | 77.9–78.1 | **100.0–100.5** (1.28×) | 126–134 |
-| 30,000 | 1,606–1,615 | **6,712–6,825** (4.2×) | 6,336–6,352 | 73.5–74.6 | **98.7–99.7** (1.34×) | 113–128 |
-| 143,940 | 1,090–1,094 | **6,788–6,824** (6.2×) | 6,529–6,567 | 61.4–61.7 | **94.2–94.6** (1.53×) | 103–111 |
+| Prompt | Prefill, `tensor` | `layer` | Decode, `tensor` | `layer` | Drafting: prefill, `tensor` | `layer` | decode, `tensor` | `layer` |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,824 | **4,146–5,405** | 3,180–3,655 | **157–160** | 145–146 | **3,944–4,980** | 2,177–3,316 | **196–201** | 156–165 |
+| 6,983 | 5,352–5,408 | **5,510–5,525** | **153–155** | 140–141 | 5,065–5,094 | **5,173–5,255** | **201–207** | 160–164 |
+| 29,992 | 5,465–5,501 | **6,615–6,667** | **150–152** | 137–138 | 5,178–5,228 | **6,266–6,324** | **164–202** | 145–149 |
+| 144,004 | 5,337–5,340 | **6,695–6,766** | **138–139** | 129 | 5,042–5,044 | **6,509–6,513** | **155–156** | 131–140 |
 
-The low end of the first row's prefill is each load's first request. A prompt
-of one pass is on one card at a time and longer ones on both
-([below](#a-layer-split-is-a-pipeline-while-the-host-waits-for-none-of-it)):
-`nvidia-smi` has the two at 98 to 100% while one is read. A token goes through
-one card after the other, so two decode as one would that held it all, and
-what is gained there is the drafter's. The stacked products have changed since
-([below](#nemochonk-wide-dense-products-are-the-librarys-narrow-ones-go-together)),
-for 0.6 to 0.8% more than the plain decode column says. llama.cpp drafts with
-the same file too (`--spec-type draft-mtp`), and is slower with it than
-without: 32, 55 and 37 tok/s at the first three lengths, one run.
+The low end of the first row's prefill is each load's first request. Several
+sequences, `-c 1048576` in four slots, drafting: texts read when all were asked
+at once, then a question to each, all at once, for 300 greedy tokens; in all,
+while all of them write. Two loads each, the ranges:
 
-A prompt of 589,161 tokens in that slot had its first token after 95.5 s
-(6,168 tok/s) and returned each of eight passphrases asked for one at a time,
-the later ones 1.5 to 1.8 s after they were asked; it wrote 87 to 97 tok/s
-there, drafting (`tools/serving/long_needles.py --tokens 570000 --needles 8`).
-The caches, the drafter and the image tower leave 12.9 GiB of either card.
-Loading takes a minute when the file is in the page cache.
+| Sequences | Tokens in each | Prefill, `tensor` | `layer` | Decode, `tensor` | `layer` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 2 | 1,905 | **4,811–4,904** | 3,447–3,476 | **252–264** | 180–183 |
+| | 7,234 | 5,165–5,215 | **5,421–5,426** | **257–259** | 181–183 |
+| | 30,077 | 5,210–5,227 | **6,363–6,369** | **246–247** | 178–182 |
+| | 136,480 | 5,055–5,062 | **6,512–6,517** | **218–222** | 162–166 |
+| 4 | 1,919 | **5,085–5,318** | 3,626–3,668 | **303–305** | 198–203 |
+| | 7,338 | 5,068–5,128 | **5,380–5,418** | **302–303** | 197–198 |
+| | 29,936 | 5,110–5,144 | **6,074–6,223** | **293–294** | 192–194 |
+| | 132,851 | 4,888–5,058 | **6,410–6,437** | **259–260** | 181–182 |
 
-Several slots, with the drafter and the image tower on the cards. Each
-conversation's own text was read first, then all were asked at once for 300
-greedy tokens; tok/s while all of them write, one run each:
+In use with one slot 35,228 and 38,072 MiB split by tensor, and 32,518 and
+35,434 by layer; with the four 39,612 and 42,872, and 34,756 and 38,120.
 
-| Slots | Tokens in each | Each | In all | In use, MiB |
-| --- | ---: | ---: | ---: | ---: |
-| 2 of 1,048,576 | 6,976 and 8,091 | 81–84 | **164** | 42,210 and 44,010 |
-| | 35,000 to 36,000 | 76–80 | **155** | |
-| 4 of 614,400 | 7,000 to 8,600 | 48 | **192** | 44,002 and 46,218 |
-| | 32,000 to 36,000 | 47 | **187** | |
+**A long prompt is read faster by layer, and everything is written faster by
+tensor.** A prompt of one pass is on one card at a time in
+a layer split, and longer ones on both
+([below](#a-layer-split-is-a-pipeline-while-the-host-waits-for-none-of-it));
+split by tensor both are at every pass, and add up on the way. A token goes
+through a layer split one card after the other, the idle one taking a share of
+the products, which helps less the more rows a pass has
+([below](#nemochonk-two-cards-on-one-token-for-what-a-launch-does-not-cost)).
+
+llama.cpp splits this model by layer alone. `79513e8`, `-sm layer -ts 1,1 -fa
+on -bs -b 16384 -ub 4096`, one sequence of the same kind of text, no drafts,
+two loads of two rounds, measured the day before: of `-ub 1024`, `2048` and
+`4096`, one run each, the last read 30,000 tokens fastest, and only the second
+length went better with another (1,531 at `2048`). Its decode does not depend
+on it. The ratios are to this engine's slower split and to its faster one:
+
+| Prompt | Prefill | | Decode | |
+| ---: | ---: | --- | ---: | --- |
+| 1,823 | 1,287–1,370 | 2.3–4.2× | 81.2–81.7 | 1.8–2.0× |
+| 6,990 | 1,469–1,475 | 3.6–3.8× | 77.9–78.1 | 1.8–2.0× |
+| 30,000 | 1,606–1,615 | 3.4–4.2× | 73.5–74.6 | 1.8–2.1× |
+| 143,940 | 1,090–1,094 | 4.9–6.2× | 61.4–61.7 | 2.1–2.3× |
+
+It drafts with the same file too (`--spec-type draft-mtp`), and is slower with
+it than without: 32, 55 and 37 tok/s at the first three lengths, one run.
+
+**A slot of 614,400 used to its end**, with the image tower and the block, a
+prompt of 589,161 tokens and eight passphrases in it asked for one at a time
+(`tools/serving/long_needles.py --tokens 570000 --needles 8`); one run each:
+
+| | `tensor` | `layer` |
+| --- | ---: | ---: |
+| First token | 124.4 s (4,735 tok/s) | 95.0 s (6,202 tok/s) |
+| Passphrases returned | 8 of 8 | 8 of 8 |
+| First token of each later question | 1.3–1.6 s | 1.5–1.7 s |
+| Decode, drafting | 123–134 | 107–116 |
+| In use, MiB | 38,428 and 38,072 | 35,718 and 35,434 |
+
+Loading takes a minute when the files are in the page cache.
 
 ### One slot of 614,400, with images and drafts
 
@@ -3929,6 +3969,81 @@ to 1.15 for code from 2,300 to 592,000 tokens, and for a story 1.09 at 2,300,
 first free row, and each has one only while it is expected to bring more than
 its time does at the rate that both texts run at.
 
+## `nemochonk`: two cards on one token, for what a launch does not cost
+
+A token that goes through a layer split has one card at work and one idle, and
+is written at the pace of one. What the pass waits for is weights, so a second
+card can read some of them, if what it makes gets back for less than it saves.
+`bench_nemo_mtp`, `Q4_K_M` on two Quadro RTX 8000 that NVLink joins, after
+3,231 tokens, medians of three rounds; ms for a pass of so many rows:
+
+| | 1 | 2 | 3 | 4 | a draft of 3 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| one card after the other, before all this | 9.75 | 13.29 | 16.07 | 19.38 | 4.49 |
+| the same now | 9.18 | 11.94 | 14.75 | 17.93 | 4.49 |
+| layer split, the other card helping | 6.95 | 10.12 | 13.93 | 17.74 | 2.92 |
+| tensor split | **6.33** | **8.31** | **9.90** | **11.87** | 2.92 |
+
+- **An exchange is no launch.** One costs 2.5 to 3.3 us whatever it does, and a
+  token split by tensor has 92 sums. So the kernel that makes a value leaves it
+  in the other card's memory, each word beside the number of its message, and
+  the kernel that reads it there waits for that number (`words.cuh`). A number
+  a word needs no fence and no order among the blocks that write, and a block
+  reads its words as they come. A row travels in 24 KiB for it, not 12.
+- **The sum is added where it is read.** The step between two blocks and the
+  norm behind the routed experts take both parts and write one result
+  (`nemo_step_narrow`, `nemo_norm_sum`). Before that a step was a sum's launch
+  and then its own: 7.21 → 6.88 ms a row, together with the step dealt to
+  eight times the blocks.
+- **Two launches that need nothing of each other go side by side.** The routed
+  experts read their weights at some 37% of the bus, and the MLP beside them
+  is a stack of thin products. On a second stream it runs while they do:
+  6.88 → 6.57. So it does on one card
+  ([what that has of all this](#against-llamacpp)). In a layer split the other card has
+  that MLP instead, whole, for it is what can be done away from the layer with
+  one message each way.
+- **The router was read twice as wide as it is.** The file has it in bf16 and
+  the loader widened it to fp32 for the wide passes' product. Narrow ones read
+  the file's: 6.57 → 6.46. Its rows, and those of the other float matrices, are
+  read once for all rows of a pass, a warp to a row of the matrix: at four rows
+  14.27 → 12.41.
+- **Half a matrix wants shorter tiles.** With eight of its rows to a warp the
+  last tiles of a launch run with most of the card idle, and halving the rows
+  halves the tiles that hide it. Four to a warp: 8.65 → 8.34, 10.40 → 9.95 and
+  12.41 → 11.90 at two to four rows, and the head, the one large matrix,
+  1.5% slower.
+
+**What a layer split shares is chosen by the bits.** Rows of a matrix can be
+dealt out, since each is a sum of its own; the heads or the inner width of a
+layer cannot, for that divides a sum. So the other card takes the last rows
+(15 of 32, the way there and back being the difference) of a mixer's
+projections, a dense block and the head, and the pass has the bits of one card.
+It costs a copy of those rows, 0.5 to 0.8 GiB on either card. More rows gain
+less, because the routed experts, which are most of the weights, cannot be
+copied: at four rows, whose experts are most of the pass, almost nothing is
+left.
+
+**A tensor split divides the experts too, and pays with prompts.** Of a pass of
+2,048 rows it took 399 ms where the pipeline has one ready every 317, 32,768
+tokens in. Two things were not the split's own (`LLMCUDA_BENCH_DEPTHS`, two
+builds in turns, tok/s):
+
+- **Half of a small matrix was too small for its format.** What a recurrent
+  layer learns its rates by has 24 and 72 rows, 12 and 36 of them on a card, and
+  the narrow products took eight at a time. So those two were widened to fp32,
+  and a wide pass had 64 products of fp32 in place of the tensor cores':
+  5,163 → 5,390–5,436. Four rows at a time is what the tiles are now.
+- **The sums were launches that wait for the link**, 38 ms a pass on one card
+  and 55 on the other. A block's last product goes in runs of 512 rows now, one
+  on its way while the next is computed, as `hy_v4_flash`'s does
+  ([above](#hy_v4_flash-a-wide-pass-is-matrices-again-so-give-each-to-the-tensor-cores-whole)):
+  → 5,578. One thread gives both cards their work, so a pass of more runs than
+  may be sent ahead, four, still adds up afterwards.
+
+The rest is the split's. The scan walks a pass's tokens one after another, and
+takes as long for half of the heads (36 ms, where 19 would be half); the
+streams' step (30) and the router (15) are work that both cards do whole.
+
 ## `moe_low`: a low-bit expert is its unpacking, so unpack into the operand
 
 `moe_low` runs routed experts in IQ2_XXS to IQ4_XS and Q4_K for shapes with
@@ -4579,6 +4694,9 @@ Each row gives the decisive measurement and why it lost.
 | `nemochonk` scan with 2, 4 or 16 columns a warp in place of 8, and 1, 2 or 4 warps a block | Medians of three runs: 8 columns **1.73–1.98 ms** a layer; 2 columns 2.32–2.72; 4 columns 1.89–2.14; 16 columns 3.31–3.46, whose state spills; 8 columns with two warps a block 2.21, with four 1.72–1.81. All give the same bits. |
 | `nemochonk` indexer walk at depth with three or four row sets a warp in place of two | The walk alone, one layer at 262,144 positions, one run each: **8.05 ms** with two, 8.01 and 8.10 with three, 7.65 with four, whose picks as a whole took longer (10.2–10.7 against 9.6–9.9). |
 | `nemochonk` drafts verified from a fixed confidence on, 0.6 and at most two, in place of the rule | Three alternating rounds of 200 tokens, six greedy texts: **1.137** of plain decoding against the rule's 1.155 at three and 1.148 at two; behind on five of the six and level on maths | a fixed bound verifies rows that the text's rate does not pay for, and drafts one token more than it uses |
+| `nemochonk` tensor split (WHY), a card's part of a sum left for the other by the product that makes it, not by the step that reads its own | Ms a pass of one to four rows: **6.85**, and **+0.13 to +0.37** at two to four, against 6.88 and the rest. The step waits for the last block of the product either way, and the product's blocks, which are few and long, now wait for the link too. |
+| `nemochonk` tensor split, prompts in passes of 4,096 rows in place of 2,048 | One run each: **4,898** against 5,039 tok/s to 8,192 tokens, **5,122** against 5,115 to 65,536. A sum over the link costs by the byte, so a wider pass has nothing to spread. |
+| `nemochonk` single narrow products of two to four rows with four matrix rows a warp, as the stacks have (WHY) | Ms a pass, tensor split: 8.34, 9.95 and 11.90 → **8.24, 9.97 and 11.87**: noise. They are done in one length of tile all the same, for one kernel in place of two. |
 | `nemochonk`'s MTP block with the head in its own file, Q8_0, in place of the model's Q4_K | The table in WHY: kept as often, within 0.03 of a token of three either way | 0.8 GiB for nothing |
 | `hy_v4_flash` narrow Q8_0 products (WHY) with a kernel compiled for each width of matrix, with the scales of eight rows side by side so that one load has them all, or with warps side by side over a row that walk down the columns | `bench_hy4_trunk`, the products of a step at half of each layer or whole: **12.20 ms** against 12.22 with widths known at run time; **12.11** against 12.20, for a seventeenth more memory; **14.5** against 14.0. The scale loads and the loop's arithmetic are not what a warp waits for. |
 | `hy_v4_flash` turn between two blocks in a wide pass (WHY) with two or three positions a block sharing one read of the gate, 393 KB a position from the second cache; with every load of a position asked for before any is waited on; with the gate in binary16 | `bench_hy4_trunk`, 2,048 positions, one RTX 8000: **650 us** as it is. Two and three positions a block of 256 threads **887** and **1,096**, and spilled at 512; all loads first **635–641**, which is not worth a second kernel; that with the gate in binary16 **709**, for the conversions. The same traffic with no arithmetic in it is 433–460. |

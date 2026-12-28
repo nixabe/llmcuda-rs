@@ -138,8 +138,8 @@ process.
 
 `--split-mode layer` or `tensor` shares one copy between cards instead, and
 those cards then work as one. It is for a model that fits no card whole, and
-the model has to be written for it, as Hy4.1-flash is and, by layer,
-NemoChonk ([docs/CLI.md](docs/CLI.md#one-model-on-several-cards)).
+the model has to be written for it, as Hy4.1-flash and NemoChonk are
+([docs/CLI.md](docs/CLI.md#one-model-on-several-cards)).
 
 Two limits: cards of different vendors do not share a cache, and Muse Glimmer,
 Hy4.1-flash and NemoChonk (on AMD, Qwen4 too) resume a conversation only on

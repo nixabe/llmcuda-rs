@@ -2024,8 +2024,8 @@ out before there is a device, so the plan is what is allocated.
 
 [`AtomicChat/NemoChonk-Nano-95B-A7B-Uncensored-GGUF`](https://huggingface.co/AtomicChat/NemoChonk-Nano-95B-A7B-Uncensored-GGUF)
 is an edit of the model's weights, in llama.cpp's `Q4_K_M`: 55 GiB in two
-files, which a card of 48 GB does not hold and two do, split by layer. With
-images, drafts and one conversation of 614,400 tokens:
+files, which a card of 48 GB does not hold and two do. With images, drafts and
+one conversation of 614,400 tokens:
 
 ```sh
 M=NemoChonk-Nano-95B-A7B-Preview
@@ -2036,42 +2036,62 @@ curl -O https://raw.githubusercontent.com/ggml-org/llama.cpp/master/models/templ
 
 CUDA_VISIBLE_DEVICES=1,2 llmcuda \
   -m models/$M-Uncensored-Q4_K_M/$M-Uncensored-Q4_K_M-00001-of-00002.gguf \
-  --split-mode layer --split-cards 2 --chat-template-file mistralai-NemoChonk.jinja \
+  --split-mode tensor --split-cards 2 --chat-template-file mistralai-NemoChonk.jinja \
   --mmproj models/mmproj-$M-BF16.gguf \
   --spec-type draft-mtp --spec-draft-model models/mtp-$M-MXFP4.gguf \
   -c 614400 -s 1 --prefill-chunk 2048
 ```
 
 - **The cards** are the two that NVLink joins; `nvidia-smi topo -m` names them.
-  They need not be: what crosses is 72 MiB for a pass of 2,048 rows and 36 KiB
-  for a token, over PCIe or by way of the host where there is no other way.
+  Without it use `--split-mode layer`, of which 72 MiB cross for a pass of
+  2,048 rows and 36 KiB for a token. A tensor split sends each way some 0.9 GiB
+  for such a pass, and a decode step waits for the link 92 times.
 - **The template** is not optional for tools and images: the file's own is cut
   down to text ([below](#chat-format)).
 - **The drafter** is the publisher's, made for the weights before the edit. It
   changes no token, and it brings about as much here.
 
-The first card has layers 0 to 19 and the image tower, the second 20 to 39,
-the head and the MTP block. What the server plans leaves of their 47.27 GiB
-each, in GiB, with the tower and the block loaded:
+**`--split-mode` is a choice between answers and long prompts:**
 
-| Slots | Cache | First card | Second |
+| | `tensor` | `layer` |
+| --- | --- | --- |
+| A card has | half of the recurrent heads, half the inner width of every feed-forward block, routed experts' too, and the attention layers' caches whole | layers 0 to 19, or 20 to 39, with their caches |
+| A prompt | is read by both cards, layer by layer: 4,900 to 5,500 tok/s from 7,000 tokens on | by both at once, one pass behind the other: 5,200 to 6,800 |
+| A token | both write, half of each layer: 138 to 160 tok/s, with drafts 155 to 207 | one card's layers after the other's, the idle card helping: 129 to 146, with drafts 131 to 165 |
+| Four sequences | 259 to 305 tok/s in all | 181 to 203 |
+| Positions of cache, over all slots | about 1.4 million in binary16, 2.4 in `q8_0` | 2.6 and 4.2 |
+
+([BENCHMARKS.md](BENCHMARKS.md#q4_k_m-over-two-cards) has the figures by
+length.) So `tensor` unless most of the work is reading long prompts that are
+new, or many long conversations are to be kept. With drafts, a new prompt of
+144,000 tokens has its first token after 29 seconds and not 22, which some
+7,000 written tokens make up for; one of 30,000 has it after 5.8 and not 4.8,
+which 800 do, and one of 7,000 as soon. A conversation's next turn reads only
+what is new in it.
+
+Either way the first card has the image tower, the second the head and the MTP
+block. What the server plans leaves of their 47.27 GiB each, in GiB, with the
+tower and the block loaded:
+
+| Slots | Cache | `tensor` | `layer` |
 | --- | --- | ---: | ---: |
-| 1 of 614,400 | binary16 | 12.85 | 12.87 |
-| 1 of 1,048,576 | binary16 | 10.78 | 10.28 |
-| 2 of 1,048,576 | binary16 | 5.77 | 4.01 |
-| 4 of 614,400 | binary16 | 4.02 | 1.83 |
-| 4 of 1,048,576 | `q8_0` | 3.24 | 0.86 |
+| 1 of 614,400 | binary16 | 9.39 and 9.73 | 12.06 and 12.34 |
+| 1 of 1,048,576 | binary16 | 5.25 and 5.07 | 9.99 and 9.75 |
+| 4 of 262,144 | binary16 | 5.20 and 5.03 | 9.95 and 9.71 |
+| 2 of 1,048,576 | binary16 | does not fit | 4.98 and 3.49 |
+| | `q8_0` | 2.73 and 2.25 | 8.73 and 8.17 |
+| 4 of 614,400 | binary16 | does not fit | 3.23 and 1.31 |
+| 4 of 1,048,576 | `q8_0` | does not fit | 2.45 and 0.33 |
 
-So nothing has to be given up for two conversations of the trained context.
-The first, third and fourth of these have been loaded and used, with prompts
-of up to 589,000, 36,000 and 36,000 tokens, and took no more than was planned.
+Loaded and used, of these: one slot of 614,400 under either, with a prompt of
+589,000 tokens, and without the tower four of 262,144 under either, with
+133,000 in each; the layer split's two of 1,048,576 and four of 614,400 before
+the cards helped each other, which takes 0.5 to 0.8 GiB of each. Where that is
+not left, a layer split does without it, and writes 109 tok/s where it would
+write 144 (3,231 tokens in, no drafts).
 
-**A prompt is read by both cards at once**, the next pass on the first while
-the last is on the second, at 6,800 tok/s from 30,000 tokens on. **A token is
-decoded by one after the other**, at the pace of one card that would hold it
-all: 94 to 103 tok/s, and 103 to 134 with drafts
-([BENCHMARKS.md](BENCHMARKS.md#q4_k_m-over-two-cards)). A split by tensor,
-which would have both work on each token, is not written for this model.
+A tensor split is over two cards, no more and no fewer. In a layer split only
+two that reach each other's memory help each other.
 
 ## Images (`--mmproj`)
 
@@ -2198,7 +2218,8 @@ so does llama.cpp, as `models/templates/mistralai-NemoChonk.jinja`.
 - **Serving**: chunked prefill, decode, plain or drafted, a pass for up to
   four sequences together, and prefix reuse by checkpoints of the recurrent
   states, as `muse-glimmer`'s.
-- **Several cards**: split by layer (`cuda/cards.rs`), with everything above.
-  What a split computes is what one card does, to the bit
-  (`tests/nemochonk_split.rs`).
-- **Not done**: HIP, and a split by tensor.
+- **Several cards**: split by layer (`cuda/cards.rs`, `cuda/share.rs`) over
+  two or more, or by tensor (`cuda/halves.rs`) over two, with everything above.
+  What a layer split computes is what one card does, to the bit; a tensor split
+  adds in another order, so its last bits differ (`tests/nemochonk_split.rs`).
+- **Not done**: HIP, and a split by tensor over more than two cards.

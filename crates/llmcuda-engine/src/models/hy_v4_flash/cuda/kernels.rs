@@ -15,11 +15,11 @@ use llmcuda_cuda::kernels::lm_head::{LmHeadGeometry, LmHeadKernels};
 use llmcuda_cuda::kernels::moe_low::{LowActivation, LowExperts, LowFormats};
 use llmcuda_model::{Hy4Config, ModelConfig};
 
-use super::beside::Beside;
 use super::divided::Divided;
 use super::scratch::{Acts, MAX_OUTPUTS};
 use super::share::Share;
 use super::{Res, err, experts_shape};
+use crate::device::cuda::beside::Beside;
 use crate::device::cuda::library::{self, LibraryGemm};
 
 /// Runs of a sum on their way while the next is computed.

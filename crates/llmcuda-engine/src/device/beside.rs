@@ -2,11 +2,9 @@
 
 use std::sync::Arc;
 
-use cudarc::driver::{CudaContext, CudaEvent, CudaStream};
+use cudarc::driver::{CudaContext, CudaEvent, CudaStream, DriverError};
 use llmcuda_backend::{Backend, EventKind};
 use llmcuda_cuda::Cuda;
-
-use super::{Res, err};
 
 /// The stream, and where the two meet.
 ///
@@ -14,17 +12,17 @@ use super::{Res, err};
 /// blocks take most of a processor's registers is not placed on one that has
 /// a block of another, and waits for it to end. A product's are three
 /// eighths of a processor (`h4_gemv`).
-pub(super) struct Beside {
-    pub stream: Arc<CudaStream>,
+pub(crate) struct Beside {
+    pub(crate) stream: Arc<CudaStream>,
     forked: CudaEvent,
     done: CudaEvent,
 }
 
 impl Beside {
-    pub fn new(ctx: &Arc<CudaContext>) -> Res<Self> {
-        let event = || Cuda::new_event(ctx, EventKind::Marker).map_err(err);
+    pub(crate) fn new(ctx: &Arc<CudaContext>) -> Result<Self, DriverError> {
+        let event = || Cuda::new_event(ctx, EventKind::Marker);
         Ok(Self {
-            stream: Cuda::new_stream(ctx).map_err(err)?,
+            stream: Cuda::new_stream(ctx)?,
             forked: event()?,
             done: event()?,
         })
@@ -32,20 +30,23 @@ impl Beside {
 
     /// What the second stream is given from here on it begins once `stream`
     /// has done what that has been given so far.
-    pub fn fork(&self, stream: &Arc<CudaStream>) -> Res<()> {
-        Cuda::record_event(&self.forked, stream).map_err(err)?;
-        Cuda::wait_event(&self.stream, &self.forked).map_err(err)
+    pub(crate) fn fork(&self, stream: &Arc<CudaStream>) -> Result<(), DriverError> {
+        Cuda::record_event(&self.forked, stream)?;
+        Cuda::wait_event(&self.stream, &self.forked)
     }
 
     /// Give the second stream `work`.
-    pub fn run(&self, work: impl FnOnce(&Arc<CudaStream>) -> Res<()>) -> Res<()> {
+    pub(crate) fn run<E: From<DriverError>>(
+        &self,
+        work: impl FnOnce(&Arc<CudaStream>) -> Result<(), E>,
+    ) -> Result<(), E> {
         work(&self.stream)?;
-        Cuda::record_event(&self.done, &self.stream).map_err(err)
+        Ok(Cuda::record_event(&self.done, &self.stream)?)
     }
 
     /// What `stream` is given from here on comes after the last
     /// [`Self::run`].
-    pub fn join(&self, stream: &Arc<CudaStream>) -> Res<()> {
-        Cuda::wait_event(stream, &self.done).map_err(err)
+    pub(crate) fn join(&self, stream: &Arc<CudaStream>) -> Result<(), DriverError> {
+        Cuda::wait_event(stream, &self.done)
     }
 }

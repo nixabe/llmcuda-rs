@@ -23,7 +23,6 @@
 //! to read ([`HyImages`]), which the first card's tower makes
 //! ([`HyVision`]).
 
-mod beside;
 pub mod dfly;
 mod divided;
 mod engram;
@@ -42,6 +41,7 @@ mod steps;
 mod vision;
 mod weights;
 
+use cudarc::driver::DriverError;
 use llmcuda_cuda::comm::{CommError, TeamError};
 use llmcuda_cuda::kernels::{hy4, hy4_trunk, moe_low};
 use llmcuda_model::config::{FfnConfig, MoeConfig};
@@ -72,6 +72,12 @@ impl core::fmt::Display for HyError {
 }
 
 impl core::error::Error for HyError {}
+
+impl From<DriverError> for HyError {
+    fn from(e: DriverError) -> Self {
+        Self(e.to_string())
+    }
+}
 
 impl From<CommError> for HyError {
     fn from(e: CommError) -> Self {

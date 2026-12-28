@@ -94,7 +94,7 @@ impl NemoModel {
     ) -> Res<Self> {
         let whole = Whole::read(file, to)?;
         let layers = 0..whole.config.num_layers as usize;
-        Self::load_part(ctx, stream, file, &whole, layers, true, to)
+        Self::load_part(ctx, stream, file, &whole, layers, true, None, to)
     }
 
     /// The model over the devices of `streams`, the layers `ranges` names on
@@ -119,30 +119,34 @@ impl NemoModel {
         let part = |i: usize| {
             let (stream, layers) = (&streams[i], ranges[i].clone());
             let last = i + 1 == ranges.len();
+            let ctx = stream.context();
+            Self::load_part(ctx, stream, file, &whole, layers, last, None, &mut Upload)
+        };
+        at_once(ranges.len(), part)
+    }
+
+    /// The model over the devices of two streams, half of every layer on each
+    /// and the head with the second.
+    pub fn load_halves(streams: &[Arc<CudaStream>; 2], file: &GgufFile) -> Res<Vec<Self>> {
+        let whole = Whole::read(file, &mut Upload)?;
+        let layers = whole.config.num_layers as usize;
+        at_once(2, |i| {
+            let (stream, half, last) = (&streams[i], Some(i), i == 1);
+            let ctx = stream.context();
             Self::load_part(
-                stream.context(),
+                ctx,
                 stream,
                 file,
                 &whole,
-                layers,
+                0..layers,
                 last,
+                half,
                 &mut Upload,
             )
-        };
-        // All at once: packing a layer keeps one core busy, and a disk serves
-        // several readers no slower than one.
-        std::thread::scope(|threads| {
-            let part = &part;
-            let others = (1..ranges.len()).map(|i| threads.spawn(move || part(i)));
-            let others: Vec<_> = others.collect();
-            let mut parts = vec![part(0)];
-            for other in others {
-                parts.push(other.join().expect("a loader does not panic"));
-            }
-            parts.into_iter().collect()
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn load_part(
         ctx: &Arc<CudaContext>,
         stream: &Arc<CudaStream>,
@@ -150,6 +154,7 @@ impl NemoModel {
         whole: &Whole,
         layers: Range<usize>,
         last: bool,
+        half: Option<usize>,
         to: &mut impl Place,
     ) -> Res<Self> {
         let (config, nemo) = (whole.config.clone(), whole.nemo);
@@ -161,6 +166,7 @@ impl NemoModel {
             stream,
             to,
             alone: false,
+            half,
         };
         // In the file's order: a cold disk reads it front to back.
         let head = match last {
@@ -182,7 +188,8 @@ impl NemoModel {
             .filter_map(Layer::experts)
             .map(|e| e.formats)
             .collect();
-        let shape = Dims::new(&config, &nemo)?.experts;
+        let dims = Dims::new(&config, &nemo)?;
+        let shape = if half.is_some() { dims.halved()? } else { dims }.experts;
         let activation = LowActivation::TanhReluSquared {
             limit: NemoConfig::RELU_LIMIT,
         };
@@ -200,6 +207,22 @@ impl NemoModel {
             first,
             layers,
             head,
+            half,
         })
     }
+}
+
+/// `part` of each of `count` devices, all at once: packing a layer keeps one
+/// core busy, and a disk serves several readers no slower than one.
+fn at_once(count: usize, part: impl Fn(usize) -> Res<NemoModel> + Sync) -> Res<Vec<NemoModel>> {
+    std::thread::scope(|threads| {
+        let part = &part;
+        let others = (1..count).map(|i| threads.spawn(move || part(i)));
+        let others: Vec<_> = others.collect();
+        let mut parts = vec![part(0)];
+        for other in others {
+            parts.push(other.join().expect("a loader does not panic"));
+        }
+        parts.into_iter().collect()
+    })
 }

@@ -14,8 +14,9 @@ use llmcuda_cuda::Cuda;
 use llmcuda_cuda::kernels::nemo::{DeltaKept, GEMV_MAX_ROWS, SURE_PART, SurePart, surest};
 use smallvec::SmallVec;
 
+use super::layer::Turn;
 use super::model::NemoModel;
-use super::pass::{NemoPass, Turn};
+use super::pass::NemoPass;
 use super::state::{NemoCheckpoint, NemoState};
 use super::weights::is_narrow;
 use super::{Res, err};
@@ -96,7 +97,17 @@ impl NemoPass {
         let turns = turns.map(|(state, &rows)| Turn { state, rows });
         let mut turns: SmallVec<[Turn<'_>; GEMV_MAX_ROWS]> = turns.collect();
         let logits = tokens.len();
-        self.advance(stream, model, &mut turns, tokens, &[], logits, None, true)
+        self.advance(
+            stream,
+            model,
+            &mut turns,
+            tokens,
+            &[],
+            logits,
+            None,
+            true,
+            None,
+        )
     }
 
     /// Of the `rows` rows of the last pass that are `state`'s, from its row

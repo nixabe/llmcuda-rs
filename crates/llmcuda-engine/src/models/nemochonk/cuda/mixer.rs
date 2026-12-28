@@ -1,10 +1,11 @@
 //! A layer's mixer: the recurrence, or attention over the positions its
 //! indexer keeps. Each reads the pass's normed rows and leaves its output.
 
+use core::ops::Range;
 use std::sync::Arc;
 
 use cudarc::driver::{CudaSlice, CudaStream};
-use llmcuda_backend::Backend;
+use llmcuda_backend::{Backend, Collective};
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::kernels::nemo::{
     Attend, DELTA_KEY, DELTA_STEPS, DELTA_VALUE, DeltaCarried, DeltaGate, DeltaInputs, DeltaKept,
@@ -14,8 +15,8 @@ use llmcuda_cuda::kernels::nemo::{
 use smallvec::SmallVec;
 
 use super::dims::Dims;
+use super::layer::Share;
 use super::model::{Attention, Recurrent};
-use super::pass::Share;
 use super::scratch::{Layout, Part};
 use super::state::LayerState;
 use super::weights::{Input, InputPlan, Products, is_narrow};
@@ -232,7 +233,7 @@ impl MixerPass {
             )
             .map_err(err)?;
         }
-        p.run(&w.out, &self.out, u)
+        p.run_to_sum(&w.out, &self.out, u)
     }
 
     /// Attention of the pass's rows `x`, which it appends to the caches of
@@ -248,28 +249,35 @@ impl MixerPass {
         let (stream, model, rows) = (p.stream, p.model, p.rows);
         let kernels = &model.nemo_kernels;
         let to = &self.attention;
-        p.run_all(
-            x,
-            &[
-                (&w.q, &to.q),
-                (&w.k, &to.k),
-                (&w.v, &to.v),
-                (&w.index_k, &to.index_k),
-                (&w.index_weight, &to.index_weight),
-            ],
-        )?;
-        let q16 = p.get(&to.q16);
+        // Two cards that divide a wide pass's rows both write all of them to
+        // the caches; a narrow pass both do whole.
+        let mine = p.own_rows();
+        let of_all = [(&w.k, &to.k), (&w.v, &to.v), (&w.index_k, &to.index_k)];
+        let of_mine = [(&w.q, &to.q), (&w.index_weight, &to.index_weight)];
+        if mine.len() == rows {
+            let [k, v, index_k] = of_all;
+            let [q, index_weight] = of_mine;
+            p.run_all(x, &[q, k, v, index_k, index_weight])?;
+        } else {
+            p.run_all(x, &of_all)?;
+            (p.from, p.rows) = (mine.start, mine.len());
+            p.run_all(x, &of_mine)?;
+            (p.from, p.rows) = (0, rows);
+        }
+        let read = Reads::append(p, w, shares, to)?.within(&mine);
+        (p.from, p.rows) = (mine.start, mine.len());
+        let at = mine.start * OUT_WIDTH;
+        let q16 = p.get(&to.q16.past(at));
         let q16_at = Cuda::address(&*q16, stream).raw();
         // SAFETY: `q16` holds a pass's queries, and is borrowed to its last
         // use below.
-        unsafe { kernels.put16(stream, &p.get(&to.q), q16_at, rows * OUT_WIDTH) }?;
-        let read = Reads::append(p, w, shares, to)?;
+        unsafe { kernels.put16(stream, &p.get(&to.q.past(at)), q16_at, p.rows * OUT_WIDTH) }?;
         let budget = model.budget();
         if read.listed(budget) {
             self.select(p, w, x, &read)?;
         }
         let scale = 1.0 / (HEAD_DIM as f32).sqrt();
-        let mut out = p.get(&self.read);
+        let mut out = p.get(&self.read.past(at));
         let mut splits = p.get(&self.attention.splits);
         let sel = &self.selected;
         // SAFETY: the caches hold every row's position and those before it,
@@ -288,12 +296,23 @@ impl MixerPass {
         if is_narrow(rows) {
             kernels.quantize(stream, &out, &mut self.out.planes, rows, OUT_WIDTH)?;
         } else {
-            let to = Cuda::address(&*p.get(&self.out.half), stream).raw();
+            let to = Cuda::address(&*p.get(&self.out.half.past(at)), stream).raw();
             // SAFETY: `out` holds a pass of such rows, and nothing else
             // uses it until the product below.
-            unsafe { kernels.put16(stream, &out, to, rows * OUT_WIDTH) }?;
+            unsafe { kernels.put16(stream, &out, to, p.rows * OUT_WIDTH) }?;
         }
-        p.run(&w.out, &self.out, u)
+        p.run(&w.out, &self.out, u)?;
+        (p.from, p.rows) = (0, rows);
+        match p.joint.filter(|_| mine.len() < rows) {
+            Some(joint) => {
+                // As many rows of each card's; the second may have one fewer.
+                let each = rows.div_ceil(2) * model.hidden();
+                (joint.comm)
+                    .all_gather(&mut *p.get(u), 0, each)
+                    .map_err(err)
+            }
+            None => Ok(()),
+        }
     }
 
     /// The positions each row past the budget reads.
@@ -301,14 +320,15 @@ impl MixerPass {
         let (stream, model, rows) = (p.stream, p.model, p.rows);
         let kernels = &model.nemo_kernels;
         let norm = &w.index_q_norm;
-        let mut half = p.get(&self.index_in.half);
+        let at = p.from * model.hidden();
+        let mut half = p.get(&self.index_in.half.past(at));
         kernels.layer_norm(
             stream,
-            &p.get(&x.full),
+            &p.get(&x.full.past(at)),
             &norm.weight,
             &norm.bias,
             Some(&mut half),
-            Some(&mut p.get(&self.index_in.full)),
+            Some(&mut p.get(&self.index_in.full.past(at))),
             rows,
             model.hidden(),
             model.nemo.layer_norm_eps(),
@@ -321,8 +341,8 @@ impl MixerPass {
         p.run(&w.index_q, &self.index_in, &to.index_q)?;
         let scale = 1.0 / ((INDEX_HEADS * INDEX_DIM) as f32).sqrt();
         let (q, weight, mut scores) = (
-            p.get(&to.index_q),
-            p.get(&to.index_weight),
+            p.get(&to.index_q.past(p.from * INDEX_HEADS * INDEX_DIM)),
+            p.get(&to.index_weight.past(p.from * INDEX_HEADS)),
             p.get(&to.scores),
         );
         let (scores, pick, sel) = (&mut scores, &mut self.pick, &mut self.selected);
@@ -414,6 +434,14 @@ impl Reads {
                 budget,
             },
         ))
+    }
+
+    /// Of the pass's rows only `mine`, of a wide one.
+    fn within(mut self, mine: &Range<usize>) -> Self {
+        if let Self::One(_, at) = &mut self {
+            (at.first, at.rows) = (at.first + mine.start, mine.len());
+        }
+        self
     }
 
     /// Whether a row has more than `budget` positions to read.

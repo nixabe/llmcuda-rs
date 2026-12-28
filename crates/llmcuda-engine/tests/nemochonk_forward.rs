@@ -8,7 +8,8 @@
 //! CPU reference is held to the same captures by `nemochonk_reference`.
 //!
 //! A model that one card does not hold runs over as many as do, split by
-//! layer. Needs the devices, the model and its captures (`docs/ORACLE.md`);
+//! layer, or with `LLMCUDA_NEMOCHONK_SPLIT=tensor` over two with half of every
+//! layer each. Needs the devices, the model and its captures (`docs/ORACLE.md`);
 //! skips without, and says so.
 #[allow(dead_code)]
 mod nemochonk_common;
@@ -37,12 +38,20 @@ impl Rig {
         let cards = nemochonk_common::cards(file)?;
         let open = |&ordinal| Cuda::default_stream(&Cuda::open(ordinal).expect("the device opens"));
         let streams: Vec<_> = cards.iter().map(open).collect();
-        let layers = file.get_u32("nemochonk.block_count").expect("its layers") as usize;
-        let from = |card| layers * card / cards.len();
-        let ranges: Vec<_> = cards.iter().map(|&c| from(c)..from(c + 1)).collect();
-        println!("layers {ranges:?} on cards {cards:?}");
-        let cards =
-            NemoCards::load(&streams, file, &ranges, WIDTH, capacity, false).expect("it loads");
+        let cards = if nemochonk_common::halves() {
+            let streams = streams
+                .try_into()
+                .expect("a tensor split is over two cards");
+            println!("half of every layer on each of {cards:?}");
+            NemoCards::load_halves(&streams, file, WIDTH, capacity, false)
+        } else {
+            let layers = file.get_u32("nemochonk.block_count").expect("its layers") as usize;
+            let from = |card| layers * card / cards.len();
+            let ranges: Vec<_> = cards.iter().map(|&c| from(c)..from(c + 1)).collect();
+            println!("layers {ranges:?} on cards {cards:?}");
+            NemoCards::load(&streams, file, &ranges, WIDTH, capacity, false)
+        };
+        let cards = cards.expect("it loads");
         let sequence = (cards.sequence(capacity, KvCacheType::F16, false)).expect("a sequence");
         Some(Self { cards, sequence })
     }
@@ -169,8 +178,9 @@ fn a_prompt_past_the_attention_budget_matches_llama_cpp() {
         for (i, piece) in input.chunks(WIDTH * 3 * hidden).enumerate() {
             let first = i * WIDTH;
             got.extend(rig.layer_at(l, piece, first));
-            let selected = rig.cards.selected(l).unwrap();
-            for r in (first..first + piece.len() / (3 * hidden)).filter(|r| *r >= budget) {
+            let rows = piece.len() / (3 * hidden);
+            let selected = rig.cards.selected(l, rows).unwrap();
+            for r in (first..first + rows).filter(|r| *r >= budget) {
                 let mut theirs = vec![false; prompt.len()];
                 for &p in &picks[r * budget..][..budget] {
                     theirs[p as usize] = true;
@@ -208,8 +218,11 @@ fn a_q8_0_cache_reads_a_long_prompt_as_llama_cpps_binary16_one() {
     let f16 = rig.sequence.bytes();
     let narrow = rig.cards.sequence(capacity, KvCacheType::Q8_0, false);
     rig.sequence = narrow.unwrap();
-    // 8 KiB a position of keys and values come to 17/32 of that.
-    assert_eq!(f16 - rig.sequence.bytes(), capacity * 8192 / 32 * 15);
+    // 8 KiB a position of keys and values come to 17/32 of that, on each card
+    // that has them.
+    let copies = if nemochonk_common::halves() { 2 } else { 1 };
+    let less = copies * capacity * 8192 / 32 * 15;
+    assert_eq!(f16 - rig.sequence.bytes(), less);
     reads_as_llama_cpp(&mut rig, &golden);
 }
 

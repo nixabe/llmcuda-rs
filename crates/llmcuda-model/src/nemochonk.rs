@@ -194,10 +194,7 @@ pub(crate) fn features(backend: DeviceBackend) -> Option<Features> {
             needs_template: true,
             reuse: PrefixReuse::Checkpoints,
             vram_checkpoints: true,
-            split: SplitModes {
-                layer: true,
-                tensor: false,
-            },
+            split: SplitModes::BOTH,
             ..Features::QWEN35
         }),
         DeviceBackend::Hip => None,

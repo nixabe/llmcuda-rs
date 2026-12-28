@@ -7,6 +7,14 @@
 //! block from `LLMCUDA_NEMO_MTP`. A prompt is a file of token ids between
 //! spaces, the chat's markup included.
 //!
+//! * `LLMCUDA_BENCH_CARDS` (default 1) is how many cards have the model, as
+//!   many of its layers on each.
+//! * `LLMCUDA_BENCH_SPLIT` is how two cards divide it: `layer`, or `tensor`
+//!   for half of every layer on each.
+//! * `LLMCUDA_BENCH_SHARED` (default 1) is whether two cards share narrow
+//!   passes.
+//! * `LLMCUDA_BENCH_WIDTH` (default 2048) is how many rows of a prompt a pass
+//!   takes.
 //! * `LLMCUDA_BENCH_TOKENS` (default 256) are decoded after each prompt, or
 //!   fewer where the text ends.
 //! * `LLMCUDA_BENCH_ROUNDS` (default 3) times each, plain and drafted in
@@ -15,29 +23,36 @@
 //!   as the server does with `n` tokens at most: its rule, `Lengths`, says
 //!   how many. `n:p` drafts until a token's confidence is under `p`, or `n`,
 //!   and verifies all before that one, so `n:0` always `n`.
+//! * `LLMCUDA_BENCH_DEPTHS`: prompt lengths, by commas. In place of the texts'
+//!   timing it reads the first prompt over and over up to each length, and
+//!   tells how fast, and what passes and drafts take there.
 //! * `LLMCUDA_BENCH_TRACE` is a file to write in place of all timing: a line
 //!   a token of each plain text, with the text's name, how many of the three
 //!   tokens drafted there are the text's, and the confidence of each. The
 //!   text is what the model says greedily, or what a prompt's file has behind
 //!   a `|`: one that was drawn, say.
+//! * `LLMCUDA_PROFILE_ROWS` is a number of rows to run 32 passes of, one
+//!   after another at the end of the first prompt, in place of all timing:
+//!   between the CUDA profiler's start and stop, for `nsys profile -t cuda
+//!   -c cudaProfilerApi`.
 //! * `LLMCUDA_CACHE_TYPE_K`, which the values' type has to match, sets the
 //!   cache format.
 //!
 //! One load runs everything, for the load is the long part. Wall clock.
 
-use std::sync::Arc;
 use std::time::Instant;
 
-use cudarc::driver::CudaStream;
+use cudarc::driver::Profiler;
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use llmcuda_engine::cache::buffer::Home;
 use llmcuda_engine::drafting::length::{Costs, Lengths, Step};
 use llmcuda_engine::models::nemochonk::cuda::serve::DRAFTS;
 use llmcuda_engine::models::nemochonk::cuda::{
-    NemoCheckpoint, NemoModel, NemoMtp, NemoPass, NemoState,
+    NemoCards, NemoMtp, NemoPass, NemoSave, NemoSequence,
 };
 use llmcuda_gguf::GgufFile;
+use llmcuda_model::ModelConfig;
 use llmcuda_model::config::KvCacheTypes;
 use tracing::{error, info};
 
@@ -49,7 +64,7 @@ type Text = (String, Vec<u32>, Vec<u32>);
 /// Rows of the widest verify pass, and tokens of the longest draft.
 const ROWS: usize = 4;
 const MOST: usize = ROWS - 1;
-/// Rows of a prompt's pass.
+/// Rows of a prompt's pass, unless `LLMCUDA_BENCH_WIDTH` says otherwise.
 const WIDTH: usize = 2048;
 
 fn number(name: &str, default: usize) -> Result<usize> {
@@ -100,13 +115,11 @@ struct Run {
 
 /// The model, its drafter, and one sequence.
 struct Rig {
-    stream: Arc<CudaStream>,
-    model: NemoModel,
+    cards: NemoCards,
     mtp: NemoMtp,
-    pass: NemoPass,
-    state: NemoState,
+    state: NemoSequence,
     /// Where the prompt ends, and the token the model says there.
-    entered: NemoCheckpoint,
+    entered: NemoSave,
     first: u32,
     ends: Vec<u32>,
 }
@@ -137,6 +150,12 @@ fn run(prompts: &[String]) -> Result<()> {
     let texts: Vec<Text> = texts.collect::<Result<_>>()?;
     let longest = texts.iter().map(|(_, ids, _)| ids.len()).max();
     let longest = longest.ok_or("no prompt")?;
+    let depths = std::env::var("LLMCUDA_BENCH_DEPTHS").unwrap_or_default();
+    let depths = depths.split(',').filter(|depth| !depth.is_empty());
+    let depths: Vec<usize> = depths
+        .map(str::parse)
+        .collect::<std::result::Result<_, _>>()?;
+    let longest = depths.iter().fold(longest, |most, &depth| most.max(depth));
     let mut rig = Rig::load(longest + tokens + 2 * ROWS)?;
 
     if let Some(path) = std::env::var_os("LLMCUDA_BENCH_TRACE") {
@@ -150,6 +169,16 @@ fn run(prompts: &[String]) -> Result<()> {
             );
         }
         std::fs::write(path, lines)?;
+        return Ok(());
+    }
+    if let rows @ 1.. = number("LLMCUDA_PROFILE_ROWS", 0)? {
+        return rig.profile(&texts[0].1, rows);
+    }
+    if !depths.is_empty() {
+        for depth in depths {
+            let prompt = texts[0].1.iter().copied().cycle();
+            rig.prices(&prompt.take(depth).collect::<Vec<_>>())?;
+        }
         return Ok(());
     }
     rig.prices(&texts[0].1)?;
@@ -198,19 +227,31 @@ impl Rig {
         let block = GgufFile::open(std::env::var("LLMCUDA_NEMO_MTP")?)?;
         let ends = ["tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id"];
         let ends = ends.iter().filter_map(|key| file.get_u32(key)).collect();
-        let ctx = Cuda::open(0)?;
-        let stream = Cuda::default_stream(&ctx);
-        let model = NemoModel::load(&ctx, &stream, &file)?;
-        let mtp = NemoMtp::load(&ctx, &stream, &block, &model)?;
-        let pass = NemoPass::new(&stream, &model, WIDTH, capacity)?.with_drafts(&stream, &model)?;
-        let cache = KvCacheTypes::from_env()?.k;
-        let state = NemoState::new(&stream, &model, capacity, cache)?.drafted(&stream, &model)?;
-        let entered = NemoCheckpoint::new(&stream, &model, Home::Device, true)?;
+        let count = number("LLMCUDA_BENCH_CARDS", 1)?;
+        let open = |i| -> Result<_> { Ok(Cuda::default_stream(&Cuda::open(i)?)) };
+        let streams = (0..count).map(open).collect::<Result<Vec<_>>>()?;
+        let width = number("LLMCUDA_BENCH_WIDTH", WIDTH)?;
+        let tensor = std::env::var("LLMCUDA_BENCH_SPLIT").is_ok_and(|split| split == "tensor");
+        let mut cards = if tensor {
+            let streams = streams
+                .try_into()
+                .map_err(|_| "a tensor split is over two cards")?;
+            NemoCards::load_halves(&streams, &file, width, capacity, true)?
+        } else {
+            let layers = ModelConfig::from_gguf(&file)?.num_layers as usize;
+            let from = |card: usize| card * layers / count;
+            let ranges: Vec<_> = (0..count).map(|c| from(c)..from(c + 1)).collect();
+            NemoCards::load(&streams, &file, &ranges, width, capacity, true)?
+        };
+        if number("LLMCUDA_BENCH_SHARED", 1)? > 0 && cards.share(&file)? {
+            info!("two cards share narrow passes");
+        }
+        let mtp = cards.load_mtp(&block)?;
+        let state = cards.sequence(capacity, KvCacheTypes::from_env()?.k, true)?;
+        let entered = NemoSave::new(&cards, Home::Device, true)?;
         Ok(Self {
-            stream,
-            model,
+            cards,
             mtp,
-            pass,
             state,
             entered,
             first: 0,
@@ -220,25 +261,24 @@ impl Rig {
 
     /// Read `prompt`, and note where that leaves the sequence.
     fn enter(&mut self, prompt: &[u32]) -> Result<()> {
-        let (stream, model, state) = (&self.stream, &self.model, &mut self.state);
-        state.reset(stream)?;
-        for piece in prompt.chunks(WIDTH) {
+        let state = &mut self.state;
+        state.reset(&self.cards)?;
+        for piece in prompt.chunks(self.cards.width()) {
             let ends = state.position() + piece.len() == prompt.len();
             let logits = usize::from(ends);
-            self.pass.run(stream, model, state, piece, logits, None)?;
+            self.cards.run(state, piece, logits, None)?;
             if ends {
-                self.first = self.pass.greedy(stream, model, 1)?[0] as u32;
+                self.first = self.cards.greedy(1)?[0] as u32;
             }
-            self.pass
-                .follow(stream, model, &self.mtp, state, piece.len())?;
+            self.cards.follow(&self.mtp, state, piece.len())?;
         }
-        state.save(stream, &mut self.entered)?;
-        Ok(Cuda::synchronize(stream)?)
+        state.save(&self.cards, &mut self.entered)?;
+        Ok(self.cards.synchronize()?)
     }
 
     /// The choices after `tokens`, the first `kept` of which stand.
     fn choose(&mut self, rows: usize) -> Result<Vec<u32>> {
-        let chosen = self.pass.greedy(&self.stream, &self.model, rows)?;
+        let chosen = self.cards.greedy(rows)?;
         Ok(chosen.iter().map(|&t| t as u32).collect())
     }
 
@@ -249,7 +289,7 @@ impl Rig {
         tokens: usize,
         mut way: Option<(Way, &mut Costs)>,
     ) -> Result<Run> {
-        self.state.restore(&self.stream, &self.entered)?;
+        self.state.restore(&self.cards, &self.entered)?;
         let mut text = prompt.to_vec();
         text.push(self.first);
         let mut run = Run::default();
@@ -283,15 +323,9 @@ impl Rig {
                             None => false,
                         }
                 };
-                self.pass.draft(
-                    &self.stream,
-                    &self.model,
-                    &self.mtp,
-                    &mut self.state,
-                    &text[unread..],
-                    more,
-                    &mut drafted,
-                )?;
+                let unread = &text[unread..];
+                self.cards
+                    .draft(&self.mtp, &mut self.state, unread, more, &mut drafted)?;
             }
             let said = drafted.iter().map(|d| d.1);
             let sure = match &way {
@@ -306,18 +340,15 @@ impl Rig {
             text.extend(drafted[..sure].iter().map(|d| d.0));
             let rows = 1 + sure;
             let began = Instant::now();
-            let (stream, model) = (&self.stream, &self.model);
             if way.is_none() {
-                let state = &mut self.state;
-                self.pass.run(stream, model, state, &text[at..], 1, None)?;
+                self.cards.run(&mut self.state, &text[at..], 1, None)?;
             } else {
                 if self.state.unread() > NemoPass::UNREAD {
                     let unread = &text[at - self.state.unread() + 1..=at];
-                    self.pass
-                        .catch_up(stream, model, &self.mtp, &mut self.state, unread)?;
+                    self.cards.catch_up(&self.mtp, &mut self.state, unread)?;
                 }
-                self.pass
-                    .verify(stream, model, &mut self.state, &text[at..])?;
+                self.cards
+                    .verify(&mut [&mut self.state], &[rows], &text[at..])?;
             }
             let chosen = self.choose(rows)?;
             let passing = began.elapsed().as_secs_f32() * 1e3;
@@ -325,9 +356,8 @@ impl Rig {
             let right = text[at + 1..].iter().zip(&chosen);
             let kept = right.take_while(|(a, b)| a == b).count();
             if let Some((_, costs)) = &mut way {
-                self.pass.note(&self.stream, &mut self.state, 0, 1 + kept)?;
-                self.pass
-                    .stand(&self.stream, &mut self.state, 0, rows, 1 + kept)?;
+                self.cards.note(&mut self.state, 0, 1 + kept)?;
+                self.cards.stand(&mut self.state, 0, rows, 1 + kept)?;
                 let step = Step {
                     drafted: drafted.len(),
                     drafting: drafting as f32 * 1e3,
@@ -373,17 +403,17 @@ impl Rig {
         text.push(*given.first().unwrap_or(&self.first));
         let mut drafts = Vec::new();
         while text.len() < prompt.len() + tokens && !self.ends.contains(&text[text.len() - 1]) {
-            let (stream, model, state) = (&self.stream, &self.model, &mut self.state);
+            let state = &mut self.state;
             let mut drafted = Vec::with_capacity(MOST);
             let unread = &text[state.position() - state.unread() + 1..];
             let more = |so_far: &[(u32, f32)]| so_far.len() < MOST;
-            self.pass
-                .draft(stream, model, &self.mtp, state, unread, more, &mut drafted)?;
+            self.cards
+                .draft(&self.mtp, state, unread, more, &mut drafted)?;
             drafts.push(drafted);
             let last = &text[text.len() - 1..];
-            self.pass.run(stream, model, state, last, 1, None)?;
-            let next = self.pass.greedy(stream, model, 1)?[0] as u32;
-            self.pass.note(stream, state, 0, 1)?;
+            self.cards.run(state, last, 1, None)?;
+            let next = self.cards.greedy(1)?[0] as u32;
+            self.cards.note(state, 0, 1)?;
             text.push(*given.get(text.len() - prompt.len()).unwrap_or(&next));
         }
         // The first token of the text is the prompt's last pass's, and the
@@ -401,36 +431,65 @@ impl Rig {
         Ok((all, known))
     }
 
+    /// Passes of `rows` rows up to the end of `prompt`, for a profiler.
+    fn profile(&mut self, prompt: &[u32], rows: usize) -> Result<()> {
+        const PASSES: usize = 32;
+        const WARM: usize = 4;
+        let timed = rows * (PASSES + WARM);
+        let from = prompt.len().checked_sub(timed).ok_or("a longer prompt")?;
+        self.enter(&prompt[..from])?;
+        let mut profiler = None;
+        let mut started = Instant::now();
+        for (i, tokens) in prompt[from..].chunks(rows).enumerate() {
+            if i == WARM {
+                self.cards.synchronize()?;
+                profiler = Some(Profiler::new()?);
+                started = Instant::now();
+            }
+            self.cards.verify(&mut [&mut self.state], &[rows], tokens)?;
+            self.cards.greedy(rows)?;
+        }
+        self.cards.synchronize()?;
+        let each = started.elapsed().as_secs_f64() * 1e3 / PASSES as f64;
+        drop(profiler);
+        info!("{PASSES} passes of {rows} rows, {each:.2} ms each");
+        Ok(())
+    }
+
     /// Milliseconds of a pass by its rows, each row's choice on the host, and
     /// of a draft by its tokens: medians, the widths taking turns.
     fn prices(&mut self, prompt: &[u32]) -> Result<()> {
         const TIMES: usize = 25;
+        let started = Instant::now();
         self.enter(&prompt[..prompt.len() - ROWS])?;
+        let seconds = started.elapsed().as_secs_f64();
         let at = self.state.position();
+        info!("at {at}: read at {:.0} tok/s", at as f64 / seconds);
         let mut passes = [const { Vec::new() }; ROWS];
         let mut drafts = [const { Vec::new() }; MOST];
         for _ in 0..TIMES {
             for rows in 1..=ROWS {
-                self.state.restore(&self.stream, &self.entered)?;
-                Cuda::synchronize(&self.stream)?;
-                let (stream, model, state) = (&self.stream, &self.model, &mut self.state);
-                let mut time = |of: &mut dyn FnMut(&mut NemoPass, &mut NemoState) -> Result<()>| {
-                    let started = Instant::now();
-                    of(&mut self.pass, state)?;
-                    Ok::<_, Box<dyn std::error::Error>>(started.elapsed().as_secs_f64() * 1e3)
-                };
+                self.state.restore(&self.cards, &self.entered)?;
+                self.cards.synchronize()?;
+                let state = &mut self.state;
+                let mut time =
+                    |of: &mut dyn FnMut(&mut NemoCards, &mut NemoSequence) -> Result<()>| {
+                        let started = Instant::now();
+                        of(&mut self.cards, state)?;
+                        Ok::<_, Box<dyn std::error::Error>>(started.elapsed().as_secs_f64() * 1e3)
+                    };
                 if rows < ROWS {
                     let mut drafted = Vec::with_capacity(rows);
                     let next = &prompt[at..=at];
-                    drafts[rows - 1].push(time(&mut |pass, state| {
+                    drafts[rows - 1].push(time(&mut |cards, state| {
                         let more = |so_far: &[(u32, f32)]| so_far.len() < rows;
-                        pass.draft(stream, model, &self.mtp, state, next, more, &mut drafted)?;
+                        cards.draft(&self.mtp, state, next, more, &mut drafted)?;
                         Ok(())
                     })?);
                 }
-                passes[rows - 1].push(time(&mut |pass, state| {
-                    pass.verify(stream, model, state, &prompt[at..at + rows])?;
-                    pass.greedy(stream, model, rows)?;
+                passes[rows - 1].push(time(&mut |cards, state| {
+                    cards.verify(&mut [state], &[rows], &prompt[at..at + rows])?;
+                    cards.greedy(rows)?;
                     Ok(())
                 })?);
             }

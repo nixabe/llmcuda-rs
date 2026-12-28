@@ -29,6 +29,18 @@ pub(super) struct Part<T> {
     of: PhantomData<T>,
 }
 
+impl<T> Part<T> {
+    /// It from its element `n` on.
+    pub(super) fn past(&self, n: usize) -> Self {
+        debug_assert!(n <= self.len);
+        Self {
+            at: self.at + n * size_of::<T>(),
+            len: self.len - n,
+            of: PhantomData,
+        }
+    }
+}
+
 /// Hands out parts from the front, and counts what they come to.
 #[derive(Debug, Default)]
 pub(super) struct Layout {

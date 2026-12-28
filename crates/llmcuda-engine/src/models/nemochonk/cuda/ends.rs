@@ -10,6 +10,7 @@ use llmcuda_cuda::{CommPath, Cuda};
 
 use super::model::NemoModel;
 use super::pass::{Given, NemoPass};
+use super::share::Aid;
 use super::weights::is_narrow;
 use super::{Res, err};
 
@@ -144,19 +145,20 @@ impl NemoPass {
         model: &NemoModel,
         rows: usize,
         logits: usize,
+        aid: Option<&mut Aid<'_>>,
     ) -> Res<()> {
         let n = model.hidden();
         if let Some(link) = &self.ends.after {
             let h = self.scratch.get(stream, &self.parts.h);
             return link.send(&h, 3 * rows * n).map_err(err);
         }
-        if logits == 0 {
+        if logits == 0 || model.head.is_none() {
             return Ok(());
         }
         let hidden = self.scratch.get(stream, &self.x.full);
         let mut last = self.scratch.get(stream, &self.last.full);
         let from = (rows - logits) * n;
         Cuda::copy(stream, &hidden, from, &mut last, 0, logits * n).map_err(err)?;
-        self.head(stream, model, logits)
+        self.head(stream, model, logits, aid)
     }
 }

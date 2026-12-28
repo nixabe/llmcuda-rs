@@ -1,8 +1,8 @@
 //! The router's product for a wide pass: fp32 by fp32, through the vendor
 //! library.
 //!
-//! The router's logits pick experts, so they are kept as the file has them
-//! rather than rounded to binary16 for the tensor cores.
+//! The router's logits pick experts, so its weights are taken as the file has
+//! them rather than rounded to binary16 for the tensor cores.
 
 use std::sync::Arc;
 
@@ -23,6 +23,8 @@ pub(super) struct Fp32Gemm {
     plans: Vec<<Cuda as Gemm>::GemmPlan>,
     rows: usize,
     k: usize,
+    /// Such a matrix, of those that are kept in bf16.
+    widened: CudaSlice<f32>,
 }
 
 impl Fp32Gemm {
@@ -54,6 +56,7 @@ impl Fp32Gemm {
             plans,
             rows,
             k,
+            widened: Cuda::alloc_zeros(stream, rows * k).map_err(err)?,
         })
     }
 
@@ -67,15 +70,22 @@ impl Fp32Gemm {
         (self.rows, self.k) == (rows, k)
     }
 
-    /// `out[t] = x[t] w^T` for `t` rows.
+    /// Room for a matrix, for [`Self::gemm`] to take.
+    pub(super) fn widened(&mut self) -> &mut CudaSlice<f32> {
+        &mut self.widened
+    }
+
+    /// `out[t] = x[t] w^T` for `t` rows, with the matrix in
+    /// [`Self::widened`] if there is no `w`.
     pub(super) fn gemm(
         &mut self,
         stream: &Arc<CudaStream>,
-        w: &CudaSlice<f32>,
+        w: Option<&CudaSlice<f32>>,
         x: &CudaSlice<f32>,
         out: &mut CudaSlice<f32>,
         t: usize,
     ) -> Res<()> {
+        let w = w.unwrap_or(&self.widened);
         let padded = Self::padded(t);
         let short = w.len() < self.rows * self.k
             || x.len() < padded * self.k

@@ -30,6 +30,10 @@ mod embed;
 mod ends;
 mod experts;
 mod fp32;
+mod halves;
+mod joint;
+mod layer;
+pub(super) mod lent;
 mod load;
 mod mixer;
 mod model;
@@ -40,13 +44,16 @@ mod plan;
 mod scratch;
 mod sequence;
 pub mod serve;
+mod share;
 mod state;
+mod step;
 mod together;
 mod verify;
 pub mod vision;
 mod weights;
 
 pub use cards::NemoCards;
+pub(super) use joint::Joints;
 pub use load::{Place, Upload};
 pub use model::NemoModel;
 pub use mtp::NemoMtp;
@@ -57,6 +64,12 @@ pub(super) use state::UNREAD_ROWS;
 pub use state::{NemoCheckpoint, NemoState};
 
 use super::{NemoError, Res, err};
+
+impl From<cudarc::driver::DriverError> for NemoError {
+    fn from(e: cudarc::driver::DriverError) -> Self {
+        err(e)
+    }
+}
 
 impl From<llmcuda_cuda::kernels::inkling::InklingError> for NemoError {
     fn from(e: llmcuda_cuda::kernels::inkling::InklingError) -> Self {

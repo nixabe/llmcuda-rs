@@ -23,10 +23,13 @@ use llmcuda_gguf::GgufFile;
 use llmcuda_model::{KvCacheType, ModelConfig};
 use smallvec::SmallVec;
 
+use super::joint::Joints;
+use super::layer::Turn;
 use super::model::NemoModel;
 use super::mtp::NemoMtp;
-use super::pass::{Given, NemoPass, Tap, Turn};
+use super::pass::{Given, NemoPass, Tap};
 use super::sequence::NemoSequence;
+use super::share::{Aid, Sharing};
 use super::verify::DRAFTED_TOGETHER;
 use super::{Res, err};
 use crate::device::room::has_free;
@@ -40,16 +43,30 @@ pub(super) struct NemoCard {
 
 /// Every card's.
 pub struct NemoCards {
-    cards: Vec<NemoCard>,
+    pub(super) cards: Vec<NemoCard>,
     /// How far each card has got, [`Self::steps_ahead`] times.
     marks: Vec<Vec<<Cuda as Backend>::Event>>,
+    /// Where two cards have half of every layer each.
+    joints: Option<Joints>,
+    /// For narrow passes that both of two cards work on.
+    pub(super) sharing: Option<Sharing>,
+    /// The end of the last wide pass on each card, until all have got there.
+    wide: Vec<<Cuda as Backend>::Event>,
+    under_way: bool,
+}
+
+impl Drop for NemoCards {
+    fn drop(&mut self) {
+        // A card that waits for another could not be freed.
+        self.halt();
+    }
 }
 
 /// Which rows a pass over several sequences has: so many of each, one's
 /// after another's.
-struct Rows<'a, 'b> {
-    sequences: &'a mut [&'b mut NemoSequence],
-    each: &'a [usize],
+pub(super) struct Rows<'a, 'b> {
+    pub(super) sequences: &'a mut [&'b mut NemoSequence],
+    pub(super) each: &'a [usize],
 }
 
 impl NemoCards {
@@ -87,7 +104,18 @@ impl NemoCards {
         if cards.is_empty() {
             return Err(err("a model on no card"));
         }
-        for i in 1..cards.len() {
+        let joints = match &mut cards[..] {
+            [first, second] if first.model.half.is_some() => {
+                let ends = [&first.stream, &second.stream];
+                let joints = Joints::new(ends, first.pass.width(), first.model.hidden())?;
+                first.pass.joint = Some(joints.end(0));
+                second.pass.joint = Some(joints.end(1));
+                Some(joints)
+            }
+            _ => None,
+        };
+        let handed_on = if joints.is_none() { cards.len() } else { 1 };
+        for i in 1..handed_on {
             let (before, after) = cards.split_at_mut(i);
             let (this, next) = (&mut before[i - 1], &mut after[0]);
             let hidden = this.model.hidden();
@@ -95,22 +123,39 @@ impl NemoCards {
         }
         let mut marks = Vec::new();
         if cards.len() > 1 {
-            // The MTP block takes a prompt's embeddings too.
+            // The MTP block takes a prompt's embeddings too, and so does a
+            // card with half of the first layer.
             let last = cards.len() - 1;
             for (i, card) in cards.iter_mut().enumerate() {
-                if i == 0 || i == last && card.pass.drafts.is_some() {
+                let takes = joints.is_some() || card.pass.drafts.is_some();
+                if i == 0 || i == last && takes {
                     card.pass.stage(&card.stream, card.model.hidden())?;
                 }
             }
             for _ in 0..=cards.len() {
-                let events = cards.iter().map(|card| {
-                    let device = Cuda::stream_device(&card.stream);
-                    Cuda::new_event(device, EventKind::Marker).map_err(err)
-                });
-                marks.push(events.collect::<Res<_>>()?);
+                marks.push(marks_of(&cards)?);
             }
         }
-        Ok(Self { cards, marks })
+        Ok(Self {
+            marks,
+            joints,
+            sharing: None,
+            wide: marks_of(&cards)?,
+            under_way: false,
+            cards,
+        })
+    }
+
+    /// Have both of two cards work on narrow passes, with copies on each of
+    /// some of the other's weights from `file` (`share.rs`). Whether
+    /// they do: not on one card or on more than two, nor on two that only
+    /// meet in host memory.
+    pub fn share(&mut self, file: &GgufFile) -> Res<bool> {
+        if let [first, second] = &self.cards[..] {
+            let ends = [first, second].map(|card| (&card.stream, &card.model));
+            self.sharing = Sharing::load(file, ends)?;
+        }
+        Ok(self.sharing.is_some())
     }
 
     pub(super) fn all(&self) -> &[NemoCard] {
@@ -220,6 +265,41 @@ impl NemoCards {
         self.advance(rows, tokens, &[], tokens.len(), None, true)
     }
 
+    /// Whether a narrow pass that begins now is to be shared: a card in the
+    /// middle of a prompt's piece would be waited for.
+    fn shares(&mut self) -> bool {
+        if self.sharing.is_none() {
+            return false;
+        }
+        if self.under_way {
+            self.under_way = !self.wide.iter().all(|event| event.is_complete());
+        }
+        !self.under_way
+    }
+
+    /// Have the cards give up waiting for each other.
+    fn halt(&self) {
+        self.sharing.iter().for_each(Sharing::halt);
+        self.joints.iter().for_each(Joints::halt);
+    }
+
+    /// What the last pass or draft came to, `done`, once its results are
+    /// waited for.
+    fn settled<T>(&self, done: Res<T>) -> Res<T> {
+        let done = done.and_then(|done| {
+            self.sharing.as_ref().map_or(Ok(()), Sharing::check)?;
+            self.joints.as_ref().map_or(Ok(()), Joints::check)?;
+            Ok(done)
+        });
+        if done.is_err() {
+            // A card may be waiting for what will not come, by either way.
+            self.halt();
+            self.sharing.as_ref().map_or(Ok(()), Sharing::reset)?;
+            self.joints.as_ref().map_or(Ok(()), Joints::reset)?;
+        }
+        done
+    }
+
     fn advance(
         &mut self,
         rows: Rows<'_, '_>,
@@ -229,7 +309,14 @@ impl NemoCards {
         mut tap: Option<Tap<'_>>,
         keep: bool,
     ) -> Res<()> {
-        for (i, card) in self.cards.iter_mut().enumerate() {
+        let narrow = tokens.len() <= GEMV_MAX_ROWS;
+        let shared = narrow && logits == tokens.len() && tap.is_none() && self.shares();
+        if self.joints.is_some() {
+            let done = self.advance_halves(rows, tokens, given, logits, keep, shared);
+            return self.passed(done, narrow);
+        }
+        for i in 0..self.cards.len() {
+            let (card, other) = one_and_other(&mut self.cards, i);
             bind(card)?;
             let turns = rows.sequences.iter_mut().zip(rows.each);
             let turns = turns.map(|(sequence, &rows)| Turn {
@@ -239,7 +326,31 @@ impl NemoCards {
             let mut turns: SmallVec<[Turn<'_>; GEMV_MAX_ROWS]> = turns.collect();
             let tap = tap.as_mut().map(|tap| &mut **tap as Tap<'_>);
             let (stream, model) = (&card.stream, &card.model);
-            (card.pass).advance(stream, model, &mut turns, tokens, given, logits, tap, keep)?;
+            let sharing = self.sharing.as_mut().filter(|_| shared);
+            let aid = sharing
+                .zip(other)
+                .map(|(sharing, other)| sharing.aid(i, other, tokens.len()));
+            let done = (card.pass).advance(
+                stream, model, &mut turns, tokens, given, logits, tap, keep, aid,
+            );
+            if shared && done.is_err() {
+                return self.settled(done);
+            }
+            done?;
+        }
+        self.passed(Ok(()), narrow)
+    }
+
+    /// Note that a pass was submitted.
+    fn passed(&mut self, done: Res<()>, narrow: bool) -> Res<()> {
+        if done.is_err() {
+            return self.settled(done);
+        }
+        if !narrow && self.sharing.is_some() {
+            for (card, event) in self.cards.iter().zip(&self.wide) {
+                Cuda::record_event(event, &card.stream).map_err(err)?;
+            }
+            self.under_way = true;
         }
         Ok(())
     }
@@ -266,14 +377,16 @@ impl NemoCards {
             model,
             pass,
         } = self.last_mut();
-        pass.greedy(stream, model, rows)
+        let chosen = pass.greedy(stream, model, rows);
+        self.settled(chosen)
     }
 
     /// Row `row` of the logits the last pass left.
     pub fn logits(&self, row: usize, into: &mut [f32]) -> Res<()> {
         let NemoCard { stream, pass, .. } = self.last();
         let at = row * self.vocab();
-        Cuda::copy_to_host(stream, &pass.logits(stream), at, into).map_err(err)
+        let copied = Cuda::copy_to_host(stream, &pass.logits(stream), at, into);
+        self.settled(copied.map_err(err))
     }
 
     /// The head's input of every row of the last pass, and in a wide pass
@@ -302,6 +415,9 @@ impl NemoCards {
         first: usize,
         tap: Option<Tap<'_>>,
     ) -> Res<Vec<f32>> {
+        if self.joints.is_some() {
+            return self.halves_from(sequence, l, streams, first);
+        }
         let (card, l) = self.card_of(l)?;
         let NemoCard {
             stream,
@@ -313,14 +429,20 @@ impl NemoCards {
     }
 
     /// [`NemoPass::selected`], of the last attention layer run on the card
-    /// with layer `l`.
-    pub fn selected(&self, l: usize) -> Res<Vec<i32>> {
+    /// with layer `l`, a wide pass's of `rows`.
+    pub fn selected(&self, l: usize, rows: usize) -> Res<Vec<i32>> {
+        if self.joints.is_some() {
+            return self.halves_selected(rows);
+        }
         let NemoCard { stream, pass, .. } = &self.cards[self.card_of(l)?.0];
         Cuda::download(stream, pass.selected()).map_err(err)
     }
 
     /// The card with layer `l`, and which of its own that is.
     fn card_of(&self, l: usize) -> Res<(usize, usize)> {
+        if self.joints.is_some() {
+            return Err(err("every layer is on two cards"));
+        }
         let mut cards = self.cards.iter().enumerate();
         let found = cards.find_map(|(i, card)| {
             let own = l.checked_sub(card.model.first)?;
@@ -406,9 +528,23 @@ impl NemoCards {
         more: impl FnMut(&[(u32, f32)]) -> bool,
         drafted: &mut Vec<(u32, f32)>,
     ) -> Res<()> {
-        let (card, state) = (self.last_mut(), sequence.last_mut());
+        let (card, aid) = self.last_aided()?;
+        let (stream, model, state) = (&card.stream, &card.model, sequence.last_mut());
+        let done = (card.pass).draft_aided(stream, model, mtp, state, tokens, more, drafted, aid);
+        self.settled(done)
+    }
+
+    /// The last card, and the other's help with its head.
+    fn last_aided(&mut self) -> Res<(&mut NemoCard, Option<Aid<'_>>)> {
+        let (shared, last) = (self.shares(), self.cards.len() - 1);
+        let (card, other) = one_and_other(&mut self.cards, last);
         bind(card)?;
-        (card.pass).draft(&card.stream, &card.model, mtp, state, tokens, more, drafted)
+        let sharing = self.sharing.as_mut().filter(|_| shared);
+        let aid = sharing.zip(other);
+        Ok((
+            card,
+            aid.map(|(sharing, other)| sharing.aid(last, other, 1)),
+        ))
     }
 
     /// [`NemoPass::draft_together`].
@@ -418,12 +554,38 @@ impl NemoCards {
         sequences: &mut [&mut NemoSequence],
         tokens: &[&[u32]],
     ) -> Res<SmallVec<[(u32, f32); DRAFTED_TOGETHER]>> {
-        let card = self.last_mut();
-        bind(card)?;
+        let (card, aid) = self.last_aided()?;
         let states = sequences.iter_mut().map(|s| s.last_mut());
         let mut states: SmallVec<[_; DRAFTED_TOGETHER]> = states.collect();
-        (card.pass).draft_together(&card.stream, &card.model, mtp, &mut states, tokens)
+        let (stream, model) = (&card.stream, &card.model);
+        let done = (card.pass).draft_together_aided(stream, model, mtp, &mut states, tokens, aid);
+        self.settled(done)
     }
+}
+
+/// Card `i` of `cards`, and of two the other's stream and kernels.
+pub(super) fn one_and_other(
+    cards: &mut [NemoCard],
+    i: usize,
+) -> (&mut NemoCard, Option<(&Arc<CudaStream>, &NemoModel)>) {
+    if let [first, second] = cards {
+        let (card, other) = if i == 0 {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        return (card, Some((&other.stream, &other.model)));
+    }
+    (&mut cards[i], None)
+}
+
+/// An event a card.
+fn marks_of(cards: &[NemoCard]) -> Res<Vec<<Cuda as Backend>::Event>> {
+    let events = cards.iter().map(|card| {
+        let device = Cuda::stream_device(&card.stream);
+        Cuda::new_event(device, EventKind::Marker).map_err(err)
+    });
+    events.collect()
 }
 
 /// Make `card`'s context the thread's: what goes straight to the driver or to

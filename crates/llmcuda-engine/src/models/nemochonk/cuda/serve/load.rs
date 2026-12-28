@@ -8,11 +8,12 @@ use cudarc::driver::CudaStream;
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use llmcuda_gguf::GgufFile;
-use llmcuda_model::{KvCacheType, ModelConfig, NemoConfig, PixtralConfig, SplitMode};
+use llmcuda_model::{KvCacheType, ModelConfig, NemoConfig, PixtralConfig};
 use llmcuda_sched::request::RequestId;
 use smallvec::SmallVec;
 
-use super::super::super::layers;
+use super::super::super::NemoError;
+use super::super::super::layers::Lay;
 use super::super::vision::NemoVision;
 use super::super::{NemoCards, NemoModel, NemoPass, NemoSave, NemoSequence};
 use super::drafted::Drafting;
@@ -124,9 +125,6 @@ impl NemoRuntime {
             return Err(refuse("keys and values in two formats"));
         }
         let devices = &runtime.devices;
-        if !matches!(devices.split(), SplitMode::None | SplitMode::Layer) {
-            return Err(refuse("a split but by layer"));
-        }
         let open = |&ordinal: &usize| Ok(Cuda::default_stream(&Cuda::open(ordinal)?));
         let streams = devices.ordinals().iter().map(open);
         let streams: Vec<Arc<CudaStream>> = streams.collect::<Result<_, RuntimeError>>()?;
@@ -139,13 +137,20 @@ impl NemoRuntime {
         let capacities: Vec<u64> = capacities.collect::<Result<_, RuntimeError>>()?;
         let ceiling = runtime.sequence_ceiling.max(1);
         let positions = ceiling as u64 * runtime.max_batch as u64;
-        let ranges = layers::ranges(&file, &config, positions, &capacities);
-        let models = NemoModel::load_over(&streams, &file, &ranges)?;
+        let lay = Lay::new(&file, &config, devices.split(), positions, &capacities);
+        let lay = lay.map_err(NemoError)?;
+        let models = match (&streams[..], lay.halves) {
+            ([first, second], true) => {
+                NemoModel::load_halves(&[Arc::clone(first), Arc::clone(second)], &file)?
+            }
+            _ => NemoModel::load_over(&streams, &file, &lay.ranges)?,
+        };
         let weights = meter.taken()?;
         if devices.count() > 1 {
-            for (ordinal, range) in devices.ordinals().iter().zip(&ranges) {
+            let of = if lay.halves { "half of " } else { "" };
+            for (ordinal, range) in devices.ordinals().iter().zip(&lay.ranges) {
                 let (start, end) = (range.start, range.end - 1);
-                tracing::info!("{devices}: layers {start}-{end} on device {ordinal}");
+                tracing::info!("{devices}: {of}layers {start}-{end} on device {ordinal}");
             }
         }
         let first = &streams[0];
@@ -185,8 +190,14 @@ impl NemoRuntime {
             }
             parts.push((Arc::clone(stream), model, pass));
         }
-        let cards = NemoCards::new(parts)?;
+        let mut cards = NemoCards::new(parts)?;
         let passes = meter.taken()?;
+        if lay.lent.is_some() && cards.share(&file)? {
+            tracing::info!(
+                "{devices} both cards work on a pass of a few tokens, {} MiB",
+                meter.taken()?
+            );
+        }
         let drafting = match mtp {
             Some(path) => {
                 let drafting = Drafting::load(path, &cards, &runtime)?;

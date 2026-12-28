@@ -134,6 +134,8 @@ pub struct NemoModel {
     pub(super) layers: Vec<Layer>,
     /// With the last of them.
     pub(super) head: Option<Head>,
+    /// Which half of every layer is here, of two cards that divide them.
+    pub(super) half: Option<usize>,
 }
 
 impl NemoModel {
@@ -151,9 +153,10 @@ impl NemoModel {
         self.config.hidden_size as usize
     }
 
-    /// Recurrent heads.
+    /// Recurrent heads here.
     pub(super) fn heads(&self) -> usize {
-        self.config.gdn.qk_heads as usize
+        let all = self.config.gdn.qk_heads as usize;
+        if self.half.is_some() { all / 2 } else { all }
     }
 
     /// The most positions an attention row reads.

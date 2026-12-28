@@ -1,0 +1,345 @@
+//! One layer of a pass: what runs, over which rows, and in which parts.
+
+use std::sync::Arc;
+
+use cudarc::driver::CudaStream;
+use llmcuda_cuda::comm::WireOut;
+use llmcuda_cuda::kernels::moe_low::LowExperts;
+use llmcuda_cuda::kernels::nemo::GEMV_MAX_ROWS;
+use smallvec::SmallVec;
+
+use super::model::{Experts, FeedForward, Layer, Mixer, NemoModel, Read};
+use super::pass::{NemoPass, Tap};
+use super::share::Aid;
+use super::state::{LayerState, NemoState};
+use super::step::Wrote;
+use super::weights::{Products, is_narrow};
+use super::{Res, err};
+
+/// What follows a block's write to the streams.
+#[derive(Clone, Copy)]
+pub(super) enum Then<'a> {
+    /// The mixer of a layer, and its routed experts.
+    Layer(&'a Layer),
+    /// The feed-forward block.
+    Block(&'a FeedForward),
+    /// The head.
+    Head(&'a Read),
+    /// The card after this one.
+    Leave,
+}
+
+/// What is read of the streams into `x` and `routed`, and whether each is
+/// wanted in fp32 of a wide pass too.
+pub(super) type Reads<'a> = [Option<(&'a Read, bool)>; 2];
+
+/// A sequence, and how many of a pass's rows are its next.
+pub(super) struct Turn<'a> {
+    pub(super) state: &'a mut NemoState,
+    pub(super) rows: usize,
+}
+
+/// The same of one layer: what it keeps of the sequence, and the position of
+/// the first of the rows.
+pub(super) struct Share<'a> {
+    pub(super) state: &'a mut LayerState,
+    pub(super) first: usize,
+    pub(super) rows: usize,
+}
+
+/// A pass's rows, one sequence's after another's. A wide pass has one.
+pub(super) type Shares<'a> = SmallVec<[Share<'a>; GEMV_MAX_ROWS]>;
+
+/// A layer to run: its weights, what it keeps of the sequences, and what
+/// comes after it.
+pub(super) struct Run<'a> {
+    pub(super) layer: &'a Layer,
+    pub(super) experts: &'a LowExperts,
+    pub(super) shares: Shares<'a>,
+    pub(super) then: Then<'a>,
+    /// Which one it is, for a tap.
+    pub(super) l: usize,
+    /// Where among the kept states ([`DraftParts::kept`]) a recurrent layer
+    /// leaves its own after each row.
+    pub(super) kept: Option<usize>,
+}
+
+/// The parts of a layer, cut where two cards that have half of it each need
+/// what the other makes.
+///
+/// One thread gives both their work, and a kernel is loaded when it is first
+/// launched, which waits for all that its card was given before. So a card
+/// that waits for the other's half must be given nothing more until the other
+/// has been given what makes it: the cards take turns at these, and none waits
+/// but in its last launch. A wide pass waits to add up a block's output, a
+/// narrow one in what reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Phase {
+    /// The mixer, up to its output.
+    Mix,
+    /// The streams' step to the feed-forward block.
+    Enter,
+    /// The routed experts, up to their sum. In a narrow pass the MLP beside
+    /// them began with the step before.
+    Route,
+    /// The rest of the feed-forward block, up to its output.
+    Feed,
+    /// The streams' step to the next layer.
+    Leave,
+}
+
+impl Phase {
+    pub(super) const ALL: [Self; 5] =
+        [Self::Mix, Self::Enter, Self::Route, Self::Feed, Self::Leave];
+}
+
+impl<'a> Then<'a> {
+    /// The inputs it reads, and whether a wide pass wants each in fp32 too.
+    pub(super) fn reads(&self) -> Reads<'a> {
+        match *self {
+            Self::Layer(l) => {
+                let routed = |e: &'a Experts| {
+                    let fp32 = e.router.in_fp32() || e.narrow.in_fp32();
+                    (&e.read, fp32)
+                };
+                let mixer = (&l.read, l.mixer.reads_fp32());
+                [Some(mixer), l.experts().map(routed)]
+            }
+            Self::Block(f) => [Some((&f.read, f.up.in_fp32())), None],
+            // The head has the last rows only, and takes them from fp32.
+            Self::Head(read) => [Some((read, true)), None],
+            Self::Leave => [None, None],
+        }
+    }
+}
+
+impl<'a> Run<'a> {
+    /// Layer `l` of those of the trunk that are here.
+    pub(super) fn of(
+        model: &'a NemoModel,
+        shares: Shares<'a>,
+        l: usize,
+        kept: Option<usize>,
+    ) -> Self {
+        Self {
+            layer: &model.layers[l],
+            experts: &model.experts,
+            shares,
+            then: match model.layers.get(l + 1) {
+                Some(next) => Then::Layer(next),
+                None => match &model.head {
+                    Some(head) => Then::Head(&head.read),
+                    None => Then::Leave,
+                },
+            },
+            l: model.first + l,
+            kept,
+        }
+    }
+
+    /// The same over the rows of `turns`.
+    pub(super) fn of_turns(
+        model: &'a NemoModel,
+        turns: &'a mut [Turn<'_>],
+        l: usize,
+        kept: Option<usize>,
+    ) -> Self {
+        let shares = turns.iter_mut().map(|turn| Share {
+            first: turn.state.position,
+            state: &mut turn.state.layers[l],
+            rows: turn.rows,
+        });
+        Self::of(model, shares.collect(), l, kept)
+    }
+
+    /// How many floats of recurrent states a sequence has of it.
+    pub(super) fn recurrent_floats(&self) -> usize {
+        self.shares[0].state.recurrent_floats()
+    }
+}
+
+/// Whether the MLP of a block runs beside its routed experts, on a second
+/// stream: neither fills the card in a narrow pass. Another card that works
+/// on the pass has it instead.
+fn is_aside(f: &FeedForward, rows: usize, aid: Option<&Aid<'_>>) -> bool {
+    f.experts.is_some() && is_narrow(rows) && aid.is_none()
+}
+
+impl NemoPass {
+    /// A layer whose inputs are read, and the inputs of what follows it.
+    pub(super) fn layer(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        model: &NemoModel,
+        mut run: Run<'_>,
+        rows: usize,
+        tap: &mut Option<Tap<'_>>,
+        mut aid: Option<&mut Aid<'_>>,
+    ) -> Res<()> {
+        for phase in Phase::ALL {
+            self.phase(stream, model, &mut run, rows, phase, aid.as_deref_mut())?;
+            let Some(tap) = tap else { continue };
+            match phase {
+                Phase::Mix => tap("read", run.l, &self.scratch.get(stream, &self.mixer.read))?,
+                Phase::Leave => tap("l_out", run.l, &self.scratch.get(stream, &self.parts.h))?,
+                Phase::Enter | Phase::Route | Phase::Feed => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// One part of a layer. Each is run once, in their order.
+    pub(super) fn phase(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        model: &NemoModel,
+        run: &mut Run<'_>,
+        rows: usize,
+        phase: Phase,
+        mut aid: Option<&mut Aid<'_>>,
+    ) -> Res<()> {
+        let (layer, ffn) = (run.layer, run.layer.ffn.as_ref());
+        // Of two cards with half of every layer each has a part of what a
+        // block makes, but for an attention both do whole.
+        let parts = self.joint.is_some() && is_narrow(rows);
+        let mixed = Wrote {
+            write: &layer.write,
+            experts: false,
+            part: parts && matches!(layer.mixer, Mixer::Recurrent(_)),
+        };
+        match (phase, ffn) {
+            (Phase::Enter, Some(f)) => {
+                let aside = is_aside(f, rows, aid.as_deref());
+                self.step(stream, model, Some(mixed), Then::Block(f), rows, aid)?;
+                if !aside {
+                    return Ok(());
+                }
+                let beside = Arc::clone(&self.beside);
+                beside.fork(stream)?;
+                return beside.run(|beside| self.block(beside, model, f, rows, None));
+            }
+            (Phase::Leave, _) => {
+                if let Some(aid) = &mut aid {
+                    aid.go_on();
+                }
+                let wrote = ffn.map_or(mixed, |f| Wrote {
+                    write: &f.write,
+                    experts: f.experts.is_some(),
+                    part: parts,
+                });
+                return self.step(stream, model, Some(wrote), run.then, rows, aid);
+            }
+            _ => {}
+        }
+        let mut p = Products {
+            stream,
+            model,
+            scratch: &self.scratch,
+            fp32: &mut self.fp32,
+            library: &mut self.library,
+            parts: &self.parts,
+            rows,
+            shared: None,
+            joint: self.joint.as_ref(),
+            from: 0,
+        };
+        match (phase, ffn) {
+            (Phase::Mix, _) => {
+                p.shared = aid.and_then(|aid| aid.products());
+                let (x, out, shares) = (&self.x, &self.parts.out, &mut run.shares);
+                match &layer.mixer {
+                    Mixer::Recurrent(w) => {
+                        let parts = self.drafts.as_mut().zip(run.kept);
+                        let kept = parts.map(|(parts, at)| parts.kept_at(at));
+                        self.mixer.recurrent(&mut p, w, shares, x, out, kept)
+                    }
+                    Mixer::Attention(w) => self.mixer.attention(&mut p, w, shares, x, out),
+                }
+            }
+            (
+                Phase::Route,
+                Some(FeedForward {
+                    experts: Some(e), ..
+                }),
+            ) => self.experts.run(&mut p, (e, run.experts), &self.routed),
+            (Phase::Feed, Some(f)) => {
+                if let Some(e) = &f.experts {
+                    self.experts.widen(&mut p, e, &self.parts.out2)?;
+                }
+                if is_aside(f, rows, aid.as_deref()) {
+                    return Ok(self.beside.join(stream)?);
+                }
+                match aid {
+                    Some(aid) if aid.has_block() => Ok(()),
+                    aid => self.block(stream, model, f, rows, aid),
+                }
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// A block's MLP, some rows of its products another card's if there is an
+    /// `aid` with them.
+    fn block(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        model: &NemoModel,
+        f: &FeedForward,
+        rows: usize,
+        aid: Option<&mut Aid<'_>>,
+    ) -> Res<()> {
+        let mut p = Products {
+            stream,
+            model,
+            scratch: &self.scratch,
+            fp32: &mut self.fp32,
+            library: &mut self.library,
+            parts: &self.parts,
+            rows,
+            shared: None,
+            joint: self.joint.as_ref(),
+            from: 0,
+        };
+        let mut aid = aid.filter(|aid| aid.has_rest());
+        let up = match is_narrow(rows) {
+            true => &self.parts.up_narrow,
+            false => &self.parts.up,
+        };
+        match &mut aid {
+            Some(aid) => {
+                let own = f.up.own();
+                let sent = aid.there(rows * own);
+                let rest = aid.dense_up(sent.take, own)?;
+                p.run_shared(&self.x, &[(&f.up, up)], rest, sent.leave)?;
+            }
+            None => p.run(&f.up, &self.x, up)?,
+        }
+        let narrow = is_narrow(rows);
+        let mut half = p.get(&self.inner.half);
+        model
+            .nemo_kernels
+            .activate(
+                stream,
+                &p.get(up),
+                (!narrow).then_some(&mut *half),
+                None,
+                narrow.then_some(&mut self.inner.planes),
+                rows,
+                f.up.rows,
+            )
+            .map_err(err)?;
+        match aid {
+            Some(aid) => {
+                let rest = aid.dense_down(f.up.rows)?;
+                p.run_shared(
+                    &self.inner,
+                    &[(&f.down, &self.parts.out)],
+                    rest,
+                    WireOut::NONE,
+                )?;
+            }
+            None => p.run_to_sum(&f.down, &self.inner, &self.parts.out)?,
+        }
+        Ok(())
+    }
+}

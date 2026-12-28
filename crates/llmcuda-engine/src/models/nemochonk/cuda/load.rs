@@ -1,5 +1,8 @@
 //! From the file onto a device, a tensor or a layer at a time.
 
+use core::ops::Range;
+use std::borrow::Cow;
+use std::slice::from_ref;
 use std::sync::Arc;
 
 use cudarc::driver::{CudaSlice, CudaStream};
@@ -15,7 +18,10 @@ use llmcuda_gguf::{GgmlType, GgufFile};
 use llmcuda_kernels::quant::dequantize_tensor;
 use llmcuda_model::{ModelConfig, NemoConfig, NemoFfn};
 
+use smallvec::{SmallVec, smallvec};
+
 use super::dims::Dims;
+use super::lent;
 use super::model::{Attention, Experts, FeedForward, Layer, LayerNorm, Mixer, Read, Recurrent};
 use super::weights::{Format, Matrix};
 use super::{Res, err};
@@ -75,6 +81,18 @@ fn fp32(bytes: &[u8]) -> Vec<f32> {
     words.map(|&b| f32::from_le_bytes(b)).collect()
 }
 
+/// Whether every value of an fp32 tensor is one of bf16: a checkpoint's own,
+/// written wider.
+fn is_bf16(bytes: &[u8]) -> bool {
+    let mut words = bytes.as_chunks::<4>().0.iter();
+    words.all(|word| word[..2] == [0, 0])
+}
+
+fn upper_halves(bytes: &[u8]) -> Vec<u8> {
+    let words = bytes.as_chunks::<4>().0.iter();
+    words.flat_map(|word| [word[2], word[3]]).collect()
+}
+
 fn low_bit(ty: GgmlType) -> Option<LowBit> {
     match ty {
         GgmlType::Iq2Xxs => Some(LowBit::Iq2Xxs),
@@ -100,8 +118,13 @@ fn expert_format(ty: GgmlType) -> Option<LowFormat> {
     }
 }
 
-/// Rows of a matrix of blocks that its products take at a time.
-const ROWS_AT_ONCE: usize = 8;
+/// Rows of a matrix of blocks that its products take at a time: those of a
+/// stack, where every matrix is whose rows are no multiple of eight.
+const ROWS_AT_ONCE: usize = 4;
+/// Fewest rows of a matrix that stays in blocks. The indexer weighs its heads'
+/// scores by one of four, which a wide pass would round to binary16 to save
+/// some kilobytes.
+const FEWEST: usize = 8;
 
 /// The reads and the write of a block with one residual stream and not three:
 /// the MTP block's, whose layer is a trunk's otherwise.
@@ -117,7 +140,12 @@ pub(super) struct Loader<'a, P> {
     pub(super) to: &'a mut P,
     /// Whether its layers have the one stream.
     pub(super) alone: bool,
+    /// Which half of every layer to read, of two.
+    pub(super) half: Option<usize>,
 }
+
+/// Some rows, or columns, of a matrix, one range behind another.
+type Ranges = SmallVec<[Range<usize>; DELTA_STEPS]>;
 
 impl<'a, P: Place> Loader<'a, P> {
     /// A tensor of `elements`: its type and bytes.
@@ -169,11 +197,79 @@ impl<'a, P: Place> Loader<'a, P> {
     }
 
     pub(super) fn matrix(&mut self, name: &str, rows: usize, k: usize) -> Res<Matrix> {
-        let (ty, bytes) = self.tensor(name, rows * k)?;
+        self.part(name, (rows, k), from_ref(&(0..rows)), 0..k)
+    }
+
+    /// The rows of a matrix that the card with its layer leaves to another
+    /// ([`lent::own`]), if it is one that is shared.
+    pub(super) fn rest(&mut self, name: &str) -> Res<Option<Matrix>> {
+        let info = self.file.tensor(name);
+        let info = info.ok_or_else(|| err(format!("tensor {name} missing")))?;
+        let rows = lent::rows_of(info);
+        if !lent::has_rest(info.ggml_type, rows) {
+            return Ok(None);
+        }
+        let k = info.n_elements as usize / rows;
+        let own = lent::own(rows);
+        self.part(name, (rows, k), from_ref(&(own..rows)), 0..k)
+            .map(Some)
+    }
+
+    /// Of `all`, this card's half, or all.
+    fn mine(&self, all: usize) -> Range<usize> {
+        match self.half {
+            Some(half) => half * all / 2..(half + 1) * all / 2,
+            None => 0..all,
+        }
+    }
+
+    /// Of `steps` times `heads` rows `width` wide each, those of this card's
+    /// heads.
+    fn of_heads(&self, steps: usize, heads: usize, width: usize) -> Ranges {
+        let mine = self.mine(heads);
+        match self.half {
+            Some(_) => (0..steps)
+                .map(|s| (s * heads + mine.start) * width..(s * heads + mine.end) * width)
+                .collect(),
+            None => smallvec![0..steps * heads * width],
+        }
+    }
+
+    /// Rows `some` of the matrix `name` `[rows][k]`, of each its columns
+    /// `cols`, in whole blocks.
+    fn part(
+        &mut self,
+        name: &str,
+        (all, width): (usize, usize),
+        some: &[Range<usize>],
+        cols: Range<usize>,
+    ) -> Res<Matrix> {
+        let (ty, bytes) = self.tensor(name, all * width)?;
+        let (row, k) = (bytes.len() / all, cols.len());
+        let at = |col: usize| row * col / width;
+        let part;
+        let (bytes, name) = match some {
+            [whole] if whole.len() == all && k == width => (Cow::Borrowed(bytes), name),
+            [rows] if k == width => {
+                part = format!("{name}@{}", rows.start);
+                (
+                    Cow::Borrowed(&bytes[rows.start * row..rows.end * row]),
+                    &*part,
+                )
+            }
+            _ => {
+                part = format!("{name}@{}:{}", some[0].start, cols.start);
+                let rows = some.iter().cloned().flatten();
+                let of = |r: usize| &bytes[r * row + at(cols.start)..r * row + at(cols.end)];
+                (Cow::Owned(rows.flat_map(of).copied().collect()), &*part)
+            }
+        };
+        let rows = some.iter().map(Range::len).sum::<usize>();
+        let bytes = &*bytes;
         let blocks = !matches!(ty, GgmlType::F32 | GgmlType::Bf16);
         let format = match ty {
             // Too few rows for those of its format, and few enough for fp32.
-            _ if blocks && !rows.is_multiple_of(ROWS_AT_ONCE) => {
+            _ if blocks && (rows < FEWEST || !rows.is_multiple_of(ROWS_AT_ONCE)) => {
                 let values = dequantize_tensor(ty, bytes).map_err(err)?;
                 Format::F32(self.place(name, rows * k, || values)?)
             }
@@ -193,7 +289,10 @@ impl<'a, P: Place> Loader<'a, P> {
                 let exponent = bf16_half_exponent(bytes);
                 Format::Bf16(self.place(name, bytes.len(), || bytes.to_vec())?, exponent)
             }
-            GgmlType::F32 => Format::F32(self.floats(name, rows * k)?),
+            GgmlType::F32 if is_bf16(bytes) && k.is_multiple_of(128) => {
+                Format::F32As16(self.place(name, rows * k * 2, || upper_halves(bytes))?)
+            }
+            GgmlType::F32 => Format::F32(self.place(name, rows * k, || fp32(bytes))?),
             other => {
                 let format = low_bit(other)
                     .ok_or_else(|| err(format!("{name}: no product for {other:?}")))?;
@@ -201,8 +300,30 @@ impl<'a, P: Place> Loader<'a, P> {
                 Format::LowBit(format, sorted)
             }
         };
-        self.file.release_range(bytes);
+        if let Some(whole) = self.file.tensor_bytes(name) {
+            self.file.release_range(whole);
+        }
         Ok(Matrix { format, rows, k })
+    }
+
+    /// Of an fp32 tensor of rows `width` wide, those in `some`.
+    fn floats_of(
+        &mut self,
+        name: &str,
+        all: usize,
+        width: usize,
+        some: &[Range<usize>],
+    ) -> Res<CudaSlice<f32>> {
+        if self.half.is_none() {
+            return self.floats(name, all * width);
+        }
+        let bytes = self.fp32_bytes(name, all * width)?;
+        let rows = some.iter().cloned().flatten();
+        let floats = rows.flat_map(|r| fp32(&bytes[4 * r * width..4 * (r + 1) * width]));
+        let floats: Vec<f32> = floats.collect();
+        self.place(&format!("{name}@{}", some[0].start), floats.len(), || {
+            floats
+        })
     }
 
     /// A Q8_0 matrix over two inputs of `k` end to end, as one of each.
@@ -238,12 +359,16 @@ impl<'a, P: Place> Loader<'a, P> {
             LowMatrix::Down => shape.output,
             LowMatrix::Gate | LowMatrix::Up => shape.hidden,
         };
-        let elements = shape.num_experts * shape.intermediate * width;
+        // Of two cards each has a part of every expert's activations.
+        let ff = shape.intermediate * if self.half.is_some() { 2 } else { 1 };
+        let elements = shape.num_experts * ff * width;
         let (ty, bytes) = self.tensor(name, elements)?;
         let format = expert_format(ty)
             .ok_or_else(|| err(format!("{name}: no expert kernels for {ty:?}")))?;
-        let layout = shape.layout(matrix, format, shape.intermediate, 0);
-        let packed = self.place(name, bytes.len(), || {
+        let first = self.mine(ff).start;
+        let layout = shape.layout(matrix, format, ff, first);
+        let len = layout.device_expert_bytes() * shape.num_experts;
+        let packed = self.place(&format!("{name}@{first}"), len, || {
             layout.pack(bytes).expect("a whole stack, as checked above")
         })?;
         self.file.release_range(bytes);
@@ -302,44 +427,76 @@ impl<'a, P: Place> Loader<'a, P> {
             }))
         } else {
             let h = c.gdn.qk_heads as usize;
+            let (keys, values) = (DELTA_STEPS * h * DELTA_KEY, DELTA_STEPS * h * DELTA_VALUE);
+            let (q, k) = (
+                self.of_heads(1, h, DELTA_KEY),
+                self.of_heads(DELTA_STEPS, h, DELTA_KEY),
+            );
+            let v = self.of_heads(DELTA_STEPS, h, DELTA_VALUE);
+            let gate = self.of_heads(1, h, DELTA_VALUE);
+            let (heads, steps) = (self.of_heads(1, h, 1), self.of_heads(DELTA_STEPS, h, 1));
+            // The convolution's channels are those three, one behind another.
+            let behind = |some: &Ranges, at: usize| -> Ranges {
+                some.iter().map(|r| r.start + at..r.end + at).collect()
+            };
+            let mut channels = q.clone();
+            channels.extend(behind(&k, h * DELTA_KEY));
+            channels.extend(behind(&v, h * DELTA_KEY + keys));
+            let (width, all) = (h * DELTA_VALUE, h * DELTA_RECORD);
             Mixer::Recurrent(Box::new(Recurrent {
-                q: self.matrix(&name("attn_q"), h * DELTA_KEY, n)?,
-                k: self.matrix(&name("attn_k"), h * DELTA_STEPS * DELTA_KEY, n)?,
-                v: self.matrix(&name("attn_v"), h * DELTA_STEPS * DELTA_VALUE, n)?,
-                gate: self.matrix(&name("attn_gate"), h * DELTA_VALUE, n)?,
-                out: self.matrix(&name("attn_output"), n, h * DELTA_VALUE)?,
-                alpha: self.matrix(&name("ssm_alpha"), h, n)?,
-                beta: self.matrix(&name("ssm_beta"), h * DELTA_STEPS, n)?,
-                conv: self.floats(&name("ssm_conv1d"), 4 * h * DELTA_RECORD)?,
-                dt: self.floats(&format!("blk.{l}.ssm_dt.bias"), h)?,
-                a: self.floats(&name("ssm_a"), h)?,
-                norm: self.floats(&name("ssm_norm"), h * DELTA_VALUE)?,
+                q: self.part(&name("attn_q"), (h * DELTA_KEY, n), &q, 0..n)?,
+                k: self.part(&name("attn_k"), (keys, n), &k, 0..n)?,
+                v: self.part(&name("attn_v"), (values, n), &v, 0..n)?,
+                gate: self.part(&name("attn_gate"), (width, n), &gate, 0..n)?,
+                out: self.part(
+                    &name("attn_output"),
+                    (n, width),
+                    from_ref(&(0..n)),
+                    gate[0].clone(),
+                )?,
+                alpha: self.part(&name("ssm_alpha"), (h, n), &heads, 0..n)?,
+                beta: self.part(&name("ssm_beta"), (h * DELTA_STEPS, n), &steps, 0..n)?,
+                conv: self.floats_of(&name("ssm_conv1d"), all, 4, &channels)?,
+                dt: self.floats_of(&format!("blk.{l}.ssm_dt.bias"), h, 1, &heads)?,
+                a: self.floats_of(&name("ssm_a"), h, 1, &heads)?,
+                norm: self.floats_of(&name("ssm_norm"), width, 1, &gate)?,
             }))
         };
         let ffn = match ffn {
             NemoFfn::None => None,
             NemoFfn::Dense => {
                 let f = nemo.dense_intermediate as usize;
+                let mine = self.mine(f);
                 Some(FeedForward {
                     read: self.read(&name("hc_ffn_read"), &name("ffn_norm"), n)?,
-                    up: self.matrix(&name("ffn_up"), f, n)?,
-                    down: self.matrix(&name("ffn_down"), n, f)?,
+                    up: self.part(&name("ffn_up"), (f, n), from_ref(&mine), 0..n)?,
+                    down: self.part(&name("ffn_down"), (n, f), from_ref(&(0..n)), mine)?,
                     experts: None,
                     write: write(self, "ffn")?,
                 })
             }
             NemoFfn::Moe => {
-                let moe = c.moe().ok_or_else(|| err("no expert configuration"))?;
-                let shape = Dims::new(c, nemo)?.experts;
-                let (e, latent) = (shape.num_experts, shape.hidden);
-                let shared = moe.shared_experts as usize * shape.intermediate;
+                let dims = Dims::new(c, nemo)?;
+                let shared = dims.shared;
+                let dims = if self.half.is_some() {
+                    dims.halved()?
+                } else {
+                    dims
+                };
+                let shape = dims.experts;
+                let (e, latent, mine) = (shape.num_experts, shape.hidden, self.mine(shared));
                 let (up, up_exps) = self.stack(&name("ffn_up_exps"), &shape, LowMatrix::Up)?;
                 let (down, down_exps) =
                     self.stack(&name("ffn_down_exps"), &shape, LowMatrix::Down)?;
                 Some(FeedForward {
                     read: self.read(&name("hc_ffn_read"), &name("ffn_norm"), n)?,
-                    up: self.matrix(&name("ffn_up_shexp"), shared, n)?,
-                    down: self.matrix(&name("ffn_down_shexp"), n, shared)?,
+                    up: self.part(&name("ffn_up_shexp"), (shared, n), from_ref(&mine), 0..n)?,
+                    down: self.part(
+                        &name("ffn_down_shexp"),
+                        (n, shared),
+                        from_ref(&(0..n)),
+                        mine,
+                    )?,
                     experts: Some(Experts {
                         read: self.read(&name("hc_moe_read"), &name("ffn_pre_exp_norm"), n)?,
                         router: self.matrix(&name("ffn_gate_inp"), e, n)?,

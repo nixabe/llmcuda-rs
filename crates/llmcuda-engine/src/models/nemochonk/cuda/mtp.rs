@@ -33,10 +33,13 @@ use llmcuda_model::{ModelConfig, NemoConfig, NemoFfn};
 use smallvec::{SmallVec, smallvec};
 
 use super::dims::Dims;
+use super::layer::{Run, Share, Shares, Then};
 use super::load::{ALONE, Loader, Place, Upload};
 use super::model::{Layer, NemoModel, Read};
-use super::pass::{NemoPass, Run, Share, Shares, Then};
+use super::pass::NemoPass;
+use super::share::Aid;
 use super::state::{DraftState, LayerState, NemoState, UNREAD_ROWS};
+use super::step::Wrote;
 use super::verify::DRAFTED_TOGETHER;
 use super::weights::{Matrix, Products};
 use super::{Res, err};
@@ -86,6 +89,7 @@ impl NemoMtp {
             stream,
             to,
             alone: true,
+            half: None,
         };
         let [of_token, of_trunk] = loader.halves(&name("eh_proj"), n, n)?;
         let layer = loader.layer(c, nemo, l, true, NemoFfn::Moe)?;
@@ -148,7 +152,21 @@ impl NemoPass {
 
     /// The block over the rows [`Self::pair`] made the streams of, those of
     /// `shares`; leaves the head's input of each.
-    fn block<'a>(
+    fn over<'a>(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        model: &NemoModel,
+        mtp: &'a NemoMtp,
+        shares: Shares<'a>,
+    ) -> Res<()> {
+        // The block is whole on this card, also where the layers are halves.
+        let apart = self.joint.take();
+        let done = self.over_alone(stream, model, mtp, shares);
+        self.joint = apart;
+        done
+    }
+
+    fn over_alone<'a>(
         &mut self,
         stream: &Arc<CudaStream>,
         model: &NemoModel,
@@ -157,20 +175,27 @@ impl NemoPass {
     ) -> Res<()> {
         let rows = shares.iter().map(|share| share.rows).sum();
         let reads = [Some((&mtp.token.0, false)), Some((&mtp.trunk.0, false))];
-        self.exchange(stream, model, None, reads, rows)?;
+        self.exchange(stream, model, None, reads, rows, None)?;
         let mut p = Products {
             stream,
             model,
             scratch: &self.scratch,
             fp32: &mut self.fp32,
             library: &mut self.library,
-            workspace: &self.parts.workspace,
+            parts: &self.parts,
             rows,
+            shared: None,
+            joint: None,
+            from: 0,
         };
         p.run(&mtp.token.1, &self.x, &self.parts.out)?;
         p.run(&mtp.trunk.1, &self.routed, &self.parts.out2)?;
-        let enter = Some((&ENTER, true));
-        self.step(stream, model, enter, Then::Layer(&mtp.layer), rows)?;
+        let enter = Some(Wrote {
+            write: &ENTER,
+            experts: true,
+            part: false,
+        });
+        self.step(stream, model, enter, Then::Layer(&mtp.layer), rows, None)?;
         let run = Run {
             layer: &mtp.layer,
             experts: &mtp.experts,
@@ -179,7 +204,7 @@ impl NemoPass {
             l: model.first + model.layers.len(),
             kept: None,
         };
-        self.layer(stream, model, run, rows, &mut None)
+        self.layer(stream, model, run, rows, &mut None, None)
     }
 
     /// The streams the block enters with.
@@ -241,7 +266,7 @@ impl NemoPass {
             return Ok(());
         }
         let shares = alone(&mut draft.cache, first, count);
-        self.block(stream, model, mtp, shares)
+        self.over(stream, model, mtp, shares)
     }
 
     /// Leave `rows` rows of the last pass, a narrow one, from its row `from`
@@ -309,7 +334,7 @@ impl NemoPass {
             Cuda::copy(stream, trunk, rows * n, &mut aside, 0, len).map_err(err)?;
             Cuda::copy(stream, &aside, 0, trunk, 0, len).map_err(err)?;
         }
-        self.block(stream, model, mtp, alone(&mut draft.cache, first, rows))
+        self.over(stream, model, mtp, alone(&mut draft.cache, first, rows))
     }
 
     /// Draft what follows `tokens`, the ones after each of the trunk's rows
@@ -323,8 +348,24 @@ impl NemoPass {
         mtp: &NemoMtp,
         state: &mut NemoState,
         tokens: &[u32],
+        more: impl FnMut(&[(u32, f32)]) -> bool,
+        drafted: &mut Vec<(u32, f32)>,
+    ) -> Res<()> {
+        self.draft_aided(stream, model, mtp, state, tokens, more, drafted, None)
+    }
+
+    /// [`Self::draft`], with an `aid` some rows of the head another card's.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draft_aided(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        model: &NemoModel,
+        mtp: &NemoMtp,
+        state: &mut NemoState,
+        tokens: &[u32],
         mut more: impl FnMut(&[(u32, f32)]) -> bool,
         drafted: &mut Vec<(u32, f32)>,
+        mut aid: Option<Aid<'_>>,
     ) -> Res<()> {
         drafted.clear();
         if !more(drafted) {
@@ -342,7 +383,7 @@ impl NemoPass {
             let mut last = self.scratch.get(stream, &self.last.full);
             let from = (rows - 1) * n;
             Cuda::copy(stream, &hidden, from, &mut last, 0, n).map_err(err)?;
-            self.head(stream, model, 1)?;
+            self.head(stream, model, 1, aid.as_mut())?;
             drafted.push(self.surest(stream, model, 1)?[0]);
             let at = state.position + drafted.len() - 1;
             if at >= state.capacity || !more(drafted) {
@@ -358,7 +399,7 @@ impl NemoPass {
             self.pair(stream, model, &embedding, trunk)?;
             rows = 1;
             let draft = state.draft.as_mut().ok_or_else(|| err("no draft state"))?;
-            self.block(stream, model, mtp, alone(&mut draft.cache, at, 1))?;
+            self.over(stream, model, mtp, alone(&mut draft.cache, at, 1))?;
         }
     }
 
@@ -372,6 +413,19 @@ impl NemoPass {
         mtp: &NemoMtp,
         states: &mut [&mut NemoState],
         tokens: &[&[u32]],
+    ) -> Res<SmallVec<[(u32, f32); DRAFTED_TOGETHER]>> {
+        self.draft_together_aided(stream, model, mtp, states, tokens, None)
+    }
+
+    /// [`Self::draft_together`], as [`Self::draft_aided`].
+    pub(super) fn draft_together_aided(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        model: &NemoModel,
+        mtp: &NemoMtp,
+        states: &mut [&mut NemoState],
+        tokens: &[&[u32]],
+        mut aid: Option<Aid<'_>>,
     ) -> Res<SmallVec<[(u32, f32); DRAFTED_TOGETHER]>> {
         let rows: usize = tokens.iter().map(|t| t.len()).sum();
         if states.len() != tokens.len() || rows > GEMV_MAX_ROWS {
@@ -415,7 +469,7 @@ impl NemoPass {
                 rows,
             }
         });
-        self.block(stream, model, mtp, shares.collect())?;
+        self.over(stream, model, mtp, shares.collect())?;
         let hidden = self.scratch.get(stream, &self.x.full);
         let mut last = self.scratch.get(stream, &self.last.full);
         let mut end = 0;
@@ -423,7 +477,7 @@ impl NemoPass {
             end += tokens.len();
             Cuda::copy(stream, &hidden, (end - 1) * n, &mut last, i * n, n).map_err(err)?;
         }
-        self.head(stream, model, tokens.len())?;
+        self.head(stream, model, tokens.len(), aid.as_mut())?;
         self.surest(stream, model, tokens.len())
     }
 }

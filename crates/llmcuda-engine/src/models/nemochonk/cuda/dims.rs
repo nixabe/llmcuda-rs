@@ -9,6 +9,7 @@ use llmcuda_model::{ModelConfig, NemoConfig};
 
 use super::{Res, err};
 
+#[derive(Clone, Copy)]
 pub(super) struct Dims {
     pub(super) hidden: usize,
     /// Recurrent heads.
@@ -42,6 +43,25 @@ impl Dims {
             dense: nemo.dense_intermediate as usize,
             shared: moe.shared_experts as usize * intermediate,
         })
+    }
+
+    /// The same for each of two cards that divide every layer: half of the
+    /// recurrent heads, and of the inner width of every block.
+    pub(super) fn halved(&self) -> Res<Self> {
+        let mut dims = *self;
+        let halves = [
+            &mut dims.heads,
+            &mut dims.experts.intermediate,
+            &mut dims.dense,
+            &mut dims.shared,
+        ];
+        for width in halves {
+            if !width.is_multiple_of(2) {
+                return Err(err(format!("{width} heads or activations in two")));
+            }
+            *width /= 2;
+        }
+        Ok(dims)
     }
 
     /// `[rows][k]` of every matrix a wide pass contracts with on the

@@ -73,10 +73,10 @@ impl Served {
         let sched = SchedulerConfig::new(4096, page, SLOTS, watermark, drafts)
             .expect("scheduler configuration")
             .with_prefill_slice(cache.gdn_retention_interval());
-        let split = if cards.len() > 1 {
-            SplitMode::Layer
-        } else {
-            SplitMode::None
+        let split = match cards.len() {
+            1 => SplitMode::None,
+            _ if nemochonk_common::halves() => SplitMode::Tensor,
+            _ => SplitMode::Layer,
         };
         let devices = Devices::sharing(DeviceBackend::Cuda, cards.iter().copied(), split);
         let engine = Engine::with_workers(vec![WorkerPlan {

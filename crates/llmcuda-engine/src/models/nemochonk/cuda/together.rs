@@ -10,8 +10,9 @@ use cudarc::driver::CudaStream;
 use llmcuda_cuda::kernels::nemo::GEMV_MAX_ROWS;
 use smallvec::SmallVec;
 
+use super::layer::Turn;
 use super::model::NemoModel;
-use super::pass::{NemoPass, Turn};
+use super::pass::NemoPass;
 use super::state::NemoState;
 use super::{Res, err};
 
@@ -37,6 +38,16 @@ impl NemoPass {
         }
         let turns = states.iter_mut().map(|state| Turn { state, rows: 1 });
         let mut turns: SmallVec<[Turn<'_>; GEMV_MAX_ROWS]> = turns.collect();
-        self.advance(stream, model, &mut turns, tokens, &[], rows, None, false)
+        self.advance(
+            stream,
+            model,
+            &mut turns,
+            tokens,
+            &[],
+            rows,
+            None,
+            false,
+            None,
+        )
     }
 }

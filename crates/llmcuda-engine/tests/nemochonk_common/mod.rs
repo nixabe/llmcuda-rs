@@ -77,6 +77,12 @@ pub fn cards(file: &GgufFile) -> Option<Vec<usize>> {
     Some((0..cards).collect())
 }
 
+/// Whether two cards are to have half of every layer each:
+/// `LLMCUDA_NEMOCHONK_SPLIT=tensor`.
+pub fn halves() -> bool {
+    std::env::var("LLMCUDA_NEMOCHONK_SPLIT").is_ok_and(|split| split == "tensor")
+}
+
 /// The MTP block, `LLMCUDA_NEMOCHONK_MTP` or the in-tree one, or `None` with
 /// a `SKIPPED` line.
 pub fn mtp() -> Option<PathBuf> {

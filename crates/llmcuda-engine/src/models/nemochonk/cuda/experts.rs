@@ -6,7 +6,7 @@ use cudarc::driver::CudaStream;
 use llmcuda_cuda::kernels::moe_low::{LowBuffers, LowExperts, LowShape, LowStacks};
 use llmcuda_cuda::kernels::nemo::GEMV_MAX_ROWS;
 
-use super::model::{Experts, NemoModel};
+use super::model::Experts;
 use super::scratch::{Layout, Part};
 use super::weights::{Input, InputPlan, Products, is_narrow};
 use super::{Res, err};
@@ -49,7 +49,7 @@ impl ExpertPlan {
     pub(super) fn make(
         self,
         stream: &Arc<CudaStream>,
-        model: &NemoModel,
+        shape: &LowShape,
         width: usize,
     ) -> Res<ExpertPass> {
         Ok(ExpertPass {
@@ -59,20 +59,20 @@ impl ExpertPlan {
             latent: self.latent,
             sum: self.sum,
             normed: self.normed.make(stream)?,
-            buffers: model.experts.buffers(stream, width).map_err(err)?,
+            buffers: LowBuffers::new(stream, *shape, width).map_err(err)?,
         })
     }
 }
 
 impl ExpertPass {
-    /// The routed experts' part of a block's output, from the rows `x` the
-    /// experts read, into `out` `[rows][hidden]`, on kernels of their formats.
+    /// The routed experts' sums over the rows `x` they read, on kernels of
+    /// their formats, a narrow pass's behind their norm already.
+    /// [`Self::widen`] makes of them what the block adds.
     pub(super) fn run(
         &mut self,
         p: &mut Products<'_>,
         (e, experts): (&Experts, &LowExperts),
         x: &Input,
-        out: &Part<f32>,
     ) -> Res<()> {
         let (stream, model, rows) = (p.stream, p.model, p.rows);
         let s = experts.shape();
@@ -95,7 +95,8 @@ impl ExpertPass {
             model.nemo.bias_on_logits,
             beside,
         )?;
-        let mut sum = p.get(&self.sum);
+        let summed = &self.sum;
+        let mut sum = p.get(summed);
         let stacks = LowStacks {
             formats: e.formats,
             gate: None,
@@ -103,26 +104,43 @@ impl ExpertPass {
             down: &e.down,
         };
         let buffers = &mut self.buffers;
-        let eps = model.nemo.rms_eps();
-        if narrow {
-            experts
-                .forward_quantized(stream, buffers, &ids, &weights, &stacks, &mut sum, rows)
-                .map_err(err)?;
-            let mut full = p.get(&self.normed.full);
-            let planes = &mut self.normed.planes;
-            let k = &model.nemo_kernels;
-            k.norm(
-                stream, &sum, &e.norm, &mut full, planes, rows, s.output, eps,
-            )?;
-        } else {
+        if !narrow {
             experts
                 .forward(
                     stream, buffers, &latent, &ids, &weights, &stacks, &mut sum, rows,
                 )
                 .map_err(err)?;
+            return p.sum(summed, s.output);
+        }
+        experts
+            .forward_quantized(stream, buffers, &ids, &weights, &stacks, &mut sum, rows)
+            .map_err(err)?;
+        let (mut full, planes) = (p.get(&self.normed.full), &mut self.normed.planes);
+        let (k, n, eps) = (&model.nemo_kernels, s.output, model.nemo.rms_eps());
+        let Some(joint) = p.joint else {
+            let done = k.norm(stream, &sum, &e.norm, &mut full, planes, rows, n, eps);
+            return done.map_err(err);
+        };
+        let between = joint.between(rows * n);
+        // SAFETY: the messages are of a narrow pass's sums, between these two
+        // cards.
+        unsafe {
+            k.norm_between(
+                stream, &sum, &e.norm, &mut full, planes, rows, n, eps, between,
+            )
+        }
+        .map_err(err)
+    }
+
+    /// The routed experts' part of a block's output, `[rows][hidden]`, from
+    /// the sums [`Self::run`] left.
+    pub(super) fn widen(&mut self, p: &mut Products<'_>, e: &Experts, out: &Part<f32>) -> Res<()> {
+        let (stream, model, rows) = (p.stream, p.model, p.rows);
+        let (sum, n, eps) = (p.get(&self.sum), e.widen.k, model.nemo.rms_eps());
+        if !is_narrow(rows) {
             let mut half = p.get(&self.normed.half);
             let (k, half) = (&model.muse_kernels, Some(&mut *half));
-            k.norm(stream, &sum, &e.norm, half, None, rows, s.output, eps)?;
+            k.norm(stream, &sum, &e.norm, half, None, rows, n, eps)?;
         }
         p.run(&e.widen, &self.normed, out)
     }

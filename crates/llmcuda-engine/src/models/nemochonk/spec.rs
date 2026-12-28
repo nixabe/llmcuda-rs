@@ -7,9 +7,9 @@ use llmcuda_gguf::GgufFile;
 use llmcuda_model::{DeviceBackend, ModelConfig, NemoConfig, PixtralConfig, nemochonk};
 
 use super::cuda::vision::NemoVision;
-use super::cuda::{NemoMtp, NemoPass, UNREAD_ROWS};
+use super::cuda::{Joints, NemoMtp, NemoPass, UNREAD_ROWS};
 use super::input::PixtralImages;
-use super::layers;
+use super::layers::{self, Lay};
 use crate::models::images::ImageInput;
 use crate::models::spec::{gib, open};
 use crate::models::{FileSampling, ModelSpec, ServingOptions, SnapshotLayout, VramPlan};
@@ -56,7 +56,8 @@ impl ModelSpec for NemoChonk {
     /// Each card's layers with their caches and states, and in place of the
     /// generic allowance the forward's own scratch. The first card has the
     /// vision tower, which works in that, and the last the head and the MTP
-    /// block.
+    /// block. Of a tensor split each has half of every layer, and all of the
+    /// caches.
     fn plan_cards(
         &self,
         config: &ModelConfig,
@@ -67,8 +68,8 @@ impl ModelSpec for NemoChonk {
         let nemo: &NemoConfig = config.get().expect("a nemochonk configuration");
         let file = open(&options.model)?;
         let positions = u64::from(options.total_context);
-        let ranges = layers::ranges(&file, config, positions, capacities);
-        let (weights, head) = layers::weight_bytes(&file, config);
+        let lay = Lay::new(&file, config, options.split, positions, capacities)?;
+        let (ranges, halves) = (&lay.ranges, lay.halves);
         let tower = plan_tower(config, options)?;
         let drafter = match options.mtp_file() {
             Some(path) => Some(NemoMtp::bytes_for(&open(path)?)),
@@ -82,10 +83,10 @@ impl ModelSpec for NemoChonk {
             let attend = range.clone().filter(|&l| nemo.is_attention(l as u32));
             let attend = attend.count() as u64;
             let states = (range.len() as u64 - attend) * recurrent_bytes(config, nemo);
+            let states = if halves { states / 2 } else { states };
             let caches = positions * layers::position_bytes(config, nemo);
             let budget = &mut plan.budget;
-            budget.weights_bytes = weights[range.clone()].iter().sum();
-            budget.weights_bytes += if last { head } else { 0 };
+            budget.weights_bytes = lay.weights[card];
             budget.kv_pool_bytes = attend * caches;
             budget.gdn_state_bytes = options.slots() * states;
             let least = tower.as_ref().filter(|_| first).map_or(0, |t| t.scratch);
@@ -95,25 +96,40 @@ impl ModelSpec for NemoChonk {
                 options.prefill_chunk,
                 (positions / options.slots()) as usize,
                 SHADER_MODULES,
-                least,
+                (least, halves),
             );
             let pass = pass.map_err(|why| why.to_string())? as u64;
-            // What the card before leaves its streams in.
+            // What the card before leaves its streams in, or the other its
+            // part of a sum.
             let streams = u64::from(nemo.streams) * u64::from(config.hidden_size);
-            let inbox = if first {
-                0
-            } else {
-                4 * streams * options.prefill_chunk as u64
+            let inbox = match (halves, first) {
+                (true, _) => Joints::bytes_for(options.prefill_chunk, config.hidden_size as usize),
+                (false, true) => 0,
+                (false, false) => 4 * streams * options.prefill_chunk as u64,
             };
             budget.compute_buffer_bytes = pass + inbox;
             plan.checkpoint_bytes = states;
             if count > 1 {
                 plan.notes.push(format!(
-                    "card {card}           layers {}-{}, {:.2} GiB of weights, {:.2} GiB of caches",
+                    "card {card}           {}layers {}-{}, {:.2} GiB of weights, {:.2} GiB of \
+                     caches",
+                    if halves { "half of " } else { "" },
                     range.start,
                     range.end - 1,
                     gib(plan.budget.weights_bytes),
                     gib(plan.budget.kv_pool_bytes),
+                ));
+            }
+            if let Some(lent) = lay.lent {
+                let what = match (halves, first) {
+                    (true, true) => "some of the head's rows",
+                    (true, false) => "room for those rows from the other card",
+                    (false, _) => "some of the other card's rows",
+                };
+                plan.budget.weights_bytes += lent[card];
+                plan.notes.push(format!(
+                    "shared passes    {:.2} GiB for passes of a few tokens: {what}",
+                    gib(lent[card])
                 ));
             }
             if let Some(tower) = tower.as_ref().filter(|_| first) {

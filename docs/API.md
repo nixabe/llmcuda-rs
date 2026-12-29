@@ -613,7 +613,7 @@ overridable per request.
 
 | Default | Flag | Ships as |
 | --- | --- | --- |
-| Output limit when a request sets none | `--max-tokens` | `16` |
+| Output limit when a request sets none | `--max-tokens` | none; `16` on `/v1/completions` |
 | Extended thinking when a request says nothing | `--no-reasoning` | on |
 | Sampling temperature when a request sets none | `--temperature` (alias `--temp`) | `1.0` |
 | Nucleus cutoff when a request sets none | `--top-p` | `1.0` |
@@ -621,5 +621,8 @@ overridable per request.
 | Top-k candidates when a request sets none | `--top-k` | `0` |
 | Model name reported and echoed | `--alias` | `Qwen3.6-35B-A3B` |
 
-`16` is OpenAI's historical default and truncates most chat replies; raise it
-if your clients lean on it. See [CLI.md](CLI.md#serving-defaults).
+Without a limit a chat completion or a response goes on until the model ends it
+or its slot's context is full, as in OpenAI's API. `16` is what that API
+documents for `/v1/completions` alone, where there is no turn for the model to
+end. `--max-tokens` sets one limit for all three; `/v1/messages` always names
+its own. See [CLI.md](CLI.md#serving-defaults).

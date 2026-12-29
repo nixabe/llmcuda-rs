@@ -494,9 +494,10 @@ pub struct Args {
     )]
     pub alias: Option<String>,
 
-    /// Output token limit for requests that do not set one
-    #[arg(long, env = "LLMCUDA_MAX_TOKENS", default_value_t = 16)]
-    pub max_tokens: u32,
+    /// Output token limit for requests that do not set one [default: none
+    /// but the slot's context, and 16 for `/v1/completions`]
+    #[arg(long, env = "LLMCUDA_MAX_TOKENS")]
+    pub max_tokens: Option<u32>,
 
     /// Answer without extended thinking unless a request asks for it
     #[arg(long, env = "LLMCUDA_NO_REASONING", value_parser = switch())]

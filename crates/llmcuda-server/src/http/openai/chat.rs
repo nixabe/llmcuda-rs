@@ -217,7 +217,7 @@ pub(crate) async fn chat_completions(
         max_tokens: request
             .max_completion_tokens
             .or(request.max_tokens)
-            .unwrap_or(state.default_max_tokens),
+            .or(state.default_max_tokens),
         stop: stop_sequences(request.stop),
         thinking,
         trim_spans: true,

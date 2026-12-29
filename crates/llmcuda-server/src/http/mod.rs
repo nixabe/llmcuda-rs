@@ -76,8 +76,9 @@ pub struct ServerConfig {
     pub mcp_config: Option<std::path::PathBuf>,
     /// The model name reported by `/v1/models` and echoed in responses.
     pub model: String,
-    /// The output token limit for a request that does not set one.
-    pub default_max_tokens: u32,
+    /// The output token limit for a request that does not set one, where
+    /// the operator has one. See [`AppState::reply_room`].
+    pub default_max_tokens: Option<u32>,
     /// Whether a chat request that says nothing about reasoning gets it.
     /// The model's own template defaults this on.
     pub default_reasoning: bool,
@@ -142,7 +143,11 @@ struct AppState {
     /// when its template writes them.
     span_markup: Option<SpanMarkup>,
     model: Arc<str>,
-    default_max_tokens: u32,
+    default_max_tokens: Option<u32>,
+    /// The tokens a slot of the largest worker has room for, and the least
+    /// a reply is given however long its prompt.
+    longest: u32,
+    least_reply: u32,
     default_reasoning: bool,
     sampling_defaults: SamplingDefaults,
     /// The vision serving state, with the pad token already resolved.
@@ -283,11 +288,15 @@ impl AppState {
             .transpose()?;
         let tokenizer = Arc::new(tokenizer);
         // Read here, before the workers' loops hold their locks.
-        let context_length = (0..engine.worker_count())
-            .filter_map(|index| engine.worker(WorkerId(index as u32)))
-            .map(|worker| worker.scheduler().per_slot_token_ceiling())
-            .min()
-            .filter(|_| !config.decisions);
+        let (mut slots, mut least_reply) = (Vec::new(), 1);
+        for index in 0..engine.worker_count() {
+            if let Some(worker) = engine.worker(WorkerId(index as u32)) {
+                slots.push(worker.scheduler().per_slot_token_ceiling());
+                least_reply = worker.scheduler().config().block_size();
+            }
+        }
+        let context_length = slots.iter().copied().min().filter(|_| !config.decisions);
+        let longest = slots.into_iter().max().unwrap_or(0);
         let mut random = RandomState::new().build_hasher();
         random.write_u64(unix_now());
         let instance = format!("{:08x}", random.finish() as u32);
@@ -311,6 +320,8 @@ impl AppState {
             span_markup,
             model: Arc::from(config.model.as_str()),
             default_max_tokens: config.default_max_tokens,
+            longest,
+            least_reply,
             default_reasoning: config.default_reasoning,
             sampling_defaults: config.sampling_defaults,
             vision,
@@ -332,6 +343,15 @@ impl AppState {
     fn new_key(&self) -> String {
         let count = self.keys.fetch_add(1, Ordering::Relaxed);
         format!("{}x{count}", self.instance)
+    }
+
+    /// The most a reply to `prompt` tokens may be where nobody set a limit:
+    /// what is left of a slot. That is what the scheduler would cap a larger
+    /// one at (`Capacity::capped`), so a request without a limit takes no
+    /// room that is another slot's.
+    fn reply_room(&self, prompt: usize) -> u32 {
+        let prompt = u32::try_from(prompt).unwrap_or(u32::MAX);
+        self.longest.saturating_sub(prompt).max(self.least_reply)
     }
 
     /// The model name to echo back: whatever the caller asked for, or this

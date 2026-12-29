@@ -75,7 +75,7 @@ cargo build --release
 # Qwen3.6-35B-A3B, about 30 GB
 hf download unsloth/Qwen3.6-35B-A3B-GGUF Qwen3.6-35B-A3B-UD-Q6_K_XL.gguf --local-dir models
 
-./target/release/llmcuda -m models/Qwen3.6-35B-A3B-UD-Q6_K_XL.gguf --max-tokens 4096
+./target/release/llmcuda -m models/Qwen3.6-35B-A3B-UD-Q6_K_XL.gguf
 ```
 
 The server listens on `127.0.0.1:8000`:

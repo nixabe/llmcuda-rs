@@ -29,7 +29,9 @@ pub(crate) struct GenerationSpec {
     /// Preprocessed images paired with their pad spans in `prompt`, built by
     /// `super::super::vision::expand_images`. Empty for a text-only request.
     pub(crate) images: Vec<llmcuda_engine::image::SequenceImage>,
-    pub(crate) max_tokens: u32,
+    /// The caller's limit or the operator's; without either the reply goes
+    /// on until the model ends it or its slot is full.
+    pub(crate) max_tokens: Option<u32>,
     pub(crate) stop: Vec<String>,
     /// Whether the prompt leaves the model inside an open `<think>` span, so
     /// output up to `</think>` is reasoning rather than answer.
@@ -171,7 +173,10 @@ impl Generation {
                 }
                 _ => false,
             };
-        if spec.max_tokens == 0 {
+        let max_tokens = spec
+            .max_tokens
+            .unwrap_or_else(|| state.reply_room(spec.prompt.len()));
+        if max_tokens == 0 {
             return Err(ApiError::bad_request(
                 dialect,
                 "the output token limit must be positive",
@@ -208,7 +213,7 @@ impl Generation {
         let request = NewRequest {
             id,
             prompt_tokens,
-            max_output_tokens: spec.max_tokens,
+            max_output_tokens: max_tokens,
         };
         #[cfg(not(test))]
         let placement =
@@ -254,7 +259,7 @@ impl Generation {
             receiver,
             detokenizer: Detokenizer::new(
                 Arc::clone(&state.tokenizer),
-                spec.max_tokens.min(4096) as usize,
+                max_tokens.min(4096) as usize,
             ),
             dialect,
             stop: spec.stop,
@@ -286,7 +291,7 @@ impl Generation {
             cached_tokens: (placement.reusable_prefix_tokens as usize).min(spec.prompt.len()),
             completion_tokens: 0,
             reasoning_tokens: 0,
-            capped: placement.output_ceiling < spec.max_tokens,
+            capped: placement.output_ceiling < max_tokens,
             single_call: spec.single_call,
             key: state.key(id.0),
             finish: None,

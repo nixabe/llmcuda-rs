@@ -16,6 +16,11 @@ use super::{
     includes_usage, reject_shape_changing, stop_sequences, warn_unsampled,
 };
 
+/// The limit of a request without one, as OpenAI documents it for this
+/// endpoint and for no other. A raw completion has no turn for the model to
+/// end, so one without a limit would mostly run to the end of its slot.
+const DEFAULT_MAX_TOKENS: u32 = 16;
+
 /// The one prompt of a request: text, or the tokens of it.
 #[derive(Debug, PartialEq)]
 pub(super) enum Prompt {
@@ -169,7 +174,10 @@ pub(crate) async fn completions(
         prompt,
         // A raw completion has no content parts to carry an image in.
         images: Vec::new(),
-        max_tokens: request.max_tokens.unwrap_or(state.default_max_tokens),
+        max_tokens: request
+            .max_tokens
+            .or(state.default_max_tokens)
+            .or(Some(DEFAULT_MAX_TOKENS)),
         stop: stop_sequences(request.stop),
         thinking: false,
         trim_spans: false,

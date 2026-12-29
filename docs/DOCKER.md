@@ -83,9 +83,9 @@ sequence length rather than the first chunk (AGENTS.md rule 4), so it is
 refused rather than truncated. Three cards means three workers, so the process
 serves nine such sequences.
 
-**`--max-tokens 4096`** matches the output room `-c` just bought. The binary's
-default of 16 exists so a request that sets no limit cannot run away; it
-truncates most replies.
+**`--max-tokens 4096`** matches the output room `-c` just bought, and keeps a
+request that sets no limit from running away: by default such a chat reply may
+fill its slot.
 
 **`--spec-type none`** is a measured choice, not an omission. At three
 concurrent slots and this context depth every drafter lost when it was

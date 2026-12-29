@@ -265,9 +265,7 @@ pub(crate) async fn create(
     let spec = GenerationSpec {
         prompt,
         images,
-        max_tokens: request
-            .max_output_tokens
-            .unwrap_or(state.default_max_tokens),
+        max_tokens: request.max_output_tokens.or(state.default_max_tokens),
         stop: Vec::new(),
         thinking,
         trim_spans: true,

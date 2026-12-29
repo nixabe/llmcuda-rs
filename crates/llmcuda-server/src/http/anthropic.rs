@@ -161,7 +161,7 @@ fn start(state: &AppState, request: &MessagesRequest) -> Result<Generation, ApiE
     let spec = GenerationSpec {
         prompt,
         images,
-        max_tokens,
+        max_tokens: Some(max_tokens),
         stop: request
             .stop_sequences
             .iter()

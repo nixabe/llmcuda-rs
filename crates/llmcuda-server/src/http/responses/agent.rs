@@ -90,7 +90,7 @@ impl llmcuda_server::agent::Model for McpModel {
             GenerationSpec {
                 prompt,
                 images,
-                max_tokens: remaining_tokens,
+                max_tokens: Some(remaining_tokens),
                 stop: Vec::new(),
                 thinking: self.thinking,
                 trim_spans: true,

@@ -47,7 +47,7 @@ pub(super) fn state() -> AppState {
         api_key: None,
         mcp_config: None,
         model: "stand-in".to_owned(),
-        default_max_tokens: 1000,
+        default_max_tokens: None,
         default_reasoning: true,
         sampling_defaults: SamplingDefaults {
             temperature: 1.0,
@@ -724,4 +724,41 @@ fn a_failed_step_ends_its_own_workers_requests_alone() {
         assert!(!waiting[other].is_closed(), "it still waits");
     }
     assert_eq!(clients.lock().expect("clients").len(), 2);
+}
+
+/// Without a limit a reply has what its prompt leaves of a slot, which is
+/// what the scheduler would hold a larger one to.
+#[tokio::test]
+async fn a_request_without_a_limit_has_its_slots_room() {
+    let state = state();
+    let slot = state.context_length.expect("a context");
+    assert_eq!(state.reply_room(100), slot - 100);
+    assert_eq!(state.reply_room(slot as usize), state.least_reply);
+    assert_eq!(state.reply_room(usize::MAX), state.least_reply);
+
+    // What each endpoint's request reserves, by the ceiling it is held at.
+    let reserved = |state: &AppState| {
+        let worker = state.engine.worker(WorkerId(0)).expect("a worker");
+        let mut outlook = llmcuda_sched::Outlook::idle(worker.scheduler().capacity());
+        worker.scheduler().outlook_into(&mut outlook);
+        assert_eq!(outlook.waiting.len(), 1);
+        outlook.waiting[0].output_left
+    };
+    let ask = |field: &str, value: Value| {
+        let mut body = json!({ "stream": true });
+        body[field] = value;
+        (State(state.clone()), Bytes::from(body.to_string()))
+    };
+    let (at, body) = ask("messages", json!([{ "role": "user", "content": "x" }]));
+    let chat = openai::chat_completions(at, body).await.expect("a reply");
+    assert!(reserved(&state) > slot / 2);
+    drop(chat);
+    let (at, body) = ask("input", json!("x"));
+    let response = responses::create(at, body).await.expect("a reply");
+    assert!(reserved(&state) > slot / 2);
+    drop(response);
+    let (at, body) = ask("prompt", json!("x"));
+    let completion = openai::completions(at, body).await.expect("a reply");
+    assert_eq!(reserved(&state), 16);
+    drop(completion);
 }

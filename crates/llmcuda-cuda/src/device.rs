@@ -10,7 +10,7 @@
 //! was not designed for.
 
 use crate::backend::Cuda;
-use cudarc::driver::{CudaContext, DriverError, sys};
+use cudarc::driver::{CudaContext, DriverError, result, sys};
 use llmcuda_backend::Backend;
 use std::sync::Arc;
 
@@ -158,6 +158,27 @@ pub fn probe_all() -> Result<Vec<DeviceInfo>, DriverError> {
     (0..count as usize).map(DeviceInfo::probe).collect()
 }
 
+/// Where every visible CUDA device is on the PCI bus: domain, bus, device.
+///
+/// What NVML's list, which knows nothing of `CUDA_VISIBLE_DEVICES` and is in
+/// an order of its own, is matched to CUDA's by. No context is made.
+pub fn pci_addresses() -> Result<Vec<[u32; 3]>, DriverError> {
+    use sys::CUdevice_attribute as A;
+
+    (0..CudaContext::device_count()?)
+        .map(|ordinal| {
+            let device = result::device::get(ordinal)?;
+            // SAFETY: the driver has just given `device`.
+            let read = |what| unsafe { result::device::get_attribute(device, what) };
+            Ok([
+                read(A::CU_DEVICE_ATTRIBUTE_PCI_DOMAIN_ID)? as u32,
+                read(A::CU_DEVICE_ATTRIBUTE_PCI_BUS_ID)? as u32,
+                read(A::CU_DEVICE_ATTRIBUTE_PCI_DEVICE_ID)? as u32,
+            ])
+        })
+        .collect()
+}
+
 /// Whether a CUDA driver is reachable at all.
 ///
 /// Used by tests to decide between skipping and failing. A test that cannot
@@ -272,6 +293,20 @@ mod tests {
     fn the_fleet_summary_is_the_capability_and_the_clocks_bandwidth() {
         // 7 GHz on both edges of a 384-bit bus: the RTX 8000's 672 GB/s.
         assert_eq!(dev(0, 7, 5).fleet_summary(), "compute 7.5, 672 GB/s each");
+    }
+
+    #[test]
+    fn every_visible_device_has_a_pci_address_of_its_own() {
+        if !driver_available() {
+            println!("SKIPPED: no CUDA device in this environment");
+            return;
+        }
+        let mut addresses = pci_addresses().expect("the driver answers");
+        let count = CudaContext::device_count().expect("the driver answers");
+        assert_eq!(addresses.len(), count as usize);
+        addresses.sort();
+        addresses.dedup();
+        assert_eq!(addresses.len(), count as usize);
     }
 
     #[test]

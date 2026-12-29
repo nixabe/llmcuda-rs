@@ -74,6 +74,17 @@ fn unsigned(value: c_int) -> u32 {
     u32::try_from(value).unwrap_or(0)
 }
 
+fn properties(api: &sys::Hip, ordinal: c_int) -> Result<sys::DeviceProperties, HipError> {
+    // SAFETY: the struct is plain integers, arrays and two pointers the
+    // runtime fills; all-zero is a valid value of every field.
+    let mut properties: sys::DeviceProperties = unsafe { core::mem::zeroed() };
+    // SAFETY: the out-pointer is to a struct of the layout this symbol
+    // fills; an ordinal the runtime does not have is an error it returns.
+    let status = unsafe { (api.hipGetDevicePropertiesR0600)(&mut properties, ordinal) };
+    check("hipGetDeviceProperties", status)?;
+    Ok(properties)
+}
+
 impl DeviceInfo {
     /// [`Self::probe`] under the CUDA crate's name and signature, for the
     /// tests that are compiled against either backend.
@@ -105,15 +116,7 @@ impl DeviceInfo {
 
     /// Read the properties of an opened device.
     pub fn probe(device: &HipDevice) -> Result<Self, HipError> {
-        // SAFETY: the struct is plain integers, arrays and two pointers the
-        // runtime fills; all-zero is a valid value of every field.
-        let mut properties: sys::DeviceProperties = unsafe { core::mem::zeroed() };
-        // SAFETY: the out-pointer is to a struct of the layout this symbol
-        // fills, and the ordinal was checked when the device was opened.
-        let status = unsafe {
-            (device.api().hipGetDevicePropertiesR0600)(&mut properties, device.raw_ordinal())
-        };
-        check("hipGetDeviceProperties", status)?;
+        let properties = properties(device.api(), device.raw_ordinal())?;
         Ok(Self {
             ordinal: device.ordinal(),
             name: text(&properties.name),
@@ -202,9 +205,42 @@ pub fn probe_all() -> Result<Vec<DeviceInfo>, HipError> {
         .collect()
 }
 
+/// A device's PCI address (domain, bus, device), and on Windows its
+/// adapter's LUID.
+pub type Address = ([u32; 3], Option<u64>);
+
+/// Where every device the runtime exposes is, in ordinal order.
+pub fn addresses() -> Result<Vec<Address>, HipError> {
+    use llmcuda_backend::Backend;
+
+    let count = crate::Hip::device_count()?;
+    let api = crate::backend::runtime()?;
+    (0..count)
+        .map(|ordinal| {
+            let p = properties(api, ordinal as c_int)?;
+            let pci = [p.pci_domain_id, p.pci_bus_id, p.pci_device_id].map(|part| part as u32);
+            let luid = u64::from_le_bytes(p.luid.map(|byte| byte as u8));
+            Ok((pci, cfg!(windows).then_some(luid)))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_device_has_an_address_of_its_own() {
+        let Ok(mut addresses) = addresses() else {
+            println!("SKIPPED: no HIP device in this environment");
+            return;
+        };
+        let count = addresses.len();
+        assert!(addresses.iter().all(|(_, luid)| *luid != Some(0)));
+        addresses.sort();
+        addresses.dedup();
+        assert_eq!(addresses.len(), count);
+    }
 
     #[test]
     fn a_name_field_ends_at_its_nul() {

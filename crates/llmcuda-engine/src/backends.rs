@@ -179,6 +179,62 @@ pub fn cards(backend: DeviceBackend) -> Result<Fleet, String> {
     }
 }
 
+/// Where a card is, by which other lists of the host's cards name it.
+#[cfg(feature = "device")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CardAddress {
+    /// Domain, bus, device.
+    pub pci: [u32; 3],
+    /// Of its adapter on Windows, where the backend's driver gives it.
+    pub luid: Option<u64>,
+}
+
+/// The variables that hide cards from a backend's programs. AMD's runtime
+/// goes by `CUDA_VISIBLE_DEVICES` too, where its own is not set.
+#[cfg(feature = "device")]
+fn hiding(backend: DeviceBackend) -> &'static [&'static str] {
+    match backend {
+        DeviceBackend::Cuda => &["CUDA_VISIBLE_DEVICES"],
+        DeviceBackend::Hip => &[
+            "HIP_VISIBLE_DEVICES",
+            "CUDA_VISIBLE_DEVICES",
+            "ROCR_VISIBLE_DEVICES",
+            "GPU_DEVICE_ORDINAL",
+        ],
+    }
+}
+
+/// The cards the environment leaves this process of one backend's, or `None`
+/// if no variable hides any or the backend is not in this build.
+///
+/// The driver is asked and the variables are not read: they may hold UUIDs,
+/// or numbers in an order only the driver knows. A driver left no card fails
+/// to start, so one that does not answer is one with none.
+#[cfg(feature = "device")]
+pub fn left_visible(backend: DeviceBackend) -> Option<Vec<CardAddress>> {
+    let hides = |name: &&str| std::env::var_os(name).is_some();
+    if !BUILT.contains(&backend) || !hiding(backend).iter().any(hides) {
+        return None;
+    }
+    if !driver_available(backend) {
+        return Some(Vec::new());
+    }
+    let addresses: Vec<([u32; 3], Option<u64>)> = match backend {
+        #[cfg(feature = "cuda")]
+        DeviceBackend::Cuda => llmcuda_cuda::device::pci_addresses()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|pci| (pci, None))
+            .collect(),
+        #[cfg(feature = "hip")]
+        DeviceBackend::Hip => llmcuda_hip::device::addresses().unwrap_or_default(),
+        #[allow(unreachable_patterns)]
+        _ => Vec::new(),
+    };
+    let address = |(pci, luid)| CardAddress { pci, luid };
+    Some(addresses.into_iter().map(address).collect())
+}
+
 /// What one compiled-in backend offers on this host.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BackendReport {

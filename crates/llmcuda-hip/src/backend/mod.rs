@@ -112,7 +112,7 @@ pub(crate) fn check(call: &'static str, status: HipStatus) -> Result<(), HipErro
     }
 }
 
-fn runtime() -> Result<&'static sys::Hip, HipError> {
+pub(crate) fn runtime() -> Result<&'static sys::Hip, HipError> {
     sys::hip().map_err(HipError::Unavailable)
 }
 

@@ -532,3 +532,64 @@ fn responses_nested_and_flat_tools_both_parse() {
     .expect("flat responses tool parses");
     assert_eq!(flat.name, "fetch");
 }
+
+/// A model that writes about tool calls, a parser's test, say, writes the
+/// tags in its arguments.
+#[test]
+fn a_value_may_hold_the_tags_that_end_calls_and_values() {
+    let value = "a</parameter>b</tool_call>c\n</parameter></function>\n</tool_call>\n\
+                 <tool_call>\n<function=get_weather>\nd";
+    let raw = format!(
+        "<tool_call>\n<function=get_weather>\n<parameter=city>\n{value}\n</parameter>\n\
+         <parameter=days>\n3\n</parameter>\n</function>\n</tool_call>\n\
+         <tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n\
+         </function>\n</tool_call>"
+    );
+    let expected = [
+        call("get_weather", json!({ "city": value, "days": 3 })),
+        call("get_weather", json!({ "city": "Oslo" })),
+    ];
+    for split in 0..=raw.len() {
+        let mut parser = ToolCallParser::new(&[weather_tool()]);
+        let got = events(&mut parser, &[&raw[..split], &raw[split..]]);
+        assert_eq!(got, expected, "split {split}");
+    }
+    // Cut off inside such a value, it is no call but what was written.
+    let cut = &raw[..raw.find("\nd").expect("the value's end")];
+    let mut parser = ToolCallParser::new(&[weather_tool()]);
+    assert_eq!(
+        events(&mut parser, &[cut]),
+        [ToolEvent::Text(cut.to_owned())]
+    );
+}
+
+#[test]
+fn an_empty_value_is_one() {
+    let raw = "<tool_call>\n<function=get_weather>\n<parameter=city>\n\n</parameter>\n\
+               </function>\n</tool_call>";
+    let mut parser = ToolCallParser::new(&[weather_tool()]);
+    let got = events(&mut parser, &[raw]);
+    assert_eq!(got, [call("get_weather", json!({ "city": "" }))]);
+}
+
+#[test]
+fn a_tagged_value_may_hold_the_tag_that_ends_a_call() {
+    let raw = "<tool_call:t>get_weather<arg_key:t>city</arg_key:t><arg_value:t>a</tool_call:t>b\
+               </arg_value:t></tool_call:t>";
+    let expected = [call("get_weather", json!({ "city": "a</tool_call:t>b" }))];
+    for split in 0..=raw.len() {
+        let (text, calls) = tagged(&[&raw[..split], &raw[split..]]);
+        assert_eq!((text.as_str(), calls.as_slice()), ("", &expected[..]));
+    }
+}
+
+#[test]
+fn an_atem_value_may_hold_the_tag_that_ends_it() {
+    let city = HashMap::from([("city".to_owned(), true)]);
+    let schemas = HashMap::from([("f".to_owned(), city)]);
+    let raw = "<atem:function_calls>\n<atem:invoke name=\"f\">\n\
+               <atem:parameter name=\"city\">a</atem:parameter> b</atem:parameter>\n\
+               </atem:invoke>\n</atem:function_calls>";
+    let call = super::parse_atem_call(raw, &schemas).expect("parses");
+    assert_eq!(call.arguments["city"], "a</atem:parameter> b");
+}

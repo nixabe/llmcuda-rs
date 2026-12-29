@@ -6,7 +6,7 @@ use std::sync::Arc;
 use llmcuda_grammar::{ArgTags, CallSyntax};
 use llmcuda_server::sandbox::ToolCall as ParsedToolCall;
 
-use super::call::{parse_arg_tags_call, parse_call, parse_ifm_call};
+use super::call::{NotCall, parse_arg_tags_call, parse_call, parse_ifm_call};
 use super::definition::ToolDefinition;
 
 /// What the parser hands back for a piece of decoded output.
@@ -58,10 +58,10 @@ impl Form {
         &self,
         raw: &str,
         schemas: &HashMap<String, HashMap<String, bool>>,
-    ) -> Option<ParsedToolCall> {
+    ) -> Result<ParsedToolCall, NotCall> {
         match &self.body {
             Body::Xml => parse_call(raw, schemas),
-            Body::Ifm => parse_ifm_call(raw, schemas),
+            Body::Ifm => parse_ifm_call(raw, schemas).ok_or(NotCall::Malformed),
             Body::ArgTags(tags) => parse_arg_tags_call(raw, tags, schemas),
         }
     }
@@ -219,14 +219,19 @@ impl ToolCallParser {
                         Some(at) => {
                             raw.push_str(&self.pending[..at]);
                             self.pending.drain(..at + form.close.len());
+                            let parsed = form.parse(raw, &self.schemas);
+                            if parsed == Err(NotCall::InValue) && raw.len() <= MAX_CALL_BYTES {
+                                raw.push_str(&form.close);
+                                continue;
+                            }
                             let (raw, form) = (std::mem::take(raw), form.clone());
                             self.state = ParserState::Text;
-                            match form.parse(&raw, &self.schemas) {
-                                Some(call) => {
+                            match parsed {
+                                Ok(call) => {
                                     events.push(ToolEvent::Call(call));
                                     self.swallow_whitespace = true;
                                 }
-                                None => {
+                                Err(_) => {
                                     // Reassemble what was consumed so the
                                     // caller sees the model's actual output.
                                     let Form { prefix, close, .. } = form;

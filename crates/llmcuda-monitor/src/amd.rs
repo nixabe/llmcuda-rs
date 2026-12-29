@@ -1,6 +1,6 @@
 //! AMD GPUs on Linux, from amdgpu's sysfs files.
 
-use super::{GpuSample, GpuSource};
+use super::{Address, GpuSample, GpuSource, listed};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -11,7 +11,8 @@ pub struct AmdGpus {
 }
 
 impl AmdGpus {
-    pub fn new() -> Self {
+    /// `only` as in [`super::Only`].
+    pub fn new(only: Option<&[Address]>) -> Self {
         let mut devices: Vec<PathBuf> = fs::read_dir("/sys/class/drm")
             .into_iter()
             .flatten()
@@ -26,10 +27,29 @@ impl AmdGpus {
             .map(|entry| entry.path().join("device"))
             .filter(|device| read(device, "vendor").as_deref() == Some(VENDOR_AMD))
             .filter(|device| device.join("gpu_busy_percent").exists())
+            .filter(|device| listed(only, |card| Some(card.pci) == pci(device)))
             .collect();
         devices.sort();
         Self { devices }
     }
+}
+
+/// Where a device is on the bus: `device` links to a directory of that name.
+fn pci(device: &Path) -> Option<[u32; 3]> {
+    let target = fs::canonicalize(device).ok()?;
+    parse_pci(target.file_name()?.to_str()?)
+}
+
+/// `0000:2f:00.0`, in hexadecimal: domain, bus, device and function.
+fn parse_pci(name: &str) -> Option<[u32; 3]> {
+    let (place, _function) = name.split_once('.')?;
+    let mut parts = place.split(':').map(|part| u32::from_str_radix(part, 16));
+    let address = [
+        parts.next()?.ok()?,
+        parts.next()?.ok()?,
+        parts.next()?.ok()?,
+    ];
+    parts.next().is_none().then_some(address)
 }
 
 fn read(dir: &Path, file: &str) -> Option<String> {
@@ -82,5 +102,25 @@ impl GpuSource for AmdGpus {
                 }
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_bus_directory_is_an_address() {
+        assert_eq!(parse_pci("0000:2f:00.0"), Some([0, 0x2f, 0]));
+        assert_eq!(parse_pci("10000:e1:1f.7"), Some([0x10000, 0xe1, 0x1f]));
+        for other in [
+            "card0",
+            "2f:00.0",
+            "0000:2f:00",
+            "0000:2f:00:1.0",
+            "x:2f:00.0",
+        ] {
+            assert_eq!(parse_pci(other), None, "{other}");
+        }
     }
 }

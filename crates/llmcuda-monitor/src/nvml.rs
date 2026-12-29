@@ -1,21 +1,24 @@
 //! NVIDIA GPUs through NVML, loaded from the driver at run time.
 
-use super::{GpuSample, GpuSource};
+use super::{Address, GpuSample, GpuSource, listed};
 use nvml_wrapper::Nvml;
 use nvml_wrapper::enum_wrappers::device::{Clock, TemperatureSensor};
 use nvml_wrapper::enums::device::UsedGpuMemory;
 
 pub struct Nvidia {
     nvml: Nvml,
+    only: Option<Vec<Address>>,
 }
 
 impl Nvidia {
-    pub fn new() -> Result<Self, String> {
+    /// `only` as in [`super::Only`].
+    pub fn new(only: Option<Vec<Address>>) -> Result<Self, String> {
         Nvml::init()
-            .map(|nvml| Self { nvml })
+            .map(|nvml| Self { nvml, only })
             .map_err(|error| error.to_string())
     }
 
+    /// Of all the cards, also those not in `only`.
     pub fn device_count(&self) -> u32 {
         self.nvml.device_count().unwrap_or(0)
     }
@@ -26,6 +29,13 @@ impl GpuSource for Nvidia {
         (0..self.device_count())
             .filter_map(|index| {
                 let device = self.nvml.device_by_index(index).ok()?;
+                let pci = || {
+                    let pci = device.pci_info().ok()?;
+                    Some([pci.domain, pci.bus, pci.device])
+                };
+                if !listed(self.only.as_deref(), |card| Some(card.pci) == pci()) {
+                    return None;
+                }
                 let memory = device.memory_info().ok();
                 let engine_mem = engine_pid.and_then(|pid| {
                     device

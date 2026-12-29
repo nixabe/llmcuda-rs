@@ -118,6 +118,28 @@ pub fn uptime() -> Option<u64> {
     System::uptime().ok()
 }
 
+/// Where a card is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Address {
+    /// Domain, bus, device.
+    pub pci: [u32; 3],
+    /// Its adapter's on Windows, by which an AMD card is known there.
+    pub luid: Option<u64>,
+}
+
+/// The cards of a maker to look at, or all of them where that is `None`.
+/// Other makers' are always looked at.
+#[derive(Debug, Clone, Default)]
+pub struct Only {
+    pub nvidia: Option<Vec<Address>>,
+    pub amd: Option<Vec<Address>>,
+}
+
+/// Whether a card that `is` one of `only` is to be looked at.
+fn listed(only: Option<&[Address]>, is: impl Fn(&Address) -> bool) -> bool {
+    only.is_none_or(|only| only.iter().any(is))
+}
+
 trait GpuSource: Send {
     fn sample(&mut self, engine_pid: Option<u32>) -> Vec<GpuSample>;
 }
@@ -144,9 +166,14 @@ impl Sampler {
     /// Find the GPUs there are. A source that cannot be used is one of
     /// [`Self::errors`].
     pub fn new() -> Self {
+        Self::with_only(Only::default())
+    }
+
+    /// As [`Self::new`], but only the cards `only` names.
+    pub fn with_only(only: Only) -> Self {
         let mut errors = Vec::new();
         let mut sources: Vec<Box<dyn GpuSource>> = Vec::new();
-        let nvml = match nvml::Nvidia::new() {
+        let nvml = match nvml::Nvidia::new(only.nvidia) {
             Ok(nvml) => Some(nvml),
             Err(error) => {
                 errors.push(format!("NVML: {error}"));
@@ -158,12 +185,12 @@ impl Sampler {
             sources.push(Box::new(nvml));
         }
         #[cfg(windows)]
-        match win::WindowsGpus::new(nvidia_present) {
+        match win::WindowsGpus::new(nvidia_present, only.amd.as_deref()) {
             Ok(gpus) => sources.push(Box::new(gpus)),
             Err(error) => errors.push(format!("performance counters: {error}")),
         }
         #[cfg(target_os = "linux")]
-        sources.push(Box::new(amd::AmdGpus::new()));
+        sources.push(Box::new(amd::AmdGpus::new(only.amd.as_deref())));
         Self {
             sources,
             errors,

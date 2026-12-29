@@ -6,8 +6,9 @@
 //! the busiest engine type, each type summed over its engines and the
 //! processes using them.
 
-use super::{GpuSample, GpuSource};
+use super::{Address, GpuSample, GpuSource, listed};
 use std::collections::HashMap;
+use windows::Win32::Foundation::LUID;
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
 use windows::Win32::System::Performance::{
     PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY, PDH_MORE_DATA,
@@ -18,6 +19,7 @@ use windows::core::{HSTRING, PCWSTR};
 
 /// `DXGI_ADAPTER_FLAG_SOFTWARE`.
 const SOFTWARE_ADAPTER: u32 = 2;
+const VENDOR_AMD: u32 = 0x1002;
 const VENDOR_NVIDIA: u32 = 0x10de;
 const VENDOR_MICROSOFT: u32 = 0x1414;
 
@@ -53,9 +55,10 @@ pub struct WindowsGpus {
 }
 
 impl WindowsGpus {
-    /// `skip_nvidia` when NVML already reports the NVIDIA adapters.
-    pub fn new(skip_nvidia: bool) -> Result<Self, String> {
-        let adapters = adapters(skip_nvidia)?;
+    /// `skip_nvidia` when NVML already reports the NVIDIA adapters;
+    /// `only_amd` as in [`super::Only`].
+    pub fn new(skip_nvidia: bool, only_amd: Option<&[Address]>) -> Result<Self, String> {
+        let adapters = adapters(skip_nvidia, only_amd)?;
         let query = Query::open()?;
         // Rate counters need two collections before the first value.
         unsafe {
@@ -65,7 +68,7 @@ impl WindowsGpus {
     }
 }
 
-fn adapters(skip_nvidia: bool) -> Result<Vec<Adapter>, String> {
+fn adapters(skip_nvidia: bool, only_amd: Option<&[Address]>) -> Result<Vec<Adapter>, String> {
     let factory: IDXGIFactory1 =
         unsafe { CreateDXGIFactory1() }.map_err(|error| format!("DXGI: {error}"))?;
     let mut out = Vec::new();
@@ -79,6 +82,8 @@ fn adapters(skip_nvidia: bool) -> Result<Vec<Adapter>, String> {
         if desc.Flags & SOFTWARE_ADAPTER != 0
             || desc.VendorId == VENDOR_MICROSOFT
             || (skip_nvidia && desc.VendorId == VENDOR_NVIDIA)
+            || (desc.VendorId == VENDOR_AMD
+                && !listed(only_amd, |card| card.luid == Some(luid(desc.AdapterLuid))))
         {
             continue;
         }
@@ -107,6 +112,10 @@ fn adapters(skip_nvidia: bool) -> Result<Vec<Adapter>, String> {
         });
     }
     Ok(out)
+}
+
+fn luid(luid: LUID) -> u64 {
+    u64::from(luid.HighPart as u32) << 32 | u64::from(luid.LowPart)
 }
 
 impl Query {

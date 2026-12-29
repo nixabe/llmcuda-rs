@@ -350,6 +350,10 @@ pub struct DeviceStep {
     /// Requests the runtime would not take, each with why. The worker holds
     /// nothing of them any more, and the step ran without them.
     pub refused: SmallVec<[(RequestId, RuntimeError); 1]>,
+    /// Requests the runtime took this step, each with how many of its
+    /// prompt's tokens were computed already and are not run again. Placement
+    /// estimates that number; this is what came of it.
+    pub begun: SmallVec<[(RequestId, u32); 2]>,
 }
 
 pub(crate) struct RuntimeStep {

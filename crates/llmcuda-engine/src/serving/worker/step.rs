@@ -38,6 +38,7 @@ impl Worker {
         // Granted for prompt the runtime then said it already had.
         let mut not_run = 0;
         let mut refused = SmallVec::new();
+        let mut begun = SmallVec::new();
         let mut index = 0;
         while let Some(item) = self.batch_scratch.prefills.get(index) {
             let (id, granted) = (item.id, item.tokens);
@@ -45,15 +46,21 @@ impl Worker {
                 self.reserve_cache(id)?;
                 let pending = self.pending.remove(&id).expect("it was just seen");
                 let prompt_tokens = pending.request.prompt_tokens;
+                // What a snapshot holds is the scheduler's already.
+                let restored = pending
+                    .snapshot
+                    .as_ref()
+                    .map_or(0, |hold| hold.snapshot().position() as u32);
                 match self.hand_over(pending) {
                     // A runtime that resumed a sequence of its own: the
                     // scheduler learns of it only now, its first grant
                     // already made, and counts the prefix from here.
                     Ok(computed) if computed > 0 => {
+                        begun.push((id, computed));
                         self.scheduler.credit_prefix(id, computed);
                         not_run += granted.saturating_sub(prompt_tokens.saturating_sub(computed));
                     }
-                    Ok(_) => {}
+                    Ok(_) => begun.push((id, restored)),
                     // Without its thread the worker serves nobody.
                     Err(error @ RuntimeError::RuntimeStopped) => return Err(error.into()),
                     // Too long for the model's passes, or no room for its
@@ -151,6 +158,7 @@ impl Worker {
             retained: step.retained,
             decisions: step.decisions,
             refused,
+            begun,
         })
     }
 

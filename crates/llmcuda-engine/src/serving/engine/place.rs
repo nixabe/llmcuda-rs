@@ -27,6 +27,9 @@ pub struct Placement {
     ///
     /// Already truncated to where it can resume.
     pub reusable_prefix_tokens: u32,
+    /// The most tokens it may generate: what it asked for, or less where that
+    /// is more than its slot has room for.
+    pub output_ceiling: u32,
     /// Seconds to the first token, as the router estimated them.
     pub seconds: f64,
 }
@@ -94,13 +97,13 @@ impl Engine {
     }
 
     /// Admit onto the worker a request was routed to, or take it off that
-    /// worker's board.
+    /// worker's board. With the output ceiling it was admitted at.
     pub(super) fn admit_on<E>(
         &self,
         worker: WorkerId,
         req: &NewRequest,
         admit: impl FnOnce(&mut Worker, NewRequest) -> Result<RequestId, E>,
-    ) -> Result<RequestId, E> {
+    ) -> Result<(RequestId, u32), E> {
         let mut target = self
             .worker(worker)
             .expect("router returned a worker that exists");
@@ -118,7 +121,7 @@ impl Engine {
         if admitted.is_err() {
             target.board().forget(req.id, target.scheduler());
         }
-        admitted
+        admitted.map(|id| (id, capped.max_output_tokens))
     }
 
     /// Route a request and admit it onto the chosen worker.
@@ -134,13 +137,14 @@ impl Engine {
         let candidates = self.candidates(&req, block_hashes);
         let chosen = self.decide(&candidates, &req)?;
         drop(routing);
-        let request = self
+        let (request, output_ceiling) = self
             .admit_on(chosen.worker, &req, Worker::admit)
             .map_err(PlacementError::Admission)?;
         Ok(Placement {
             worker: chosen.worker,
             request,
             reusable_prefix_tokens: chosen.resume,
+            output_ceiling,
             seconds: chosen.seconds,
         })
     }
@@ -204,7 +208,7 @@ impl Engine {
             .map_or(0, |hold| hold.snapshot().position());
         let shared = self.prefixes(worker).retention_floor(held[group].matched);
         chain.set_junction((shared > resumed).then_some(shared));
-        let request = self
+        let (request, output_ceiling) = self
             .admit_on(worker, &req, |target, req| match snapshot {
                 Some(snapshot) => target
                     .admit_tokens_restored(req, prompt, images, snapshot, sampling, constraint),
@@ -222,6 +226,7 @@ impl Engine {
             worker,
             request,
             reusable_prefix_tokens: chosen.resume,
+            output_ceiling,
             seconds: chosen.seconds,
         })
     }
@@ -255,7 +260,7 @@ impl Engine {
             .map_err(EngineExecutionError::Placement)?;
         drop(routing);
         let worker = chosen.worker;
-        let request = self
+        let (request, output_ceiling) = self
             .admit_on(worker, &req, |target, req| {
                 target.admit_decision(req, prompt, images, spans)
             })
@@ -264,6 +269,7 @@ impl Engine {
             worker,
             request,
             reusable_prefix_tokens: 0,
+            output_ceiling,
             seconds: chosen.seconds,
         })
     }

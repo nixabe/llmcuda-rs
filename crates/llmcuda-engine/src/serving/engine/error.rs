@@ -37,6 +37,26 @@ impl core::fmt::Display for EngineExecutionError {
 
 impl core::error::Error for EngineExecutionError {}
 
+impl EngineExecutionError {
+    /// The scheduler's reason, where it is the one that refused.
+    pub fn admission(&self) -> Option<&AdmissionError> {
+        match self {
+            Self::Placement(PlacementError::Admission(error))
+            | Self::Worker {
+                source: WorkerExecutionError::Admission(error),
+                ..
+            } => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<PlacementError> for EngineExecutionError {
+    fn from(error: PlacementError) -> Self {
+        Self::Placement(error)
+    }
+}
+
 /// Why a request could not be placed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlacementError {

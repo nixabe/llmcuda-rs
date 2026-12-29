@@ -1,0 +1,21 @@
+[package]
+name = "llmcuda-monitor"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "What the host's processor, memory and GPUs are doing, for the server and the GUI"
+
+[dependencies]
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
+nvml-wrapper = "0.13"
+
+[target.'cfg(windows)'.dependencies]
+tracing.workspace = true
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dxgi",
+    "Win32_System_Performance",
+] }

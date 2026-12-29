@@ -3660,11 +3660,10 @@ dependencies = [
  "llmcuda-gguf",
  "llmcuda-log",
  "llmcuda-model",
+ "llmcuda-monitor",
  "llmcuda-server",
- "nvml-wrapper",
  "serde",
  "serde_json",
- "sysinfo 0.40.5",
  "tracing",
  "tray-icon",
  "unicode-segmentation",
@@ -3728,6 +3727,16 @@ dependencies = [
  "llmcuda-gguf",
  "llmcuda-log",
  "tracing",
+]
+
+[[package]]
+name = "llmcuda-monitor"
+version = "0.1.0"
+dependencies = [
+ "nvml-wrapper",
+ "sysinfo 0.40.5",
+ "tracing",
+ "windows 0.62.2",
 ]
 
 [[package]]

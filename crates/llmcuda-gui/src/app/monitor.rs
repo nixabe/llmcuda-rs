@@ -134,8 +134,8 @@ impl Workspace {
 
         // The headline numbers, each in a small card.
         let host = &snapshot.host;
-        let host_used = host.total.saturating_sub(host.available);
-        let host_fraction = host_used as f32 / host.total.max(1) as f32;
+        let memory = host.memory;
+        let host_fraction = memory.map(|m| m.used() as f32 / m.total.max(1) as f32);
         let mut stats = vec![widgets::stat(status.label(), "Server")];
         for (i, gpu) in snapshot.gpus.iter().enumerate() {
             stats.push(widgets::stat(
@@ -147,7 +147,10 @@ impl Workspace {
             ));
         }
         stats.push(widgets::stat(
-            format!("{:.0}%", 100.0 * host_fraction),
+            match host_fraction {
+                Some(used) => format!("{:.0}%", 100.0 * used),
+                None => "—".to_owned(),
+            },
             "Host memory",
         ));
         if let Some(endpoint) = &snapshot.endpoint {
@@ -228,10 +231,12 @@ impl Workspace {
                 ))
                 .child(widgets::kv(
                     "CPU",
-                    format!(
-                        "{:.0}% of one core ({} cores)",
-                        process.cpu, snapshot.host.cpus
-                    ),
+                    match process.cpu {
+                        Some(cpu) => {
+                            format!("{cpu:.0}% of one core ({} cores)", snapshot.host.cpus)
+                        }
+                        None => "—".to_owned(),
+                    },
                 ));
         }
         if let Some(endpoint) = &snapshot.endpoint {
@@ -267,12 +272,18 @@ impl Workspace {
             .gap_3()
             .pt(px(12.))
             .child(widgets::stat(
-                format!("{:.1} GiB", gib(host_used)),
-                format!("In use, of {:.1} GiB", gib(host.total)),
+                match memory {
+                    Some(memory) => format!("{:.1} GiB", gib(memory.used())),
+                    None => "—".to_owned(),
+                },
+                match memory {
+                    Some(memory) => format!("In use, of {:.1} GiB", gib(memory.total)),
+                    None => "In use".to_owned(),
+                },
             ))
             .child(widgets::meter(
-                host_fraction,
-                theme::load_color(host_fraction),
+                host_fraction.unwrap_or(0.0),
+                theme::load_color(host_fraction.unwrap_or(0.0)),
             ))
             .child(widgets::muted(
                 "The prefix cache's snapshots are pinned host memory: --cache-ram, by default \

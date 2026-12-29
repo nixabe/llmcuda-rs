@@ -97,6 +97,7 @@ llmcuda-backend ─┬> llmcuda-cuda ──────────────�
 | `llmcuda-engine` | Worker lifecycle, router, orchestration | HTTP |
 | `llmcuda-server` | HTTP surface, admission queue | Everything below the engine |
 | `llmcuda-log` | `tracing` setup, `--log-level` parsing, output format | Every other crate |
+| `llmcuda-monitor` | What the host's processor, memory and GPUs are doing | Every other crate |
 
 `llmcuda-backend` states what the engine asks of a device without naming the
 driver that answers, and `llmcuda-cuda`'s `backend::Cuda` implements it. The

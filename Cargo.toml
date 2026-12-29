@@ -7,6 +7,7 @@ members = [
     "crates/llmcuda-sched",
     "crates/llmcuda-kernels",
     "crates/llmcuda-log",
+    "crates/llmcuda-monitor",
     "crates/llmcuda-backend",
     "crates/llmcuda-cuda",
     "crates/llmcuda-hip",
@@ -27,6 +28,7 @@ default-members = [
     "crates/llmcuda-sched",
     "crates/llmcuda-kernels",
     "crates/llmcuda-log",
+    "crates/llmcuda-monitor",
     "crates/llmcuda-backend",
     "crates/llmcuda-cuda",
     "crates/llmcuda-hip",
@@ -52,6 +54,7 @@ llmcuda-cache = { path = "crates/llmcuda-cache" }
 llmcuda-sched = { path = "crates/llmcuda-sched" }
 llmcuda-kernels = { path = "crates/llmcuda-kernels" }
 llmcuda-log = { path = "crates/llmcuda-log" }
+llmcuda-monitor = { path = "crates/llmcuda-monitor" }
 llmcuda-backend = { path = "crates/llmcuda-backend" }
 llmcuda-cuda = { path = "crates/llmcuda-cuda" }
 llmcuda-hip = { path = "crates/llmcuda-hip" }

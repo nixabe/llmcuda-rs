@@ -1,26 +1,10 @@
 //! GPU, process and endpoint monitoring, sampled once a second on a thread
 //! of its own and delivered to the UI as a [`Snapshot`].
 //!
-//! Where the numbers come from, by platform:
-//!
-//! - NVIDIA, anywhere: NVML, loaded at run time from the driver
-//!   (`nvml.dll` / `libnvidia-ml.so.1`). Utilisation, memory, temperature,
-//!   power, clocks, fan, and the engine process's own memory where the
-//!   driver reports it (not under Windows' WDDM).
-//! - Any other GPU on Windows: the performance counters Task Manager reads
-//!   (`GPU Engine`, `GPU Adapter Memory`, `GPU Process Memory`), matched to
-//!   DXGI adapters by LUID. No temperature or power: Windows has no
-//!   vendor-neutral counter for them.
-//! - AMD on Linux: amdgpu's sysfs files and hwmon.
-//!
+//! What the numbers are and where they come from is `llmcuda-monitor`'s.
 //! Every value is optional; a missing one is shown as missing, never as 0.
 
-#[cfg(target_os = "linux")]
-mod amd;
 mod http;
-mod nvml;
-#[cfg(windows)]
-mod win;
 
 use gpui::{Context, Task};
 use std::collections::VecDeque;
@@ -28,51 +12,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub use http::ServedModel;
+use llmcuda_monitor::Sampler;
+pub use llmcuda_monitor::{GpuSample, HostSample, ProcessSample};
 
 /// Samples of history kept per GPU, at one a second.
 pub const HISTORY: usize = 120;
-
-#[derive(Debug, Clone, Default)]
-pub struct GpuSample {
-    pub name: String,
-    /// Which interface produced the numbers.
-    pub source: &'static str,
-    /// Percent, 0..=100.
-    pub util: Option<f32>,
-    pub mem_used: Option<u64>,
-    pub mem_total: Option<u64>,
-    pub temp_c: Option<u32>,
-    pub power_w: Option<f32>,
-    pub power_limit_w: Option<f32>,
-    pub sm_clock_mhz: Option<u32>,
-    pub mem_clock_mhz: Option<u32>,
-    pub fan_pct: Option<u32>,
-    /// Device memory the engine process holds on this GPU.
-    pub engine_mem: Option<u64>,
-}
-
-impl GpuSample {
-    pub fn mem_fraction(&self) -> Option<f32> {
-        match (self.mem_used, self.mem_total) {
-            (Some(used), Some(total)) if total > 0 => Some(used as f32 / total as f32),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct ProcessSample {
-    pub rss: u64,
-    /// Percent of one core.
-    pub cpu: f32,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct HostSample {
-    pub total: u64,
-    pub available: u64,
-    pub cpus: usize,
-}
 
 #[derive(Debug, Clone)]
 pub struct EndpointSample {
@@ -177,63 +121,12 @@ impl Monitor {
     }
 }
 
-trait GpuSource: Send {
-    fn sample(&mut self, engine_pid: Option<u32>) -> Vec<GpuSample>;
-}
-
 fn sample_loop(target: Arc<Mutex<Target>>, sender: async_channel::Sender<Snapshot>) {
-    let mut errors = Vec::new();
-    let mut sources: Vec<Box<dyn GpuSource>> = Vec::new();
-    let nvml = match nvml::Nvidia::new() {
-        Ok(nvml) => Some(nvml),
-        Err(error) => {
-            errors.push(format!("NVML: {error}"));
-            None
-        }
-    };
-    let nvidia_present = nvml.as_ref().is_some_and(|n| n.device_count() > 0);
-    if let Some(nvml) = nvml {
-        sources.push(Box::new(nvml));
-    }
-    #[cfg(windows)]
-    match win::WindowsGpus::new(nvidia_present) {
-        Ok(gpus) => sources.push(Box::new(gpus)),
-        Err(error) => errors.push(format!("performance counters: {error}")),
-    }
-    #[cfg(target_os = "linux")]
-    sources.push(Box::new(amd::AmdGpus::new()));
-
-    let mut system = sysinfo::System::new().ok();
+    let mut sampler = Sampler::new();
     let mut model_cache: Option<(u32, ServedModel)> = None;
     loop {
         let target = target.lock().map(|t| t.clone()).unwrap_or_default();
-        let gpus = sources
-            .iter_mut()
-            .flat_map(|source| source.sample(target.pid))
-            .collect();
-
-        let mut host = HostSample::default();
-        let mut process = None;
-        if let Some(system) = system.as_mut() {
-            system.refresh_memory();
-            host.total = system.total_memory();
-            host.available = system.available_memory();
-            host.cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
-            if let Some(pid) = target.pid {
-                let pid_ = sysinfo::Pid::from_u32(pid);
-                system.refresh_processes_specifics(
-                    sysinfo::ProcessesToUpdate::Some(&[pid_]),
-                    true,
-                    sysinfo::ProcessRefreshKind::nothing()
-                        .with_memory()
-                        .with_cpu(),
-                );
-                process = system.process(pid_).map(|p| ProcessSample {
-                    rss: p.memory(),
-                    cpu: p.cpu_usage(),
-                });
-            }
-        }
+        let sample = sampler.sample(target.pid);
 
         let endpoint = target.pid.map(|pid| {
             let host = http::connect_host(&target.host);
@@ -259,11 +152,11 @@ fn sample_loop(target: Arc<Mutex<Target>>, sender: async_channel::Sender<Snapsho
         });
 
         let snapshot = Snapshot {
-            gpus,
-            gpu_errors: errors.clone(),
-            nvidia_present,
-            process,
-            host,
+            gpus: sample.gpus,
+            gpu_errors: sampler.errors().to_vec(),
+            nvidia_present: sampler.nvidia_present(),
+            process: sample.process,
+            host: sample.host,
             endpoint,
         };
         if sender.send_blocking(snapshot).is_err() {

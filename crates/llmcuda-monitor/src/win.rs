@@ -35,7 +35,8 @@ struct Query {
     process_memory: PDH_HCOUNTER,
 }
 
-// The handles are used from the monitor thread only.
+// The handles belong to no thread, and only one uses them at a time: every
+// use is behind the `&mut` of a sample.
 unsafe impl Send for Query {}
 
 impl Drop for Query {
@@ -248,7 +249,12 @@ impl GpuSource for WindowsGpus {
             .map(|adapter| GpuSample {
                 name: adapter.name.clone(),
                 source: "Windows counters",
-                util: util.get(&adapter.luid).map(|&u| u as f32).or(Some(0.0)),
+                // An adapter nobody uses has no engine among those listed;
+                // with none listed at all the counter was not read.
+                util: util
+                    .get(&adapter.luid)
+                    .map(|&u| u as f32)
+                    .or((!util.is_empty()).then_some(0.0)),
                 mem_used: adapter_memory.get(&adapter.luid).map(|&b| b as u64),
                 mem_total: (adapter.dedicated > 0).then_some(adapter.dedicated),
                 engine_mem: engine_pid

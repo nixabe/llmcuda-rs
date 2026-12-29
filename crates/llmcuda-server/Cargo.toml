@@ -43,6 +43,7 @@ serve = [
     "dep:tokio-util",
     "dep:tracing",
     "dep:llmcuda-log",
+    "dep:llmcuda-monitor",
     "dep:llmcuda-model",
     "dep:llmcuda-cache",
     "dep:llmcuda-sched",
@@ -69,6 +70,8 @@ llmcuda-mcp.workspace = true
 tokio-util = { version = "0.7", optional = true, features = ["rt"] }
 tracing = { workspace = true, optional = true }
 llmcuda-log = { workspace = true, optional = true }
+# The host's own numbers in `/v1/status`.
+llmcuda-monitor = { workspace = true, optional = true }
 llmcuda-model = { workspace = true, optional = true }
 llmcuda-cache = { workspace = true, optional = true }
 llmcuda-sched = { workspace = true, optional = true }

@@ -167,7 +167,8 @@ the SDK for.
 | Windows | others | The `GPU Engine` / `GPU Adapter Memory` / `GPU Process Memory` performance counters, matched to DXGI adapters by LUID | utilisation (as Task Manager computes it), memory, engine's memory |
 | Linux | AMD | amdgpu sysfs and hwmon | utilisation, memory, temperature, power |
 
-A value a source does not have is shown as missing, not as zero.
+A value a source does not have is shown as missing, not as zero. The server
+reports the same numbers at [`GET /v1/status`](API.md#status).
 
 ## Environment and secrets
 

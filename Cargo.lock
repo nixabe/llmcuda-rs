@@ -3772,6 +3772,7 @@ dependencies = [
  "llmcuda-log",
  "llmcuda-mcp",
  "llmcuda-model",
+ "llmcuda-monitor",
  "llmcuda-sched",
  "minijinja",
  "rustc-hash 2.1.3",

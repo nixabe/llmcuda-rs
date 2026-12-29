@@ -31,6 +31,7 @@ mod openai;
 mod options;
 mod prompts;
 mod responses;
+mod status;
 mod systemone;
 mod tools;
 mod video;
@@ -168,6 +169,8 @@ struct AppState {
     decisions: bool,
     /// See [`ServerConfig::decision_max_length`].
     decision_max_length: usize,
+    /// What `/v1/status` looks at the host with.
+    host: Arc<status::Host>,
 }
 
 impl AppState {
@@ -329,6 +332,7 @@ impl AppState {
             chat_template,
             decisions: config.decisions,
             decision_max_length: config.decision_max_length,
+            host: Arc::new(status::Host::new()),
         })
     }
 
@@ -606,6 +610,7 @@ fn router(state: AppState) -> Router {
         )
         .route("/v1/models", get(models::list))
         .route("/v1/models/{*id}", get(models::retrieve))
+        .route("/v1/status", get(status::status))
         .route("/v1/completions", post(openai::completions))
         .route("/v1/chat/completions", post(openai::chat_completions))
         .route("/v1/responses", post(responses::create))

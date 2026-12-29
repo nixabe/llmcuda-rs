@@ -11,6 +11,7 @@ backed by one engine and one shared prefix cache:
 | `POST /v1/messages` | Anthropic Messages | yes |
 | `POST /v1/messages/count_tokens` | Anthropic | — |
 | `GET /v1/models`, `GET /v1/models/{id}` | both | — |
+| `GET /v1/status` | this engine's own | — |
 | `GET /health` | — | — |
 
 `/health` is the only endpoint outside authentication, so a load balancer can
@@ -604,6 +605,65 @@ model per process; the field is not a selector.
 The card has the fields of OpenAI's and Anthropic's lists, and `max_model_len`
 (vLLM's name): the tokens one slot of the smallest worker has room for, prompt
 and reply together.
+
+## Status
+
+`GET /v1/status` says what the host and the engine on it are doing now. It
+takes the engine's key like every endpoint but `/health`.
+
+```jsonc
+{
+  "object": "status",
+  "sampled_at": 1798502400,            // seconds since the epoch
+  "os": {"name": "…", "kernel": "…", "arch": "x86_64", "uptime_seconds": 86400},
+  "cpu": {"name": "…", "physical_cores": 16, "logical_cores": 32, "usage_percent": 12.5},
+  "memory": {"total_bytes": 0, "used_bytes": 0, "available_bytes": 0,
+             "swap_total_bytes": 0, "swap_used_bytes": 0},
+  "gpus": [{
+    "name": "…", "source": "NVML", "usage_percent": 97,
+    "memory_total_bytes": 0, "memory_used_bytes": 0,
+    "engine_memory_bytes": 0,          // what the engine's process holds of it
+    "temperature_celsius": 71, "power_watts": 243.1, "power_limit_watts": 260,
+    "core_clock_mhz": 1725, "memory_clock_mhz": 7000, "fan_percent": 60
+  }],
+  "engine": {
+    "name": "llmcuda-rs", "version": "0.1.0", "uptime_seconds": 3600,
+    "process": {"id": 4242, "memory_bytes": 0,
+                "cpu_percent": 130},   // of one core, so it may pass 100
+    "model": "Qwen3.6-35B-A3B",
+    "context_length": 65536,           // as max_model_len in /v1/models
+    "requests": {"running": 2, "waiting": 0, "total": 118},
+    "tokens": {"prompt": 0, "cached_prompt": 0, "generated": 0},
+    "workers": [{
+      "id": 0, "state": "ok",          // or "failing": its last step failed
+      "backend": "cuda", "devices": [0], "card": "Quadro RTX 8000",
+      "slots": 3,                      // requests it runs at once
+      "requests": {"running": 2, "waiting": 0, "total": 118},
+      "tokens": {"prompt": 0, "cached_prompt": 0, "generated": 0},
+      "context": {"total_tokens": 196608, "reserved_tokens": 131072}
+    }]
+  }
+}
+```
+
+A number the host does not give is `null`, never 0. Which there are depends on
+the card and the system: [GUI.md](GUI.md#where-the-gpu-numbers-come-from) has
+the table, and the numbers are the same ones. On Windows a card that is not
+NVIDIA's has no temperature, power, clocks or fan.
+
+- `gpus` are all of the host's, whether the engine uses them or not. A worker's
+  `devices` are its backend's own numbers for its cards and are not places in
+  that list.
+- `requests.total` and `tokens` count from the engine's start, so a rate is the
+  difference between two answers. `cached_prompt` is the part of `prompt` that
+  an earlier request had computed.
+- `context` is the room a worker's requests share. A request reserves its
+  whole length when it starts, prompt and reply; prefixes kept for later are
+  not in `reserved_tokens`, because they give way.
+- The engine's numbers are of the moment, and asking does not wait for a step.
+  The host is looked at only when somebody asks and at most once a second; the
+  percentages of the processor are since the look before, or over a quarter of
+  a second where that was over 15 seconds ago.
 
 ## Defaults an operator can move
 

@@ -143,9 +143,10 @@ it runs.
 | `llmcuda-cuda` | Driver API, streams, graphs, device probe; the CUDA implementation of the backend contract; teams of cards that share one model (`comm`) | `llmcuda-backend` |
 | `llmcuda-hip` | HIP runtime, comgr compilation, kernel dialect header; the HIP implementation of the backend contract, the `inkling2_loop` kernel sets on it, the ggml-format products (`gq`) `qwen4exp` and `muse-glimmer` run on, and `muse-glimmer`'s attention and row kernels (`gq::GqMuse`) and vision tower kernels (`gq::GqMuseVision`) | `llmcuda-backend` |
 | `llmcuda-engine` | Worker, cache-aware router, orchestration; the models, a folder each | all of the above |
-| `llmcuda-server` | HTTP surface, admission queue; its command line (`cli`, feature `cli`) for programs that launch it | `llmcuda-engine` |
+| `llmcuda-server` | HTTP surface, admission queue; its command line (`cli`, feature `cli`) for programs that launch it | `llmcuda-engine`, `llmcuda-monitor` |
 | `llmcuda-log` | `tracing` setup, `--log-level`, output format | — |
-| `llmcuda-gui` | Desktop launcher and monitor (GPUI): runs the server binary as a child process, form built from `llmcuda_server::cli`. Outside `default-members` | `llmcuda-server` (library, `cli` only), `llmcuda-gguf`, `llmcuda-model` |
+| `llmcuda-monitor` | What the host is doing: processor, memory, GPUs (NVML, Windows counters, amdgpu sysfs), one process. For `/v1/status` and the GUI's monitor | — |
+| `llmcuda-gui` | Desktop launcher and monitor (GPUI): runs the server binary as a child process, form built from `llmcuda_server::cli`. Outside `default-members` | `llmcuda-server` (library, `cli` only), `llmcuda-monitor`, `llmcuda-gguf`, `llmcuda-model` |
 
 Dependencies point one way only. If you need `llmcuda-cache` to know something
 about scheduling, the abstraction is wrong — fix the boundary, do not add the

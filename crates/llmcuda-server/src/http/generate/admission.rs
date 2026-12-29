@@ -23,7 +23,7 @@ pub(crate) fn not_placed(dialect: Dialect, failure: &EngineExecutionError) -> Ap
 /// Cancels its request unless generation reached a terminal state first.
 ///
 /// This is what makes a dropped HTTP connection release engine capacity: the
-/// stream body owns the [`Generation`], which owns this.
+/// stream body owns the [`Generation`](super::Generation), which owns this.
 pub(super) struct RequestGuard {
     id: RequestId,
     engine: Arc<Engine>,

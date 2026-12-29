@@ -3,14 +3,14 @@
 use std::collections::HashSet;
 
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use tracing::warn;
 
 use super::super::chat::{
     Content, Conversation, ToolResult, Turn, image_misplaced, is_content_blocks, unsupported_role,
-    unsupported_tool_choice,
 };
 use super::super::error::{ApiError, Dialect};
+use super::super::options::{self, Offer, refuse, warn_format, warn_ignored};
 use super::super::tools::{OfferedTools, ParsedToolCall};
 
 pub(super) const DIALECT: Dialect = Dialect::OpenAi;
@@ -31,6 +31,9 @@ pub(super) struct InputItem {
     namespace: Option<String>,
     #[serde(default)]
     pub(super) arguments: Option<String>,
+    /// The text a `custom_tool_call` gave its tool.
+    #[serde(default)]
+    input: Option<Value>,
     /// The call a `function_call` is, or a `function_call_output` answers.
     #[serde(default)]
     call_id: Option<String>,
@@ -52,9 +55,10 @@ pub(super) enum Input {
 #[derive(Debug, Deserialize)]
 pub(super) struct ReasoningOptions {
     /// `"none"` and `"minimal"` are the Responses API's way of asking the
-    /// model not to think.
+    /// model not to think. A level is a word, or a number for a client that
+    /// counts them.
     #[serde(default)]
-    effort: Option<String>,
+    pub(super) effort: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -63,13 +67,13 @@ pub(super) struct ResponsesRequest {
     pub(super) mcp: Option<llmcuda_server::agent::Options>,
     input: Input,
     #[serde(default)]
-    instructions: Option<String>,
+    pub(super) instructions: Option<String>,
     #[serde(default)]
-    system: Option<String>,
+    pub(super) system: Option<String>,
     #[serde(default)]
     pub(super) max_output_tokens: Option<u32>,
     #[serde(default)]
-    pub(super) stream: bool,
+    pub(super) stream: Option<bool>,
     #[serde(default)]
     pub(super) model: Option<String>,
     #[serde(default)]
@@ -91,18 +95,64 @@ pub(super) struct ResponsesRequest {
     pub(super) min_p: Option<f32>,
     #[serde(default)]
     pub(super) top_k: Option<u32>,
+    /// Every other field, to refuse, report or give back the ones that ask
+    /// for something.
+    #[serde(flatten)]
+    pub(super) rest: Map<String, Value>,
 }
 
 impl ResponsesRequest {
-    /// Whether the caller's `tool_choice` lets the tools be offered at all.
-    pub(super) fn tools_offered(&self) -> Result<bool, ApiError> {
-        match &self.tool_choice {
-            None => Ok(true),
-            Some(Value::String(choice)) if choice == "auto" => Ok(true),
-            Some(Value::String(choice)) if choice == "none" => Ok(false),
-            Some(Value::String(choice)) => Err(unsupported_tool_choice(DIALECT, choice)),
-            Some(_) => Err(unsupported_tool_choice(DIALECT, "a named function")),
-        }
+    /// Refuse what would be answered with something else, and say what is
+    /// ignored.
+    pub(super) fn check(&self) -> Result<(), ApiError> {
+        let field = |name: &str| self.rest.get(name);
+        let previous = self.previous_response_id.clone().map(Value::String);
+        let includes = field("include").and_then(Value::as_array);
+        let logprobs = includes.and_then(|parts| {
+            let named = |part: &&Value| *part == "message.output_text.logprobs";
+            parts.iter().find(named)
+        });
+        let no_logprobs = "this server does not report the probabilities of tokens";
+        refuse(
+            DIALECT,
+            &[
+                (
+                    "previous_response_id",
+                    previous.as_ref(),
+                    "this server does not store responses, so send the whole conversation in \
+                     `input`",
+                ),
+                (
+                    "conversation",
+                    field("conversation"),
+                    "this server does not store conversations, so send the whole of it in `input`",
+                ),
+                (
+                    "prompt",
+                    field("prompt"),
+                    "this server stores no prompts, so send the text in `instructions` or `input`",
+                ),
+                (
+                    "background",
+                    field("background"),
+                    "a response is not stored, so it could not be fetched later",
+                ),
+                ("top_logprobs", field("top_logprobs"), no_logprobs),
+                ("include", logprobs, no_logprobs),
+            ],
+        )?;
+        warn_format(field("text").and_then(|text| text.get("format")));
+        let truncation = field("truncation").filter(|how| *how == "auto");
+        warn_ignored(&[
+            ("`truncation: auto`", truncation),
+            ("`store`", field("store")),
+        ]);
+        Ok(())
+    }
+
+    /// Which of the tools the caller's `tool_choice` lets be offered.
+    pub(super) fn offer(&self) -> Result<Offer, ApiError> {
+        Offer::of_openai(self.tool_choice.as_ref())
     }
 
     pub(super) fn tool_definitions(&self) -> Result<OfferedTools, ApiError> {
@@ -125,16 +175,15 @@ impl ResponsesRequest {
             .collect()
     }
 
-    pub(super) fn thinking_enabled(&self, default: bool) -> bool {
-        match self
-            .reasoning
-            .as_ref()
-            .and_then(|reasoning| reasoning.effort.as_deref())
-        {
-            Some("none" | "minimal") => false,
-            Some(_) => true,
-            None => default,
-        }
+    /// Whether to think, and at what effort.
+    pub(super) fn reasoning(&self, default: bool) -> (bool, Option<String>) {
+        let effort = self.reasoning.as_ref().and_then(|r| r.effort.as_ref());
+        let effort = effort.and_then(|effort| match effort {
+            Value::String(level) => Some(level.clone()),
+            Value::Number(level) => Some(level.to_string()),
+            _ => None,
+        });
+        options::reasoning(None, effort, default)
     }
 
     pub(super) fn conversation(&self) -> Result<Conversation, ApiError> {
@@ -151,7 +200,7 @@ impl ResponsesRequest {
                         // A call this server made on a previous turn, being
                         // replayed. It belongs to the assistant turn before
                         // it, which is also where the template renders it.
-                        Some("function_call") => {
+                        Some(kind @ ("function_call" | "custom_tool_call")) => {
                             let name = item
                                 .name
                                 .clone()
@@ -159,7 +208,7 @@ impl ResponsesRequest {
                                 .ok_or_else(|| {
                                     ApiError::bad_request(
                                         DIALECT,
-                                        "a `function_call` item needs a `name`",
+                                        format!("a `{kind}` item needs a `name`"),
                                     )
                                 })?;
                             let name = match item.namespace.as_deref() {
@@ -173,6 +222,12 @@ impl ResponsesRequest {
                                 None => name,
                             };
                             let arguments = match item.arguments.as_deref() {
+                                // Free text, under the one name such a tool's
+                                // input has.
+                                _ if kind == "custom_tool_call" => Map::from_iter([(
+                                    "input".to_owned(),
+                                    item.input.clone().unwrap_or_default(),
+                                )]),
                                 None | Some("") => serde_json::Map::new(),
                                 Some(text) => serde_json::from_str::<Value>(text)
                                     .ok()
@@ -202,7 +257,8 @@ impl ResponsesRequest {
                             conversation.identify([item.call_id.clone()]);
                             continue;
                         }
-                        Some("function_call_output") => {
+                        // The caller ran a `custom` tool as it does a function.
+                        Some("function_call_output" | "custom_tool_call_output") => {
                             // `output` is free-form JSON, and anything that
                             // is not content reaches the model as its JSON
                             // spelling — but the API also lets it be a list
@@ -250,7 +306,12 @@ impl ResponsesRequest {
                                     }
                                 }
                             }
-                            if !thinking.is_empty() {
+                            if thinking.is_empty() {
+                                warn!(
+                                    "a `reasoning` item has no text: the model does not get back \
+                                     what is only in `encrypted_content`"
+                                );
+                            } else {
                                 match conversation.turns.last_mut() {
                                     Some(Turn::Assistant { reasoning, .. })
                                         if reasoning.is_empty() =>
@@ -278,6 +339,16 @@ impl ResponsesRequest {
                         {
                             warn!("skipping input item of type `{kind}`: nothing here executed it");
                             continue;
+                        }
+                        // What clients of a server that stores responses send
+                        // for what it has.
+                        Some("item_reference") => {
+                            return Err(ApiError::bad_request(
+                                DIALECT,
+                                "`item_reference` items are not supported: this server does not \
+                                 store responses, so send the items themselves (clients do with \
+                                 `store: false`)",
+                            ));
                         }
                         Some(kind) => {
                             return Err(ApiError::bad_request(

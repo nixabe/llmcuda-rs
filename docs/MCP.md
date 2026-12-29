@@ -125,7 +125,8 @@ before any calls in that batch execute.
 The response includes:
 
 - `output`: the final assistant turn, including any unexecuted pending calls.
-- `usage`: summed input and output tokens across all model turns.
+- `usage`: summed input and output tokens across all model turns, with the
+  cached and the reasoning tokens among them.
 - `mcp_history`: the ordered reasoning, assistant text, calls, and results for
   **all** iterations, encoded as replayable Responses input items.
 - `mcp_stop_reason`: `end_turn`, `max_output_tokens`, or `max_iterations`.
@@ -139,7 +140,8 @@ With `stream: true`, the server emits `response.created`, ordered
 `response.mcp_event` events (complete model turns, tool starts, tool results),
 then `response.completed` or `response.incomplete`. Events have monotonic
 `sequence_number` fields. This extension streams per-turn/tool progress, not
-individual model tokens. A failure produces an `error` event. Dropping the
+individual model tokens. A failure produces an `error` event and then
+`response.failed`. Dropping the
 stream drops the loop and sends best-effort MCP cancellation for an active
 call. Non-streaming callers can cancel by deleting the session. Cancellation
 cannot undo external effects already performed by a tool.

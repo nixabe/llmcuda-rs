@@ -4,15 +4,17 @@ use std::collections::HashSet;
 
 use axum::body::Bytes;
 use axum::extract::State;
-use axum::response::sse::{KeepAlive, Sse};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use super::super::error::{ApiError, parse_body};
-use super::super::generate::{Chunk, Finish, Generation, GenerationSpec, resolve_sampling};
+use super::super::generate::{Finish, Generation, GenerationSpec, resolve_sampling};
+use super::super::options::{Offer, decimal};
 use super::super::tools::ParsedToolCall;
-use super::super::{AppState, sse_named, unix_now, warn_unsupported};
+use super::super::{AppState, sse_named, unix_now, vision};
 use super::agent::create_agent;
+use super::items::{self, Items};
 use super::request::{DIALECT, ResponsesRequest};
 
 /// The status a response carries, and the detail that explains a truncated
@@ -25,7 +27,8 @@ pub(super) fn status_of(finish: &Finish) -> (&'static str, Value) {
 }
 
 pub(super) struct Envelope {
-    pub(super) id: String,
+    /// What the ids of the response and its items are made of.
+    pub(super) key: String,
     pub(super) created: u64,
     pub(super) model: String,
     /// Echoed back verbatim. `tools`, `tool_choice` and `parallel_tool_calls`
@@ -36,42 +39,67 @@ pub(super) struct Envelope {
     pub(super) tool_choice: Value,
     pub(super) parallel_tool_calls: bool,
     pub(super) namespaces: HashSet<String>,
+    /// The other members that say what the response was made with.
+    pub(super) settings: Map<String, Value>,
+}
+
+/// What `request` is answered with, for the response to say. Where a request
+/// asked for what this server does not do, this is what it did.
+pub(super) fn settings(state: &AppState, request: &ResponsesRequest) -> Map<String, Value> {
+    let defaults = state.sampling_defaults;
+    let effort = request.reasoning.as_ref().and_then(|r| r.effort.clone());
+    let metadata = request.rest.get("metadata").filter(|m| m.is_object());
+    let settings = json!({
+        "instructions": request.instructions.as_ref().or(request.system.as_ref()),
+        "max_output_tokens": request.max_output_tokens,
+        "metadata": metadata.cloned().unwrap_or_else(|| json!({})),
+        "previous_response_id": Value::Null,
+        "background": false,
+        "reasoning": { "effort": effort, "summary": Value::Null },
+        "temperature": decimal(request.temperature.unwrap_or(defaults.temperature)),
+        "top_p": decimal(request.top_p.unwrap_or(defaults.top_p)),
+        "text": { "format": { "type": "text" } },
+        "truncation": "disabled",
+    });
+    match settings {
+        Value::Object(settings) => settings,
+        _ => unreachable!("it is written as an object"),
+    }
 }
 
 impl Envelope {
-    fn reasoning_item_id(&self) -> String {
-        format!("rs_{}", self.id.trim_start_matches("resp_"))
+    /// The id of the reasoning item or message at `index` of the output.
+    pub(super) fn item_id(&self, reasoning: bool, index: usize) -> String {
+        let kind = if reasoning { "rs" } else { "msg" };
+        format!("{kind}_{}_{index}", self.key)
     }
 
-    fn message_item_id(&self) -> String {
-        format!("msg_{}", self.id.trim_start_matches("resp_"))
-    }
-
-    pub(super) fn reasoning_item(&self, text: &str) -> Value {
+    pub(super) fn reasoning_item(&self, index: usize, text: &str, status: &str) -> Value {
         json!({
-            "id": self.reasoning_item_id(),
+            "id": self.item_id(true, index),
             "type": "reasoning",
+            "status": status,
             "summary": [],
-            "content": [{ "type": "reasoning_text", "text": text }],
+            "content": [items::reasoning(text)],
         })
     }
 
-    pub(super) fn message_item(&self, text: &str) -> Value {
+    pub(super) fn message_item(&self, index: usize, text: &str, status: &str) -> Value {
         json!({
-            "id": self.message_item_id(),
+            "id": self.item_id(false, index),
             "type": "message",
-            "status": "completed",
+            "status": status,
             "role": "assistant",
-            "content": [{ "type": "output_text", "text": text, "annotations": [] }],
+            "content": [items::message(text)],
         })
     }
 
-    fn function_call_item_id(&self, index: usize) -> String {
-        format!("fc_{}_{index}", self.id.trim_start_matches("resp_"))
+    pub(super) fn function_call_item_id(&self, index: usize) -> String {
+        format!("fc_{}_{index}", self.key)
     }
 
     pub(super) fn function_call_id(&self, index: usize) -> String {
-        format!("call_{}_{index}", self.id.trim_start_matches("resp_"))
+        format!("call_{}_{index}", self.key)
     }
 
     /// Split a served call name into its tool name and namespace.
@@ -117,30 +145,91 @@ impl Envelope {
         output: Vec<Value>,
         usage: Value,
     ) -> Value {
-        json!({
-            "id": self.id,
+        let mut object = json!({
+            "id": format!("resp_{}", self.key),
             "object": "response",
             "created_at": self.created,
             "status": status,
+            "error": Value::Null,
+            "incomplete_details": incomplete,
             "model": self.model,
             "output": output,
             "parallel_tool_calls": self.parallel_tool_calls,
             "tool_choice": self.tool_choice,
             "tools": self.tools,
-            "incomplete_details": incomplete,
-            "instructions": Value::Null,
             "store": false,
             "usage": usage,
-        })
+        });
+        if status == "completed" {
+            object["completed_at"] = json!(unix_now());
+        }
+        for (name, value) in &self.settings {
+            object[name.as_str()] = value.clone();
+        }
+        object
+    }
+
+    /// The events a stream ends with when what it was streaming failed.
+    ///
+    /// The first has the failure twice, as the SDKs' type for it is flat and
+    /// what the API sends is not. Clients that wait for a terminal event of
+    /// the response, as Codex does, act on the second.
+    /// `output` is the items that were finished before it did.
+    pub(super) fn failure(&self, failure: &ApiError, output: Vec<Value>) -> [Value; 2] {
+        let (code, message) = (failure.code(), failure.message());
+        let mut response = self.object("failed", Value::Null, output, Value::Null);
+        response["error"] = json!({ "code": code, "message": message });
+        [
+            json!({
+                "type": "error",
+                "code": code,
+                "message": message,
+                "param": Value::Null,
+                "error": {
+                    "type": failure.kind(),
+                    "code": code,
+                    "message": message,
+                    "param": Value::Null,
+                },
+            }),
+            json!({ "type": "response.failed", "response": response }),
+        ]
     }
 }
 
-fn usage_of(generation: &Generation) -> Value {
+/// Numbers the events of a stream, so a client can tell a dropped one from a
+/// delayed one, and names each by its `type`.
+#[derive(Default)]
+pub(super) struct Sequence(u64);
+
+impl Sequence {
+    pub(super) fn event(&mut self, mut value: Value) -> Event {
+        value["sequence_number"] = json!(self.0);
+        self.0 += 1;
+        let name = value["type"].as_str().expect("an event has its type");
+        sse_named(name, &value)
+    }
+}
+
+/// A response's usage: tokens read and written, and the parts of each that
+/// were computed for an earlier request and that were reasoning.
+pub(super) fn usage(input: usize, cached: usize, output: usize, reasoning: usize) -> Value {
     json!({
-        "input_tokens": generation.prompt_tokens(),
-        "output_tokens": generation.completion_tokens(),
-        "total_tokens": generation.prompt_tokens() + generation.completion_tokens(),
+        "input_tokens": input,
+        "input_tokens_details": { "cached_tokens": cached },
+        "output_tokens": output,
+        "output_tokens_details": { "reasoning_tokens": reasoning },
+        "total_tokens": input + output,
     })
+}
+
+fn usage_of(generation: &Generation) -> Value {
+    usage(
+        generation.prompt_tokens(),
+        generation.cached_tokens(),
+        generation.completion_tokens(),
+        generation.reasoning_tokens(),
+    )
 }
 
 pub(crate) async fn create(
@@ -148,35 +237,31 @@ pub(crate) async fn create(
     body: Bytes,
 ) -> Result<Response, ApiError> {
     let request: ResponsesRequest = parse_body(&body, DIALECT)?;
-    if request.previous_response_id.is_some() {
-        return Err(ApiError::bad_request(
-            DIALECT,
-            "`previous_response_id` is not supported: this server does not store responses, \
-             so send the whole conversation in `input`",
-        ));
-    }
+    request.check()?;
     if request.mcp.is_some() {
         return create_agent(state, request).await;
     }
-    let thinking = request.thinking_enabled(state.default_reasoning);
+    let (thinking, effort) = request.reasoning(state.default_reasoning);
     let mut conversation = request.conversation()?;
-    if request.tools_offered()? {
-        let offered = request.tool_definitions()?;
-        warn_unsupported(&offered);
-        conversation.tools = offered.definitions;
+    let offer = request.offer()?;
+    if offer != Offer::Nothing {
+        conversation.tools = offer.of(request.tool_definitions()?);
     }
     let (tool_parser, constraint) = state.tool_calls(&conversation.tools, thinking);
-    let prompt = state.render(&conversation, thinking, DIALECT)?;
+    let prompt = state.render_at(&conversation, thinking, effort.as_deref(), DIALECT)?;
     let prompt = state
         .prompts
         .encode(&prompt)
         .map_err(|error| ApiError::bad_request(DIALECT, error.to_string()))?;
-    let (prompt, images) = super::super::vision::expand_images(
+    let (prompt, images) = vision::expand_images(
         state.vision.as_deref(),
         DIALECT,
         prompt,
         &conversation.images,
     )?;
+    // `parallel_tool_calls` is true where the caller omits it, as it is in
+    // the API: several calls in one turn is a shape this server does serve.
+    let parallel = request.parallel_tool_calls.unwrap_or(true);
     let spec = GenerationSpec {
         prompt,
         images,
@@ -197,239 +282,70 @@ pub(crate) async fn create(
         )?,
         tool_parser,
         constraint,
+        single_call: !parallel,
+        raw: false,
     };
     let mut generation = Generation::start(&state, spec, DIALECT)?;
-    // Read off the request before `model` is moved out of it.
-    let namespaces = request.namespaces();
-    let offered_tools = Value::Array(request.tools.clone().unwrap_or_default());
     let envelope = Envelope {
-        id: format!("resp_{}", generation.request_id()),
+        key: generation.key().to_owned(),
         created: unix_now(),
-        model: state.model_name(request.model),
-        // Echoed as sent. `tool_choice` defaults to "auto" and
-        // `parallel_tool_calls` to true, matching what the API does when the
-        // caller omits them — several tool calls in one turn is a shape this
-        // server does serve.
-        namespaces,
-        tools: offered_tools,
+        namespaces: request.namespaces(),
+        settings: settings(&state, &request),
+        tools: Value::Array(request.tools.unwrap_or_default()),
         tool_choice: request
             .tool_choice
             .unwrap_or_else(|| Value::String("auto".to_owned())),
-        parallel_tool_calls: request.parallel_tool_calls.unwrap_or(true),
+        parallel_tool_calls: parallel,
+        model: state.model_name(request.model),
     };
+    let mut items = Items::default();
 
-    if !request.stream {
-        let collected = generation.collect().await?;
-        let (status, incomplete) = status_of(&generation.finish());
-        let mut output = Vec::with_capacity(2 + collected.tool_calls.len());
-        if !collected.reasoning.is_empty() {
-            output.push(envelope.reasoning_item(&collected.reasoning));
+    if request.stream != Some(true) {
+        while let Some(chunk) = generation.next().await? {
+            items.push(&envelope, chunk);
         }
-        if !collected.text.is_empty() || collected.tool_calls.is_empty() {
-            output.push(envelope.message_item(&collected.text));
-        }
-        for (index, call) in collected.tool_calls.iter().enumerate() {
-            output.push(envelope.function_call_item(index, call, "completed"));
-        }
-        return Ok(
-            axum::Json(envelope.object(status, incomplete, output, usage_of(&generation)))
-                .into_response(),
-        );
+        let finish = generation.finish();
+        items.finish(&envelope, finish == Finish::Length);
+        let (status, incomplete) = status_of(&finish);
+        let (output, usage) = (items.into_output(), usage_of(&generation));
+        return Ok(axum::Json(envelope.object(status, incomplete, output, usage)).into_response());
     }
 
     let stream = async_stream::stream! {
-        // Every event carries a monotonic sequence number so a client can tell
-        // a dropped event from a delayed one.
-        let sequence = std::cell::Cell::new(0u64);
-        macro_rules! emit {
-            ($name:expr, $($body:tt)*) => {{
-                let mut value = json!($($body)*);
-                value["sequence_number"] = json!(sequence.replace(sequence.get() + 1));
-                sse_named($name, &value)
-            }};
+        let mut sequence = Sequence::default();
+        for name in ["response.created", "response.in_progress"] {
+            let response = envelope.object("in_progress", Value::Null, vec![], Value::Null);
+            let event = sequence.event(json!({ "type": name, "response": response }));
+            yield Ok::<_, std::convert::Infallible>(event);
         }
-
-        yield Ok::<_, std::convert::Infallible>(emit!("response.created", {
-            "type": "response.created",
-            "response": envelope.object("in_progress", Value::Null, vec![], Value::Null),
-        }));
-        yield Ok(emit!("response.in_progress", {
-            "type": "response.in_progress",
-            "response": envelope.object("in_progress", Value::Null, vec![], Value::Null),
-        }));
-
-        let (mut reasoning, mut text) = (String::new(), String::new());
-        let mut calls: Vec<super::super::tools::ParsedToolCall> = Vec::new();
-        // Output items open on their first delta, so a response with no
-        // reasoning carries no reasoning item.
-        let mut output_index = 0usize;
-        let mut open: Option<&'static str> = None;
-
         loop {
-            let chunk = match generation.next().await {
-                Ok(Some(chunk)) => Some(chunk),
-                Ok(None) => None,
+            match generation.next().await {
+                Ok(Some(chunk)) => {
+                    for event in items.push(&envelope, chunk) {
+                        yield Ok(sequence.event(event));
+                    }
+                }
+                Ok(None) => break,
                 Err(failure) => {
-                    yield Ok(emit!("error", failure.payload()));
+                    for event in envelope.failure(&failure, items.into_output()) {
+                        yield Ok(sequence.event(event));
+                    }
                     return;
                 }
-            };
-            // A tool call closes whatever item is open and emits a complete
-            // item of its own, so it maps to "nothing open" here.
-            let kind = match &chunk {
-                Some(Chunk::Reasoning(_)) => Some("reasoning"),
-                Some(Chunk::Text(_)) => Some("message"),
-                Some(Chunk::ToolCall(_)) | None => None,
-            };
-            if open != kind {
-                // Close whatever is open before opening the next item.
-                match open {
-                    Some("reasoning") => {
-                        yield Ok(emit!("response.reasoning_text.done", {
-                            "type": "response.reasoning_text.done",
-                            "item_id": envelope.reasoning_item_id(),
-                            "output_index": output_index,
-                            "content_index": 0,
-                            "text": reasoning,
-                        }));
-                        yield Ok(emit!("response.output_item.done", {
-                            "type": "response.output_item.done",
-                            "output_index": output_index,
-                            "item": envelope.reasoning_item(&reasoning),
-                        }));
-                        output_index += 1;
-                    }
-                    Some(_) => {
-                        yield Ok(emit!("response.output_text.done", {
-                            "type": "response.output_text.done",
-                            "item_id": envelope.message_item_id(),
-                            "output_index": output_index,
-                            "content_index": 0,
-                            "text": text,
-                        }));
-                        yield Ok(emit!("response.content_part.done", {
-                            "type": "response.content_part.done",
-                            "item_id": envelope.message_item_id(),
-                            "output_index": output_index,
-                            "content_index": 0,
-                            "part": { "type": "output_text", "text": text, "annotations": [] },
-                        }));
-                        yield Ok(emit!("response.output_item.done", {
-                            "type": "response.output_item.done",
-                            "output_index": output_index,
-                            "item": envelope.message_item(&text),
-                        }));
-                        output_index += 1;
-                    }
-                    None => {}
-                }
-                match kind {
-                    Some("reasoning") => {
-                        yield Ok(emit!("response.output_item.added", {
-                            "type": "response.output_item.added",
-                            "output_index": output_index,
-                            "item": {
-                                "id": envelope.reasoning_item_id(),
-                                "type": "reasoning",
-                                "summary": [],
-                                "content": [],
-                            },
-                        }));
-                    }
-                    Some(_) => {
-                        yield Ok(emit!("response.output_item.added", {
-                            "type": "response.output_item.added",
-                            "output_index": output_index,
-                            "item": {
-                                "id": envelope.message_item_id(),
-                                "type": "message",
-                                "status": "in_progress",
-                                "role": "assistant",
-                                "content": [],
-                            },
-                        }));
-                        yield Ok(emit!("response.content_part.added", {
-                            "type": "response.content_part.added",
-                            "item_id": envelope.message_item_id(),
-                            "output_index": output_index,
-                            "content_index": 0,
-                            "part": { "type": "output_text", "text": "", "annotations": [] },
-                        }));
-                    }
-                    None => {}
-                }
-                open = kind;
-            }
-            match chunk {
-                Some(Chunk::Reasoning(delta)) => {
-                    reasoning.push_str(&delta);
-                    yield Ok(emit!("response.reasoning_text.delta", {
-                        "type": "response.reasoning_text.delta",
-                        "item_id": envelope.reasoning_item_id(),
-                        "output_index": output_index,
-                        "content_index": 0,
-                        "delta": delta,
-                    }));
-                }
-                Some(Chunk::Text(delta)) => {
-                    text.push_str(&delta);
-                    yield Ok(emit!("response.output_text.delta", {
-                        "type": "response.output_text.delta",
-                        "item_id": envelope.message_item_id(),
-                        "output_index": output_index,
-                        "content_index": 0,
-                        "delta": delta,
-                    }));
-                }
-                Some(Chunk::ToolCall(call)) => {
-                    // A call parses only once its block is complete, so its
-                    // item streams as one added/delta/done/done group.
-                    let index = calls.len();
-                    let item_id = envelope.function_call_item_id(index);
-                    yield Ok(emit!("response.output_item.added", {
-                        "type": "response.output_item.added",
-                        "output_index": output_index,
-                        "item": envelope.function_call_item(index, &call, "in_progress"),
-                    }));
-                    yield Ok(emit!("response.function_call_arguments.delta", {
-                        "type": "response.function_call_arguments.delta",
-                        "item_id": item_id,
-                        "output_index": output_index,
-                        "delta": call.arguments_json(),
-                    }));
-                    yield Ok(emit!("response.function_call_arguments.done", {
-                        "type": "response.function_call_arguments.done",
-                        "item_id": item_id,
-                        "output_index": output_index,
-                        "arguments": call.arguments_json(),
-                    }));
-                    yield Ok(emit!("response.output_item.done", {
-                        "type": "response.output_item.done",
-                        "output_index": output_index,
-                        "item": envelope.function_call_item(index, &call, "completed"),
-                    }));
-                    output_index += 1;
-                    calls.push(call);
-                }
-                None => break,
             }
         }
-
-        let (status, incomplete) = status_of(&generation.finish());
-        let mut output = Vec::with_capacity(2 + calls.len());
-        if !reasoning.is_empty() {
-            output.push(envelope.reasoning_item(&reasoning));
+        let finish = generation.finish();
+        for event in items.finish(&envelope, finish == Finish::Length) {
+            yield Ok(sequence.event(event));
         }
-        if !text.is_empty() || calls.is_empty() {
-            output.push(envelope.message_item(&text));
-        }
-        for (index, call) in calls.iter().enumerate() {
-            output.push(envelope.function_call_item(index, call, "completed"));
-        }
-        yield Ok(emit!("response.completed", {
-            "type": "response.completed",
-            "response": envelope.object(status, incomplete, output, usage_of(&generation)),
-        }));
+        // The event is named by how the response ended: a client takes a
+        // completed one for the whole answer.
+        let (status, incomplete) = status_of(&finish);
+        let (output, usage) = (items.into_output(), usage_of(&generation));
+        yield Ok(sequence.event(json!({
+            "type": format!("response.{status}"),
+            "response": envelope.object(status, incomplete, output, usage),
+        })));
     };
     Ok(Sse::new(stream)
         .keep_alive(KeepAlive::default())

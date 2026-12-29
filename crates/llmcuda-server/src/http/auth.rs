@@ -56,11 +56,7 @@ pub(crate) async fn require_api_key(
     // The error envelope has to match the endpoint the caller aimed at, and
     // at this point the request has not been routed yet, so the path is all
     // there is to go on.
-    let dialect = if request.uri().path().starts_with("/v1/messages") {
-        Dialect::Anthropic
-    } else {
-        Dialect::OpenAi
-    };
+    let dialect = Dialect::of_path(request.uri().path());
     match presented_key(&request) {
         Some(key) if keys_match(key, expected) => Ok(next.run(request).await),
         Some(_) => Err(ApiError::new(

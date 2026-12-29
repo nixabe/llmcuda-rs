@@ -17,11 +17,28 @@ pub(crate) enum Dialect {
     Anthropic,
 }
 
+impl Dialect {
+    /// The dialect of the endpoint at `path`: all there is to go on for a
+    /// request that has not reached a handler.
+    pub(crate) fn of_path(path: &str) -> Self {
+        if path == "/v1/messages" || path.starts_with("/v1/messages/") {
+            Self::Anthropic
+        } else {
+            Self::OpenAi
+        }
+    }
+}
+
+/// OpenAI's code for a request that does not fit the context, which clients
+/// match on to shorten a conversation rather than send it again.
+const TOO_LONG: &str = "context_length_exceeded";
+
 #[derive(Debug)]
 pub(crate) struct ApiError {
     status: StatusCode,
     message: String,
     dialect: Dialect,
+    code: Option<&'static str>,
 }
 
 impl ApiError {
@@ -30,11 +47,25 @@ impl ApiError {
             status,
             message: message.into(),
             dialect,
+            code: (status == StatusCode::UNAUTHORIZED).then_some("invalid_api_key"),
         }
     }
 
     pub(crate) fn bad_request(dialect: Dialect, message: impl Into<String>) -> Self {
         Self::new(StatusCode::BAD_REQUEST, dialect, message)
+    }
+
+    /// The request asks for more than this server can ever hold. It is the
+    /// caller's to change, so it is a 400: clients send a 5xx again as it is.
+    ///
+    /// Each dialect's clients know this failure by a mark of its own, a code
+    /// in OpenAI's and how the message begins in Anthropic's.
+    pub(crate) fn too_long(dialect: Dialect, message: impl std::fmt::Display) -> Self {
+        let message = match dialect {
+            Dialect::OpenAi => message.to_string(),
+            Dialect::Anthropic => format!("prompt is too long: {message}"),
+        };
+        Self::bad_request(dialect, message).with_code(TOO_LONG)
     }
 
     pub(crate) fn internal(dialect: Dialect, message: impl Into<String>) -> Self {
@@ -45,17 +76,32 @@ impl ApiError {
         Self::new(StatusCode::SERVICE_UNAVAILABLE, dialect, message)
     }
 
-    /// What the tests assert against; responses carry it via `payload`.
-    #[cfg(test)]
+    /// The same error under the code OpenAI's clients tell it by.
+    pub(crate) fn with_code(mut self, code: &'static str) -> Self {
+        self.code = Some(code);
+        self
+    }
+
     pub(crate) fn message(&self) -> &str {
         &self.message
     }
 
+    /// The code of this error where one must be given, as it must in the
+    /// `error` of a failed response.
+    pub(crate) fn code(&self) -> &'static str {
+        self.code.unwrap_or(self.kind())
+    }
+
     /// The error type string this dialect uses for this status.
-    fn kind(&self) -> &'static str {
+    pub(crate) fn kind(&self) -> &'static str {
         match (self.dialect, self.status) {
             (Dialect::Anthropic, StatusCode::UNAUTHORIZED) => "authentication_error",
+            (Dialect::Anthropic, StatusCode::FORBIDDEN) => "permission_error",
+            (Dialect::Anthropic, StatusCode::NOT_FOUND) => "not_found_error",
+            (Dialect::Anthropic, StatusCode::PAYLOAD_TOO_LARGE) => "request_too_large",
+            (Dialect::Anthropic, StatusCode::TOO_MANY_REQUESTS) => "rate_limit_error",
             (Dialect::Anthropic, StatusCode::SERVICE_UNAVAILABLE) => "overloaded_error",
+            (Dialect::Anthropic, StatusCode::GATEWAY_TIMEOUT) => "timeout_error",
             (Dialect::Anthropic, status) if status.is_client_error() => "invalid_request_error",
             (Dialect::Anthropic, _) => "api_error",
             (Dialect::OpenAi, status) if status.is_server_error() => "server_error",
@@ -73,11 +119,7 @@ impl ApiError {
                     "message": self.message,
                     "type": self.kind(),
                     "param": Value::Null,
-                    "code": if self.status == StatusCode::UNAUTHORIZED {
-                        json!("invalid_api_key")
-                    } else {
-                        Value::Null
-                    },
+                    "code": self.code,
                 }
             }),
             Dialect::Anthropic => json!({
@@ -88,9 +130,17 @@ impl ApiError {
     }
 }
 
+/// The body of an [`ApiError`]'s response, kept beside it for
+/// [`super::envelope`] to add the request's id to.
+#[derive(Clone)]
+pub(super) struct ErrorBody(pub(super) Value);
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (self.status, axum::Json(self.payload())).into_response()
+        let payload = self.payload();
+        let mut response = (self.status, axum::Json(&payload)).into_response();
+        response.extensions_mut().insert(ErrorBody(payload));
+        response
     }
 }
 

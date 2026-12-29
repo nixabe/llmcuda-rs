@@ -4,6 +4,9 @@ use super::super::tools::ParsedToolCall;
 
 /// What the scheduler thread sends to a waiting client.
 pub(crate) enum ClientEvent {
+    /// The request runs, and this many of its prompt's tokens were computed
+    /// already. Sent before its first token.
+    Begun(u32),
     Token(i32),
     /// A decision request's scores, one per option, sent before its `Done`.
     Decision(Vec<f32>),

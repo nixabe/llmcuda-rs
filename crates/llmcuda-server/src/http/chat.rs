@@ -81,6 +81,8 @@ pub(crate) enum KnownPart {
         tool_use_id: Option<String>,
         #[serde(default)]
         content: Option<Value>,
+        #[serde(default)]
+        is_error: Option<bool>,
     },
     /// OpenAI chat: `{"type":"image_url","image_url":{"url":"data:..."}}`.
     #[serde(rename = "image_url")]
@@ -233,6 +235,22 @@ impl ToolResult {
         }
     }
 
+    /// Say that the call failed, in the words `llmcuda_server::sandbox` has
+    /// for it: no template here has a mark of its own, and an error's text
+    /// alone can read like an answer.
+    fn mark_failed(&mut self) {
+        let said = "Tool execution reported an error.";
+        // As `sandbox` writes a failed result's blocks itself.
+        if self.text.starts_with(said) {
+            return;
+        }
+        self.text = if self.text.is_empty() {
+            said.to_owned()
+        } else {
+            format!("{said}\n{}", self.text)
+        };
+    }
+
     /// The same result, as the answer to the call with this id.
     pub(crate) fn answering(mut self, call_id: Option<String>) -> Self {
         self.call_id = call_id;
@@ -298,6 +316,17 @@ const CONTENT_THIS_SERVER_CANNOT_READ: &[&str] = &[
     "video",
 ];
 
+/// The parts this server does read that are not text. One that did not parse
+/// as such is refused, for skipping it would answer about something never
+/// seen.
+const MEDIA: &[&str] = &[
+    "image_url",
+    "image",
+    "input_image",
+    "video_url",
+    "input_video",
+];
+
 impl Content {
     fn fold_part(part: &Part, folded: &mut FoldedContent) -> Result<(), String> {
         let (target, value): (_, &str) = match part {
@@ -328,8 +357,12 @@ impl Content {
             Part::Known(KnownPart::ToolResult {
                 tool_use_id,
                 content,
+                is_error,
             }) => {
-                let result = fold_tool_result(content.as_ref())?;
+                let mut result = fold_tool_result(content.as_ref())?;
+                if *is_error == Some(true) {
+                    result.mark_failed();
+                }
                 folded
                     .tool_results
                     .push(result.answering(tool_use_id.clone()));
@@ -367,10 +400,31 @@ impl Content {
                 if matches!(kind, "tool_use" | "tool_result") {
                     return Err(format!("malformed `{kind}` content block"));
                 }
+                if MEDIA.contains(&kind) {
+                    return Err(format!(
+                        "malformed `{kind}` content part: it does not say what to look at"
+                    ));
+                }
+                if let Some(text) = super::material::text_of(value) {
+                    if !folded.text.is_empty() {
+                        folded.text.push('\n');
+                    }
+                    folded.text.push_str(&text);
+                    return Ok(());
+                }
+                // A result that names tools to load; all of them are offered
+                // from the start here.
+                if let ("tool_reference", Some(name)) = (kind, value.get("tool_name")) {
+                    if !folded.text.is_empty() {
+                        folded.text.push('\n');
+                    }
+                    folded.text.push_str(name.as_str().unwrap_or_default());
+                    return Ok(());
+                }
                 if CONTENT_THIS_SERVER_CANNOT_READ.contains(&kind) {
                     return Err(format!(
                         "content parts of type `{kind}` are not supported; this server \
-                         reads text and images. Dropping one would answer about \
+                         reads text and images (a `document` only as text). Dropping one would answer about \
                          something it never saw"
                     ));
                 }

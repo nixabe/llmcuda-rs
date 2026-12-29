@@ -1,202 +1,18 @@
 //! Anthropic's `/v1/messages` and `/v1/messages/count_tokens`.
 
+mod request;
+
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Value, json};
 
-use super::chat::{
-    Content, Conversation, ToolResult, Turn, image_misplaced, unsupported_role,
-    unsupported_tool_choice,
-};
-use super::error::{ApiError, Dialect, parse_body};
-use super::generate::{Chunk, Collected, Finish, Generation, GenerationSpec, resolve_sampling};
-use super::tools::OfferedTools;
-use super::warn_unsupported;
+use super::error::{ApiError, parse_body};
+use super::generate::{Chunk, Collected, Finish, Generation, GenerationSpec};
 use super::{AppState, sse_named};
-
-const DIALECT: Dialect = Dialect::Anthropic;
-
-/// Whether the caller asked for extended thinking.
-#[derive(Debug, Deserialize)]
-struct Thinking {
-    #[serde(rename = "type")]
-    kind: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct Message {
-    role: String,
-    content: Content,
-}
-
-#[derive(Debug, Deserialize)]
-struct MessagesRequest {
-    messages: Vec<Message>,
-    /// Every request to `/v1/messages` has it, and one to count its tokens
-    /// need not.
-    #[serde(default)]
-    max_tokens: Option<u32>,
-    #[serde(default)]
-    system: Option<Content>,
-    #[serde(default)]
-    stop_sequences: Vec<String>,
-    #[serde(default)]
-    stream: bool,
-    #[serde(default)]
-    model: Option<String>,
-    #[serde(default)]
-    thinking: Option<Thinking>,
-    #[serde(default)]
-    tools: Option<Vec<serde_json::Value>>,
-    #[serde(default)]
-    tool_choice: Option<serde_json::Value>,
-    #[serde(default)]
-    temperature: Option<f32>,
-    #[serde(default)]
-    top_p: Option<f32>,
-    #[serde(default)]
-    top_k: Option<u32>,
-    /// Not Anthropic's field, but llama.cpp-aimed clients send it here too.
-    #[serde(default)]
-    min_p: Option<f32>,
-}
-
-impl MessagesRequest {
-    /// Extended thinking follows the server default unless the caller says
-    /// otherwise. The shipped default is on, matching the model's own
-    /// template.
-    fn thinking_enabled(&self, default: bool) -> bool {
-        self.thinking
-            .as_ref()
-            .map_or(default, |thinking| thinking.kind != "disabled")
-    }
-
-    /// Whether the caller's `tool_choice` lets the tools be offered at all.
-    ///
-    /// Anthropic spells the choice as an object, but a harness pointing an
-    /// OpenAI-shaped client at this endpoint sends the bare string — the same
-    /// reason `min_p` is accepted here. Reading only an object's `type` would
-    /// take a string as `auto`: `"none"` would offer the tools it asked this
-    /// server not to offer, and `"required"` would be accepted as a guarantee
-    /// nothing here keeps.
-    fn tools_offered(&self) -> Result<bool, ApiError> {
-        let choice = match self.tool_choice.as_ref() {
-            None => return Ok(true),
-            Some(Value::String(choice)) => choice.as_str(),
-            Some(choice) => choice.get("type").and_then(Value::as_str).unwrap_or(""),
-        };
-        match choice {
-            "" | "auto" => Ok(true),
-            "none" => Ok(false),
-            choice => Err(unsupported_tool_choice(DIALECT, choice)),
-        }
-    }
-
-    fn tool_definitions(&self) -> Result<OfferedTools, ApiError> {
-        OfferedTools::from_anthropic(self.tools.as_deref().unwrap_or_default())
-            .map_err(|failure| ApiError::bad_request(DIALECT, failure))
-    }
-
-    fn sampling(&self, state: &AppState) -> Result<llmcuda_engine::SamplingParams, ApiError> {
-        resolve_sampling(
-            DIALECT,
-            state.sampling_defaults,
-            self.temperature,
-            self.top_p,
-            self.top_k,
-            self.min_p,
-            None,
-        )
-    }
-
-    fn conversation(&self) -> Result<Conversation, ApiError> {
-        let mut conversation = Conversation {
-            system: self
-                .system
-                .as_ref()
-                .map(Content::text)
-                .transpose()
-                .map_err(|failure| ApiError::bad_request(DIALECT, failure))?,
-            turns: Vec::with_capacity(self.messages.len()),
-            ..Conversation::default()
-        };
-        for message in &self.messages {
-            let folded = message
-                .content
-                .fold()
-                .map_err(|failure| ApiError::bad_request(DIALECT, failure))?;
-            match message.role.as_str() {
-                "user" => {
-                    // Tool results render first, as `tool` turns; any user
-                    // text alongside them becomes its own turn after. A
-                    // message that was only tool results adds no text turn.
-                    let only_results = !folded.tool_results.is_empty() && folded.text.is_empty();
-                    for result in folded.tool_results {
-                        conversation.push_tool_result(result);
-                    }
-                    if !only_results {
-                        conversation.images.extend(folded.images);
-                        conversation.turns.push(Turn::User(folded.text));
-                    }
-                }
-                "assistant" => {
-                    if !folded.tool_results.is_empty() {
-                        return Err(ApiError::bad_request(
-                            DIALECT,
-                            "`tool_result` blocks belong in user messages",
-                        ));
-                    }
-                    if !folded.images.is_empty() {
-                        return Err(ApiError::bad_request(DIALECT, image_misplaced()));
-                    }
-                    conversation.turns.push(Turn::Assistant {
-                        reasoning: folded.thinking,
-                        content: folded.text,
-                        tool_calls: folded.tool_calls,
-                    });
-                    conversation.identify(folded.call_ids);
-                }
-                "tool" => {
-                    for result in folded.tool_results {
-                        conversation.push_tool_result(result);
-                    }
-                    // The message's own content is a result too, and it may
-                    // carry an image: the template renders a `tool` turn's
-                    // content through the same macro as a user turn's.
-                    if !folded.text.is_empty() {
-                        conversation.push_tool_result(ToolResult {
-                            text: folded.text,
-                            images: folded.images,
-                            call_id: None,
-                        });
-                    }
-                }
-                "system" | "developer" => {
-                    if conversation.turns.is_empty() {
-                        let sys = conversation.system.get_or_insert_with(String::new);
-                        if !sys.is_empty() {
-                            sys.push('\n');
-                        }
-                        sys.push_str(&folded.text);
-                    } else {
-                        conversation.turns.push(Turn::System(folded.text));
-                    }
-                }
-                role => return Err(unsupported_role(DIALECT, role)),
-            }
-        }
-        if conversation.turns.is_empty() {
-            return Err(ApiError::bad_request(
-                DIALECT,
-                "`messages` must contain at least one message",
-            ));
-        }
-        Ok(conversation)
-    }
-}
+use request::{DIALECT, MessagesRequest};
 
 fn stop_reason(finish: &Finish, tool_calls: usize) -> &'static str {
     match finish {
@@ -211,13 +27,13 @@ fn stop_reason(finish: &Finish, tool_calls: usize) -> &'static str {
 ///
 /// Split out from the handler so the block-shaping rules are testable without
 /// a live generation; they are the rules clients actually break on.
-fn content_blocks(collected: &Collected, request_id: u64) -> Vec<Value> {
+fn content_blocks(collected: &Collected, key: &str) -> Vec<Value> {
     let mut content = Vec::with_capacity(2 + collected.tool_calls.len());
     if !collected.reasoning.is_empty() {
         content.push(json!({
             "type": "thinking",
             "thinking": collected.reasoning,
-            "signature": thinking_signature(request_id),
+            "signature": thinking_signature(key),
         }));
     }
     // Only when it has something in it. An empty text block is not something
@@ -231,7 +47,7 @@ fn content_blocks(collected: &Collected, request_id: u64) -> Vec<Value> {
     for (index, call) in collected.tool_calls.iter().enumerate() {
         content.push(json!({
             "type": "tool_use",
-            "id": tool_use_id(request_id, index),
+            "id": tool_use_id(key, index),
             "name": call.name,
             "input": call.arguments,
         }));
@@ -251,13 +67,13 @@ fn content_blocks(collected: &Collected, request_id: u64) -> Vec<Value> {
 /// requires a non-empty signature, clients replay the block unmodified, and a
 /// validating one rejects `""`. So it is opaque, stable for a message, and
 /// ignored on the way back in.
-fn thinking_signature(request_id: u64) -> String {
-    format!("llmcuda-unverified-{request_id}")
+fn thinking_signature(key: &str) -> String {
+    format!("llmcuda-unverified-{key}")
 }
 
 /// The id a served `tool_use` block carries.
-fn tool_use_id(request_id: u64, index: usize) -> String {
-    format!("toolu_{request_id}_{index}")
+fn tool_use_id(key: &str, index: usize) -> String {
+    format!("toolu_{key}_{index}")
 }
 
 /// The events that close whatever content block is open, if any.
@@ -271,7 +87,7 @@ fn tool_use_id(request_id: u64, index: usize) -> String {
 /// One function rather than a copy at each of the three places a block
 /// closes, so the tool-call path — a thinking block closed by a tool call,
 /// which is every reasoning turn that calls a tool — signs like the others.
-fn close_block(open: Option<&str>, index: usize, request_id: u64) -> Vec<Value> {
+fn close_block(open: Option<&str>, index: usize, key: &str) -> Vec<Value> {
     let Some(kind) = open else {
         return Vec::new();
     };
@@ -282,7 +98,7 @@ fn close_block(open: Option<&str>, index: usize, request_id: u64) -> Vec<Value> 
             "index": index,
             "delta": {
                 "type": "signature_delta",
-                "signature": thinking_signature(request_id),
+                "signature": thinking_signature(key),
             },
         }));
     }
@@ -290,10 +106,35 @@ fn close_block(open: Option<&str>, index: usize, request_id: u64) -> Vec<Value> 
     events
 }
 
-fn stop_sequence(finish: &Finish) -> serde_json::Value {
+/// [`stop_reason`], where the end of the slot's context is told from the
+/// caller's own limit: a conversation has to be shortened for the one, and
+/// only continued for the other.
+fn stop_reason_of(generation: &Generation) -> &'static str {
+    if generation.context_ended() {
+        return "model_context_window_exceeded";
+    }
+    stop_reason(&generation.finish(), generation.tool_call_count())
+}
+
+/// The tokens read and written so far.
+///
+/// `input_tokens` is what had to be computed, as in Anthropic's API: the
+/// whole prompt is the sum of the two. What was written to the cache is not
+/// known here and not reported.
+fn usage(generation: &Generation) -> Value {
+    let cached = generation.cached_tokens();
+    json!({
+        "input_tokens": generation.prompt_tokens() - cached,
+        "cache_read_input_tokens": cached,
+        "output_tokens": generation.completion_tokens(),
+        "output_tokens_details": { "thinking_tokens": generation.reasoning_tokens() },
+    })
+}
+
+fn stop_sequence(finish: &Finish) -> Value {
     match finish {
         Finish::StopSequence(sequence) => json!(sequence),
-        _ => serde_json::Value::Null,
+        _ => Value::Null,
     }
 }
 
@@ -304,14 +145,9 @@ fn start(state: &AppState, request: &MessagesRequest) -> Result<Generation, ApiE
         .max_tokens
         .ok_or_else(|| ApiError::bad_request(DIALECT, "max_tokens: field required"))?;
     let thinking = request.thinking_enabled(state.default_reasoning);
-    let mut conversation = request.conversation()?;
-    if request.tools_offered()? {
-        let offered = request.tool_definitions()?;
-        warn_unsupported(&offered);
-        conversation.tools = offered.definitions;
-    }
+    let conversation = request.with_tools()?;
     let (tool_parser, constraint) = state.tool_calls(&conversation.tools, thinking);
-    let prompt = state.render(&conversation, thinking, DIALECT)?;
+    let prompt = state.render_at(&conversation, thinking, request.effort(), DIALECT)?;
     let prompt = state
         .prompts
         .encode(&prompt)
@@ -329,6 +165,7 @@ fn start(state: &AppState, request: &MessagesRequest) -> Result<Generation, ApiE
         stop: request
             .stop_sequences
             .iter()
+            .flatten()
             .filter(|sequence| !sequence.is_empty())
             .cloned()
             .collect(),
@@ -337,6 +174,8 @@ fn start(state: &AppState, request: &MessagesRequest) -> Result<Generation, ApiE
         sampling: request.sampling(state)?,
         tool_parser,
         constraint,
+        single_call: request.single_call(),
+        raw: false,
     };
     Generation::start(state, spec, DIALECT)
 }
@@ -346,26 +185,25 @@ pub(crate) async fn messages(
     body: Bytes,
 ) -> Result<Response, ApiError> {
     let request: MessagesRequest = parse_body(&body, DIALECT)?;
+    request.check()?;
     let mut generation = start(&state, &request)?;
-    let id = format!("msg_{}", generation.request_id());
+    let id = format!("msg_{}", generation.key());
     let model = state.model_name(request.model.clone());
 
-    if !request.stream {
+    if request.stream != Some(true) {
         let collected = generation.collect().await?;
         let finish = generation.finish();
-        let content = content_blocks(&collected, generation.request_id());
+        let content = content_blocks(&collected, generation.key());
         return Ok(axum::Json(json!({
             "id": id,
             "type": "message",
             "role": "assistant",
             "model": model,
             "content": content,
-            "stop_reason": stop_reason(&finish, generation.tool_call_count()),
+            "stop_reason": stop_reason_of(&generation),
             "stop_sequence": stop_sequence(&finish),
-            "usage": {
-                "input_tokens": generation.prompt_tokens(),
-                "output_tokens": generation.completion_tokens(),
-            },
+            "stop_details": Value::Null,
+            "usage": usage(&generation),
         }))
         .into_response());
     }
@@ -379,15 +217,19 @@ pub(crate) async fn messages(
                 "role": "assistant",
                 "model": model,
                 "content": [],
-                "stop_reason": serde_json::Value::Null,
-                "stop_sequence": serde_json::Value::Null,
-                "usage": { "input_tokens": generation.prompt_tokens(), "output_tokens": 0 },
+                "stop_reason": Value::Null,
+                "stop_sequence": Value::Null,
+                "stop_details": Value::Null,
+                // What was reused is the router's estimate here; the
+                // `message_delta` has what came of it.
+                "usage": usage(&generation),
             },
         })));
 
         // Content blocks open on their first delta, so a response with no
         // reasoning never emits an empty thinking block.
-        let request_id = generation.request_id();
+        let key = generation.key().to_owned();
+        let key = key.as_str();
         let mut index = 0usize;
         let mut open: Option<&'static str> = None;
         let mut emitted_calls = 0usize;
@@ -405,7 +247,7 @@ pub(crate) async fn messages(
                 // streams as one self-contained tool_use block: start, one
                 // input_json_delta with the whole input, stop.
                 if open.is_some() {
-                    for event in close_block(open.take(), index, request_id) {
+                    for event in close_block(open.take(), index, key) {
                         yield Ok(sse_named(
                             event["type"].as_str().expect("close_block sets `type`"),
                             &event,
@@ -418,7 +260,7 @@ pub(crate) async fn messages(
                     "index": index,
                     "content_block": {
                         "type": "tool_use",
-                        "id": tool_use_id(request_id, emitted_calls),
+                        "id": tool_use_id(key, emitted_calls),
                         "name": call.name,
                         "input": {},
                     },
@@ -442,7 +284,7 @@ pub(crate) async fn messages(
             };
             if open != Some(kind) {
                 if open.is_some() {
-                    for event in close_block(open.take(), index, request_id) {
+                    for event in close_block(open.take(), index, key) {
                         yield Ok(sse_named(
                             event["type"].as_str().expect("close_block sets `type`"),
                             &event,
@@ -477,7 +319,7 @@ pub(crate) async fn messages(
             })));
             open = Some("text");
         }
-        for event in close_block(open.take(), index, request_id) {
+        for event in close_block(open.take(), index, key) {
             yield Ok(sse_named(
                 event["type"].as_str().expect("close_block sets `type`"),
                 &event,
@@ -488,15 +330,20 @@ pub(crate) async fn messages(
         yield Ok(sse_named("message_delta", &json!({
             "type": "message_delta",
             "delta": {
-                "stop_reason": stop_reason(&finish, generation.tool_call_count()),
+                "stop_reason": stop_reason_of(&generation),
                 "stop_sequence": stop_sequence(&finish),
+                "stop_details": Value::Null,
             },
-            "usage": { "output_tokens": generation.completion_tokens() },
+            // Cumulative, and whole: some clients read a stream's usage from
+            // this event alone.
+            "usage": usage(&generation),
         })));
         yield Ok(sse_named("message_stop", &json!({ "type": "message_stop" })));
     };
     Ok(Sse::new(stream)
-        .keep_alive(KeepAlive::default().event(Event::default().event("ping").data("{}")))
+        .keep_alive(
+            KeepAlive::default().event(Event::default().event("ping").data(r#"{"type":"ping"}"#)),
+        )
         .into_response())
 }
 
@@ -512,15 +359,12 @@ pub(crate) async fn count_tokens(
     body: Bytes,
 ) -> Result<axum::Json<TokenCount>, ApiError> {
     let request: MessagesRequest = parse_body(&body, DIALECT)?;
-    let mut conversation = request.conversation()?;
-    if request.tools_offered()? {
-        let offered = request.tool_definitions()?;
-        warn_unsupported(&offered);
-        conversation.tools = offered.definitions;
-    }
-    let prompt = state.render(
+    request.check()?;
+    let conversation = request.with_tools()?;
+    let prompt = state.render_at(
         &conversation,
         request.thinking_enabled(state.default_reasoning),
+        request.effort(),
         DIALECT,
     )?;
     let prompt = state

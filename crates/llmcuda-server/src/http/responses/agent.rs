@@ -1,7 +1,9 @@
 //! Responses that call the server's own MCP tools.
 
 use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 
+use axum::http::StatusCode;
 use axum::response::sse::{KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
@@ -9,10 +11,11 @@ use serde_json::{Value, json};
 use super::super::chat::{Content, Conversation, Turn};
 use super::super::error::ApiError;
 use super::super::generate::{Finish, Generation, GenerationSpec, resolve_sampling};
+use super::super::options::Offer;
 use super::super::tools::OfferedTools;
-use super::super::{AppState, sse_named, unix_now};
+use super::super::{AppState, unix_now};
 use super::request::{DIALECT, ResponsesRequest};
-use super::respond::Envelope;
+use super::respond::{Envelope, Sequence, settings, usage};
 
 /// The model adapter admits one inference request per loop turn. `generation`
 /// is fully consumed and dropped before the loop begins external tool work.
@@ -21,7 +24,23 @@ struct McpModel {
     pub(super) conversation: Conversation,
     applied: usize,
     pub(super) thinking: bool,
+    effort: Option<String>,
+    /// At most one tool call a turn.
+    single_call: bool,
+    /// Why a turn was not generated. The loop carries no more of it than
+    /// its text, and the caller is told whose error it was.
+    failure: Failure,
     pub(super) sampling: llmcuda_engine::SamplingParams,
+}
+
+type Failure = Arc<Mutex<Option<ApiError>>>;
+
+impl McpModel {
+    fn failed(&self, error: ApiError) -> String {
+        let text = error.payload().to_string();
+        *self.failure.lock().expect("no holder panics") = Some(error);
+        text
+    }
 }
 
 impl llmcuda_server::agent::Model for McpModel {
@@ -44,8 +63,13 @@ impl llmcuda_server::agent::Model for McpModel {
         self.applied = history.len();
         let prompt = self
             .state
-            .render(&self.conversation, self.thinking, DIALECT)
-            .map_err(|e| e.payload().to_string())?;
+            .render_at(
+                &self.conversation,
+                self.thinking,
+                self.effort.as_deref(),
+                DIALECT,
+            )
+            .map_err(|e| self.failed(e))?;
         let prompt = self
             .state
             .prompts
@@ -57,7 +81,7 @@ impl llmcuda_server::agent::Model for McpModel {
             prompt,
             &self.conversation.images,
         )
-        .map_err(|e| e.payload().to_string())?;
+        .map_err(|e| self.failed(e))?;
         let (tool_parser, constraint) = self
             .state
             .tool_calls(&self.conversation.tools, self.thinking);
@@ -73,19 +97,20 @@ impl llmcuda_server::agent::Model for McpModel {
                 sampling: self.sampling,
                 tool_parser,
                 constraint,
+                single_call: self.single_call,
+                raw: false,
             },
             DIALECT,
         )
-        .map_err(|e| e.payload().to_string())?;
-        let collected = generation
-            .collect()
-            .await
-            .map_err(|e| e.payload().to_string())?;
+        .map_err(|e| self.failed(e))?;
+        let collected = generation.collect().await.map_err(|e| self.failed(e))?;
         Ok(llmcuda_server::agent::ModelTurn {
             reasoning: collected.reasoning,
             text: collected.text,
             calls: collected.tool_calls,
             input_tokens: generation.prompt_tokens(),
+            cached_tokens: generation.cached_tokens(),
+            reasoning_tokens: generation.reasoning_tokens(),
             output_tokens: generation.completion_tokens() as u32,
             complete: generation.finish() == Finish::EndOfTurn,
         })
@@ -118,10 +143,17 @@ pub(super) fn agent_object(
         }
         if iteration + 1 == result.steps.len() {
             if !step.turn.reasoning.is_empty() {
-                output.push(envelope.reasoning_item(&step.turn.reasoning));
+                output.push(envelope.reasoning_item(
+                    output.len(),
+                    &step.turn.reasoning,
+                    "completed",
+                ));
             }
             if !step.turn.text.is_empty() || step.turn.calls.is_empty() {
-                output.push(envelope.message_item(&step.turn.text));
+                // A turn that was cut off says so in what it was writing.
+                let cut = !step.turn.complete && step.turn.calls.is_empty();
+                let status = if cut { "incomplete" } else { "completed" };
+                output.push(envelope.message_item(output.len(), &step.turn.text, status));
             }
             // Calls left at a limit are reported but were not executed.
             for (index, call) in step.turn.calls.iter().enumerate().skip(step.results.len()) {
@@ -134,9 +166,21 @@ pub(super) fn agent_object(
         }
     }
     let completed = result.stop_reason == "end_turn";
-    let mut object = envelope.object(if completed { "completed" } else { "incomplete" },
-        if completed { Value::Null } else { json!({"reason":result.stop_reason}) }, output,
-        json!({"input_tokens":result.input_tokens, "output_tokens":result.output_tokens, "total_tokens":result.input_tokens + result.output_tokens as usize}));
+    let mut object = envelope.object(
+        if completed { "completed" } else { "incomplete" },
+        if completed {
+            Value::Null
+        } else {
+            json!({"reason":result.stop_reason})
+        },
+        output,
+        usage(
+            result.input_tokens,
+            result.cached_tokens,
+            result.output_tokens as usize,
+            result.reasoning_tokens,
+        ),
+    );
     // Append this entire history to the next `input`, not output as well.
     object["mcp_history"] = json!(history);
     object["mcp_stop_reason"] = json!(result.stop_reason);
@@ -149,7 +193,7 @@ pub(super) async fn create_agent(
 ) -> Result<Response, ApiError> {
     let registry = super::super::mcp::registry(&state)?;
     let options = request.mcp.as_ref().expect("MCP request");
-    if !request.tools_offered()?
+    if request.offer()? != Offer::All
         || request
             .tools
             .as_ref()
@@ -193,8 +237,14 @@ pub(super) async fn create_agent(
     conversation.tools = OfferedTools::from_responses(&definitions)
         .map_err(|e| ApiError::bad_request(DIALECT, e))?
         .definitions;
+    let (thinking, effort) = request.reasoning(state.default_reasoning);
+    let parallel = request.parallel_tool_calls.unwrap_or(true);
+    let settings = settings(&state, &request);
     let mut model = McpModel {
-        thinking: request.thinking_enabled(state.default_reasoning),
+        thinking,
+        effort,
+        single_call: !parallel,
+        failure: Failure::default(),
         sampling: resolve_sampling(
             DIALECT,
             state.sampling_defaults,
@@ -209,25 +259,27 @@ pub(super) async fn create_agent(
         applied: 0,
     };
     let envelope = Envelope {
-        id: format!(
-            "resp_{}",
-            state
-                .next_id
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ),
+        key: state.new_key(),
         created: unix_now(),
         model: state.model_name(request.model),
         tools: json!(definitions),
         tool_choice: json!("auto"),
-        parallel_tool_calls: false,
+        parallel_tool_calls: parallel,
         namespaces: HashSet::new(),
+        settings,
     };
     let cancel = session.cancellation();
-    if !request.stream {
+    // The engine's reason where it has one, and else a tool's or the loop's.
+    let failure = Arc::clone(&model.failure);
+    let failed = move |error: String| {
+        let told = failure.lock().expect("no holder panics").take();
+        told.unwrap_or_else(|| ApiError::new(StatusCode::BAD_GATEWAY, DIALECT, error))
+    };
+    if request.stream != Some(true) {
         let _lease = lease;
         let result = llmcuda_server::agent::run(&mut model, &session, limits, &cancel, None)
             .await
-            .map_err(|e| ApiError::new(axum::http::StatusCode::BAD_GATEWAY, DIALECT, e))?;
+            .map_err(failed)?;
         return Ok(axum::Json(agent_object(&envelope, &result)).into_response());
     }
     let stream = async_stream::stream! {
@@ -235,15 +287,17 @@ pub(super) async fn create_agent(
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
         let work = llmcuda_server::agent::run(&mut model, &session, limits, &cancel, Some(tx));
         tokio::pin!(work);
-        let mut sequence = 0u64;
-        yield Ok::<_, std::convert::Infallible>(sse_named("response.created", &json!({"type":"response.created", "sequence_number":sequence, "response":envelope.object("in_progress", Value::Null, vec![], Value::Null)})));
+        let mut sequence = Sequence::default();
+        let response = envelope.object("in_progress", Value::Null, vec![], Value::Null);
+        yield Ok::<_, std::convert::Infallible>(
+            sequence.event(json!({ "type": "response.created", "response": response })),
+        );
         let result = loop {
             tokio::select! {
                 biased;
                 event = rx.recv() => {
                     if let Some(event) = event {
-                        sequence += 1;
-                        yield Ok(sse_named("response.mcp_event", &json!({"type":"response.mcp_event", "sequence_number":sequence, "event":event})));
+                        yield Ok(sequence.event(json!({ "type": "response.mcp_event", "event": event })));
                     } else { break work.await; }
                 }
                 result = &mut work => break result,
@@ -252,16 +306,19 @@ pub(super) async fn create_agent(
         // A send can enqueue the final turn during the same poll in which
         // `work` completes. Drain it before emitting the terminal event.
         while let Ok(event) = rx.try_recv() {
-            sequence += 1;
-            yield Ok(sse_named("response.mcp_event", &json!({"type":"response.mcp_event", "sequence_number":sequence, "event":event})));
+            yield Ok(sequence.event(json!({ "type": "response.mcp_event", "event": event })));
         }
-        sequence += 1;
         match result {
             Ok(result) => {
                 let name = if result.stop_reason == "end_turn" { "response.completed" } else { "response.incomplete" };
-                yield Ok(sse_named(name, &json!({"type":name, "sequence_number":sequence, "response":agent_object(&envelope, &result)})));
+                let response = agent_object(&envelope, &result);
+                yield Ok(sequence.event(json!({ "type": name, "response": response })));
             }
-            Err(error) => yield Ok(sse_named("error", &json!({"type":"error", "sequence_number":sequence, "error":{"message":error}}))),
+            Err(error) => {
+                for event in envelope.failure(&failed(error), Vec::new()) {
+                    yield Ok(sequence.event(event));
+                }
+            }
         }
     };
     Ok(Sse::new(stream)

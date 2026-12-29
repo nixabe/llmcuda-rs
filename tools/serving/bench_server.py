@@ -49,7 +49,8 @@ def stream_one(salt, k, words, results, lock, t0_all):
                     if line[6:9] == "[DO":
                         break
                     continue
-                d = json.loads(line[6:]).get("choices", [{}])[0].get("delta", {})
+                d = json.loads(line[6:]).get("choices") or [{}]
+                d = d[0].get("delta", {})
                 if d.get("content") or d.get("reasoning_content"):
                     now = time.perf_counter()
                     if ttft is None:

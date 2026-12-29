@@ -5,7 +5,9 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use axum::http::StatusCode;
-use llmcuda_engine::{Engine, SamplingParams};
+#[cfg(test)]
+use llmcuda_engine::EngineExecutionError;
+use llmcuda_engine::SamplingParams;
 use llmcuda_sched::request::{NewRequest, RequestId};
 use tokio::sync::mpsc;
 use tracing::debug;
@@ -14,6 +16,7 @@ use super::super::AppState;
 use super::super::error::{ApiError, Dialect};
 use super::super::markup::{BlockMarkup, HeaderMarkup, ReasoningEnd};
 use super::super::tools::{ParsedToolCall, ToolCallParser, ToolEvent, parse_atem_call};
+use super::admission::{RequestGuard, not_placed};
 use super::events::{
     BlockState, Chunk, ClientEvent, Collected, EngineFinish, Finish, parse_block_call,
 };
@@ -44,52 +47,16 @@ pub(crate) struct GenerationSpec {
     /// `Some` keeps generation inside the tool-call grammar once the model
     /// starts one. Paired with `tool_parser`: the same tools decide both.
     pub(crate) constraint: Option<Box<llmcuda_grammar::ToolConstraint>>,
-}
-
-/// Cancels its request unless generation reached a terminal state first.
-///
-/// This is what makes a dropped HTTP connection release engine capacity: the
-/// stream body owns the [`Generation`], which owns this.
-pub(super) struct RequestGuard {
-    id: RequestId,
-    engine: Arc<Engine>,
-    armed: bool,
-}
-
-impl RequestGuard {
-    pub(super) fn new(id: RequestId, engine: Arc<Engine>) -> Self {
-        Self {
-            id,
-            engine,
-            armed: true,
-        }
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-
-    /// Release the request now rather than at drop, for a stop sequence that
-    /// ends the response while the engine would happily keep going.
-    fn cancel_now(&mut self) {
-        if self.armed {
-            self.engine.cancel(self.id);
-            self.armed = false;
-        }
-    }
-}
-
-impl Drop for RequestGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            self.engine.cancel(self.id);
-        }
-    }
+    /// The caller takes one tool call a turn at most: the reply ends with
+    /// its first.
+    pub(crate) single_call: bool,
+    /// A raw completion: the model's output as it is, whatever markup its
+    /// chat replies are framed in.
+    pub(crate) raw: bool,
 }
 
 /// One in-flight response.
 pub(crate) struct Generation {
-    id: RequestId,
     guard: RequestGuard,
     receiver: mpsc::UnboundedReceiver<ClientEvent>,
     detokenizer: Detokenizer,
@@ -127,7 +94,16 @@ pub(crate) struct Generation {
     /// something other than whitespace.
     trim_span_start: bool,
     prompt_tokens: usize,
+    /// Prompt tokens that did not have to be computed.
+    cached_tokens: usize,
     completion_tokens: usize,
+    /// Those of them inside the reasoning span.
+    reasoning_tokens: usize,
+    /// Whether the slot has room for fewer tokens than were asked for.
+    capped: bool,
+    single_call: bool,
+    /// What this request's ids are made of.
+    key: String,
     pub(super) finish: Option<Finish>,
     drained: bool,
     /// `Some` scans answer text for `<tool_call>` blocks; taken (and flushed)
@@ -159,9 +135,12 @@ impl Generation {
         // block router reads; the text scanner and the grammar built for
         // `<tool_call>` markup have nothing to find in its output.
         let mut spec = spec;
+        let block_markup = state.block_markup.filter(|_| !spec.raw);
+        let header_markup = state.header_markup.filter(|_| !spec.raw);
+        let span_markup = state.span_markup.filter(|_| !spec.raw);
         // A header model writes a tool call as a message to the tool, which
         // the header router reads, typing values by the offered schemas.
-        let header_schemas = match (state.header_markup, spec.tool_parser.take()) {
+        let header_schemas = match (header_markup, spec.tool_parser.take()) {
             (Some(_), Some(parser)) => {
                 spec.constraint = None;
                 Some(parser.schemas().clone())
@@ -173,12 +152,12 @@ impl Generation {
         };
         // Single tokens set such a model's calls off, and the grammar holds
         // what is between them.
-        let spans = state.span_markup.map(|markup| {
+        let spans = span_markup.map(|markup| {
             let parser = spec.tool_parser.take();
             Spans::new(markup, parser.map(|parser| parser.schemas().clone()))
         });
         let block_tools = header_schemas.is_some()
-            || match state.block_markup {
+            || match block_markup {
                 Some(blocks) if spec.tool_parser.is_some() => {
                     if blocks.invoke.is_none() {
                         return Err(ApiError::bad_request(
@@ -241,7 +220,8 @@ impl Generation {
         #[cfg(test)]
         let placement = {
             let _: (Vec<i32>, _) = (tokens, (spec.images, spec.sampling, spec.constraint));
-            state.engine.place(request, &[])
+            let placed = state.engine.place(request, &[]);
+            placed.map_err(EngineExecutionError::from)
         };
         // Cleared once the submission is through, not once a lock is held:
         // `place_tokens` takes each worker's lock in turn to score it and
@@ -255,7 +235,7 @@ impl Generation {
                     .lock()
                     .expect("client map poisoned")
                     .remove(&id);
-                return Err(ApiError::unavailable(dialect, failure.to_string()));
+                return Err(not_placed(dialect, &failure));
             }
         };
         // How much of this prompt the shared prefix cache already held is the
@@ -270,8 +250,7 @@ impl Generation {
         );
 
         Ok(Self {
-            id,
-            guard: RequestGuard::new(id, Arc::clone(&state.engine)),
+            guard: RequestGuard::new(id, Arc::clone(&state.engine), Arc::clone(&state.clients)),
             receiver,
             detokenizer: Detokenizer::new(
                 Arc::clone(&state.tokenizer),
@@ -282,29 +261,34 @@ impl Generation {
             pending: String::new(),
             think_close: state.think_close_token,
             reasoning_end: Arc::clone(&state.reasoning_end),
-            blocks: state.block_markup,
-            headers: state.header_markup,
+            blocks: block_markup,
+            headers: header_markup,
             spans,
             header_schemas,
             block_tools,
             // A header model's reply begins inside its first header: the
             // prompt ends `<|start|>assistant`.
-            block: if state.header_markup.is_some() {
+            block: if header_markup.is_some() {
                 BlockState::Header(String::new())
             } else {
                 BlockState::Content
             },
             // A block- or header-framed reply says which span it is in;
             // nothing is open until it does.
-            reasoning_open: state.block_markup.is_none()
-                && state.header_markup.is_none()
-                && state.span_markup.is_none()
+            reasoning_open: block_markup.is_none()
+                && header_markup.is_none()
+                && span_markup.is_none()
                 && spec.thinking
                 && state.think_close_token.is_some(),
             trim_spans,
             trim_span_start: trim_spans,
             prompt_tokens: spec.prompt.len(),
+            cached_tokens: (placement.reusable_prefix_tokens as usize).min(spec.prompt.len()),
             completion_tokens: 0,
+            reasoning_tokens: 0,
+            capped: placement.output_ceiling < spec.max_tokens,
+            single_call: spec.single_call,
+            key: state.key(id.0),
             finish: None,
             drained: false,
             tool_parser: spec.tool_parser,
@@ -313,12 +297,31 @@ impl Generation {
         })
     }
 
-    pub(crate) fn request_id(&self) -> u64 {
-        self.id.0
+    /// What this request's ids are made of: `call_{key}_0`.
+    pub(crate) fn key(&self) -> &str {
+        &self.key
     }
 
     pub(crate) fn prompt_tokens(&self) -> usize {
         self.prompt_tokens
+    }
+
+    /// Prompt tokens that were computed for an earlier request: what the
+    /// router expected until the request runs, and what came of it after.
+    pub(crate) fn cached_tokens(&self) -> usize {
+        self.cached_tokens
+    }
+
+    /// Completion tokens inside the reasoning span, its closing tag not
+    /// among them.
+    pub(crate) fn reasoning_tokens(&self) -> usize {
+        self.reasoning_tokens
+    }
+
+    /// Whether the reply was cut off by the end of its slot's context and
+    /// not by the caller's limit.
+    pub(crate) fn context_ended(&self) -> bool {
+        self.capped && self.finish() == Finish::Length
     }
 
     pub(crate) fn completion_tokens(&self) -> usize {
@@ -369,6 +372,19 @@ impl Generation {
     /// [`Chunk::ToolCall`], and text that could still become one is held
     /// back until it is decided.
     pub(crate) async fn next(&mut self) -> Result<Option<Chunk>, ApiError> {
+        let chunk = self.advance().await?;
+        if self.single_call && matches!(chunk, Some(Chunk::ToolCall(_))) {
+            self.guard.cancel_now();
+            self.drained = true;
+            self.finish = Some(Finish::EndOfTurn);
+            self.tool_parser = None;
+            self.queued.clear();
+            self.tool_calls = 1;
+        }
+        Ok(chunk)
+    }
+
+    async fn advance(&mut self) -> Result<Option<Chunk>, ApiError> {
         loop {
             if let Some(chunk) = self.queued.pop_front() {
                 return Ok(Some(chunk));
@@ -418,6 +434,10 @@ impl Generation {
             let event = self.receiver.recv().await;
             let token = match event {
                 Some(ClientEvent::Token(token)) => token,
+                Some(ClientEvent::Begun(reused)) => {
+                    self.cached_tokens = (reused as usize).min(self.prompt_tokens);
+                    continue;
+                }
                 Some(ClientEvent::Done(reason)) => {
                     self.guard.disarm();
                     self.drained = true;
@@ -454,7 +474,7 @@ impl Generation {
                 }
                 Some(ClientEvent::Refused(message)) => {
                     self.drained = true;
-                    return Err(ApiError::bad_request(self.dialect, message));
+                    return Err(ApiError::too_long(self.dialect, message));
                 }
                 Some(ClientEvent::Decision(_)) => {
                     self.drained = true;
@@ -639,6 +659,9 @@ impl Generation {
                 continue;
             }
 
+            if self.reasoning_open {
+                self.reasoning_tokens += 1;
+            }
             // The engine carries token ids as `i32`; every one of them is a
             // vocabulary index, so the cast is exact.
             let delta = self.detokenizer.push(token as u32);
@@ -651,6 +674,7 @@ impl Generation {
                 if let Some((pos, close_len)) =
                     ReasoningEnd::find(&self.reasoning_end.close, &self.pending)
                 {
+                    self.reasoning_tokens -= 1;
                     let before: String = self.pending[..pos].to_owned();
                     let rest = &self.pending[pos + close_len..];
                     let after = rest.strip_prefix('\n').unwrap_or(rest).to_owned();
@@ -665,6 +689,7 @@ impl Generation {
                 }
                 if let Some((pos, _)) = ReasoningEnd::find(&self.reasoning_end.call, &self.pending)
                 {
+                    self.reasoning_tokens -= 1;
                     let before: String = self.pending[..pos].to_owned();
                     let rest = self.pending[pos..].to_owned();
                     self.pending = rest;

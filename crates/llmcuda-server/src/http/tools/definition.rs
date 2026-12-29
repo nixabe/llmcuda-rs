@@ -36,7 +36,7 @@ pub(crate) struct ToolDefinition {
 /// working request down with it.
 pub(crate) struct OfferedTools {
     pub(crate) definitions: Vec<ToolDefinition>,
-    /// Distinct tool types dropped, in the order first seen.
+    /// Distinct kinds of tool dropped, in the order first seen.
     pub(crate) unsupported: Vec<String>,
 }
 
@@ -60,7 +60,25 @@ impl OfferedTools {
         };
         for value in values {
             match Self::kind_of(value) {
-                "function" | "namespace" => {
+                "namespace" => {
+                    let mut group = value.clone();
+                    // A `custom` tool takes free text and is answered as a
+                    // `custom_tool_call`: served as a function it would come
+                    // back as something its caller did not offer.
+                    if let Some(Value::Array(members)) = group.get_mut("tools") {
+                        members.retain(|member| {
+                            let custom = Self::kind_of(member) == "custom";
+                            if custom {
+                                offered.drop_kind("custom");
+                            }
+                            !custom
+                        });
+                    }
+                    offered
+                        .definitions
+                        .extend(ToolDefinition::from_responses_entry(&group)?);
+                }
+                "function" => {
                     offered
                         .definitions
                         .extend(ToolDefinition::from_responses_entry(value)?);
@@ -84,6 +102,11 @@ impl OfferedTools {
                         .definitions
                         .push(ToolDefinition::from_openai(value)?);
                 }
+                "" if value.get("function").or(value.get("name")).is_some() => {
+                    offered
+                        .definitions
+                        .push(ToolDefinition::from_openai(value)?);
+                }
                 kind => offered.drop_kind(kind),
             }
         }
@@ -91,9 +114,11 @@ impl OfferedTools {
     }
 
     /// Anthropic: client tools include `custom` / untyped tools carrying
-    /// `input_schema` or `parameters`, as well as client-side tools like
-    /// `bash_*`, `text_editor_*`, and `computer_*` used by Claude Code.
-    /// Hosted server tools like `web_search_*` are dropped.
+    /// `input_schema` or `parameters`, as well as the client-side tools
+    /// `bash_*` and `text_editor_*`, whose schemas are known here. Hosted
+    /// server tools like `web_search_*` are dropped, and so is `computer_*`:
+    /// the caller runs it, but its schema is one the provider's model was
+    /// trained on and no request says.
     pub(crate) fn from_anthropic(values: &[Value]) -> Result<Self, String> {
         let mut offered = Self {
             definitions: Vec::new(),
@@ -119,7 +144,6 @@ impl OfferedTools {
             || kind == "function"
             || kind.starts_with("bash")
             || kind.starts_with("text_editor")
-            || kind.starts_with("computer")
             || value.get("input_schema").is_some()
             || value.get("parameters").is_some()
             || value.get("function").is_some()
@@ -140,6 +164,9 @@ impl ToolDefinition {
                 "tool name `{name}` cannot be rendered into the prompt's `<function=...>` markup"
             ));
         }
+        // `null` is how some clients say there is none.
+        let description = description.filter(|value| !value.is_null());
+        let parameters = parameters.filter(|value| !value.is_null());
         let mut function = Map::new();
         function.insert("name".to_owned(), json!(name));
         // common/chat.cpp, common_chat_tools_parse_oaicompat and
@@ -216,6 +243,11 @@ impl ToolDefinition {
                 })),
             )
         } else if kind.starts_with("text_editor") || name == "str_replace_editor" {
+            let mut commands = vec!["view", "create", "str_replace", "insert"];
+            // The versions named `str_replace_based_edit_tool` have none.
+            if name != "str_replace_based_edit_tool" {
+                commands.push("undo_edit");
+            }
             (
                 Some(json!(
                     "Custom text editor tool for viewing, creating and editing files."
@@ -225,7 +257,7 @@ impl ToolDefinition {
                     "properties": {
                         "command": {
                             "type": "string",
-                            "enum": ["view", "create", "str_replace", "insert", "undo_edit"],
+                            "enum": commands,
                             "description": "The command to run."
                         },
                         "path": {

@@ -98,7 +98,7 @@ pub(crate) async fn decide(
                 .lock()
                 .expect("client map poisoned")
                 .remove(&id);
-            return Err(ApiError::unavailable(DIALECT, failure.to_string()));
+            return Err(super::generate::not_placed(DIALECT, &failure));
         }
     };
     debug!(request = id.0, worker = %placement.worker, prompt_tokens, "decision admitted");
@@ -110,6 +110,7 @@ pub(crate) async fn decide(
     let mut scores = None;
     loop {
         match receiver.recv().await {
+            Some(ClientEvent::Begun(_)) => {}
             Some(ClientEvent::Decision(s)) => scores = Some(s),
             Some(ClientEvent::Done(_)) => {
                 guard.armed = false;
@@ -119,7 +120,7 @@ pub(crate) async fn decide(
             }
             Some(ClientEvent::Error(message)) => return Err(ApiError::internal(DIALECT, message)),
             Some(ClientEvent::Refused(message)) => {
-                return Err(ApiError::bad_request(DIALECT, message));
+                return Err(ApiError::too_long(DIALECT, message));
             }
             Some(ClientEvent::Token(_)) => {
                 return Err(ApiError::internal(

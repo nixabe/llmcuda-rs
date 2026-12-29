@@ -1,4 +1,6 @@
 use super::*;
+use crate::http::chat::Turn;
+use crate::http::options::Offer;
 use crate::http::tools::ParsedToolCall;
 use crate::http::vision::IMAGE_MARKER;
 
@@ -25,7 +27,7 @@ fn a_reply_cut_off_mid_thought_carries_no_empty_text_block() {
     // block plus `{"type":"text","text":""}`. A client that replays that
     // assistant turn is sending an empty text block back, which the API
     // rejects — so the harness breaks on its *next* request, not this one.
-    let blocks = content_blocks(&collected("still thinking", "", vec![]), 7);
+    let blocks = content_blocks(&collected("still thinking", "", vec![]), "7");
     assert_eq!(
         blocks.len(),
         1,
@@ -38,7 +40,7 @@ fn a_reply_cut_off_mid_thought_carries_no_empty_text_block() {
 fn a_thinking_block_is_signed_and_the_signature_is_never_empty() {
     // The spec requires a non-empty signature and clients replay the
     // block unmodified; a validating one rejects "".
-    let blocks = content_blocks(&collected("thought", "answer", vec![]), 7);
+    let blocks = content_blocks(&collected("thought", "answer", vec![]), "7");
     let signature = blocks[0]["signature"]
         .as_str()
         .expect("signature is a string");
@@ -50,7 +52,7 @@ fn a_thinking_block_is_signed_and_the_signature_is_never_empty() {
 
 #[test]
 fn tool_calls_follow_the_text_and_do_not_drag_an_empty_block_with_them() {
-    let blocks = content_blocks(&collected("", "", vec![call("get_weather")]), 7);
+    let blocks = content_blocks(&collected("", "", vec![call("get_weather")]), "7");
     assert_eq!(blocks.len(), 1);
     assert_eq!(blocks[0]["type"], "tool_use");
     assert_eq!(blocks[0]["name"], "get_weather");
@@ -61,7 +63,7 @@ fn tool_calls_follow_the_text_and_do_not_drag_an_empty_block_with_them() {
 fn a_reply_with_nothing_in_it_still_has_one_block() {
     // `content: []` breaks clients that index the first block, so the
     // degenerate case keeps one.
-    let blocks = content_blocks(&collected("", "", vec![]), 7);
+    let blocks = content_blocks(&collected("", "", vec![]), "7");
     assert_eq!(blocks.len(), 1);
     assert_eq!(blocks[0]["type"], "text");
 }
@@ -157,7 +159,7 @@ fn generated_tool_use_round_trips_through_sandbox_and_replay() {
         name: "run".to_owned(),
         arguments: json!({"command":"echo ok"}).as_object().unwrap().clone(),
     };
-    let blocks = content_blocks(&collected("", "", vec![call.clone()]), 7);
+    let blocks = content_blocks(&collected("", "", vec![call.clone()]), "7");
     let invocation = ToolInvocation::parse(&blocks[0], ToolDialect::Anthropic).unwrap();
     assert_eq!(invocation.call, call);
     let result = invocation.result(json!("ok\n"));
@@ -201,9 +203,9 @@ fn forcing_a_tool_is_refused_but_auto_and_none_are_honoured() {
     let auto = request(r#"{"max_tokens":1,"messages":[],"tool_choice":{"type":"auto"}}"#);
     let none = request(r#"{"max_tokens":1,"messages":[],"tool_choice":{"type":"none"}}"#);
     let any = request(r#"{"max_tokens":1,"messages":[],"tool_choice":{"type":"any"}}"#);
-    assert!(auto.tools_offered().expect("auto offers"));
-    assert!(!none.tools_offered().expect("none withholds"));
-    assert!(any.tools_offered().is_err());
+    assert_eq!(auto.offer().expect("auto offers"), Offer::All);
+    assert_eq!(none.offer().expect("none withholds"), Offer::Nothing);
+    assert!(any.offer().is_err());
 }
 
 /// A 1x1 PNG and a 2x1 PNG, so a test can say which image landed where
@@ -293,12 +295,9 @@ fn a_bare_string_tool_choice_is_read_rather_than_ignored() {
     let auto = request(r#"{"max_tokens":1,"messages":[],"tool_choice":"auto"}"#);
     let none = request(r#"{"max_tokens":1,"messages":[],"tool_choice":"none"}"#);
     let required = request(r#"{"max_tokens":1,"messages":[],"tool_choice":"required"}"#);
-    assert!(auto.tools_offered().expect("auto offers"));
-    assert!(!none.tools_offered().expect("none withholds"));
-    assert!(
-        required.tools_offered().is_err(),
-        "forcing is still refused"
-    );
+    assert_eq!(auto.offer().expect("auto offers"), Offer::All);
+    assert_eq!(none.offer().expect("none withholds"), Offer::Nothing);
+    assert!(required.offer().is_err(), "forcing is still refused");
 }
 
 #[test]
@@ -307,10 +306,10 @@ fn a_thinking_block_closed_by_a_tool_call_is_still_signed() {
     // block on the tool-call path. A client that keeps only signed
     // thinking would replay that turn without it, and the model would
     // lose its chain across the tool boundary.
-    let events = close_block(Some("thinking"), 0, 7);
+    let events = close_block(Some("thinking"), 0, "7");
     assert_eq!(events.len(), 2, "sign, then stop: {events:?}");
     assert_eq!(events[0]["delta"]["type"], "signature_delta");
-    assert_eq!(events[0]["delta"]["signature"], thinking_signature(7));
+    assert_eq!(events[0]["delta"]["signature"], thinking_signature("7"));
     assert_eq!(events[0]["index"], 0);
     assert_eq!(events[1]["type"], "content_block_stop");
     assert_eq!(events[1]["index"], 0);
@@ -318,12 +317,12 @@ fn a_thinking_block_closed_by_a_tool_call_is_still_signed() {
 
 #[test]
 fn only_a_thinking_block_is_signed_and_a_closed_one_emits_nothing() {
-    let text = close_block(Some("text"), 3, 7);
+    let text = close_block(Some("text"), 3, "7");
     assert_eq!(text.len(), 1, "a text block only stops: {text:?}");
     assert_eq!(text[0]["type"], "content_block_stop");
     assert_eq!(text[0]["index"], 3);
     assert!(
-        close_block(None, 0, 7).is_empty(),
+        close_block(None, 0, "7").is_empty(),
         "nothing open, nothing to close"
     );
 }
@@ -333,7 +332,7 @@ fn every_close_block_event_names_itself_in_type() {
     // The stream names each SSE event after this field, so a payload
     // without one would be yielded under a panicking `expect`.
     for open in [Some("thinking"), Some("text")] {
-        for event in close_block(open, 0, 1) {
+        for event in close_block(open, 0, "1") {
             assert!(
                 event.get("type").and_then(Value::as_str).is_some(),
                 "no `type` in {event:?}"
@@ -364,4 +363,76 @@ fn calls_and_results_keep_their_ids() {
     let conversation = request.conversation().expect("a conversation");
     assert_eq!(conversation.ids_of(1, 2), Some(vec!["a", "b"]));
     assert_eq!(conversation.ids_of(2, 2), Some(vec!["b", "a"]));
+}
+
+#[test]
+fn a_failed_result_says_so_once() {
+    let request = request(
+        r#"{"max_tokens":1,"messages":[{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"a","content":"no such file","is_error":true},
+            {"type":"tool_result","tool_use_id":"b","is_error":true,
+             "content":"Tool execution reported an error.\nnope"},
+            {"type":"tool_result","tool_use_id":"c","content":"fine","is_error":false}]}]}"#,
+    );
+    let conversation = request.conversation().expect("results fold");
+    let Turn::ToolResults(results) = &conversation.turns[0] else {
+        panic!("{:?}", conversation.turns[0]);
+    };
+    let expected = [
+        "Tool execution reported an error.\nno such file",
+        "Tool execution reported an error.\nnope",
+        "fine",
+    ];
+    assert_eq!(results, &expected);
+}
+
+/// What is the caller's own material is read or refused, and never skipped.
+#[test]
+fn a_document_is_read_as_text_or_refused() {
+    let with = |block: Value| {
+        let body = json!({ "messages": [{ "role": "user", "content": [block] }] });
+        let request: MessagesRequest = serde_json::from_value(body).expect("a request");
+        request.conversation().map(|c| c.render(true))
+    };
+    let text = json!({ "type": "document", "source": { "type": "text", "data": "It rained." } });
+    assert!(with(text).expect("text").contains("It rained."));
+    let found = json!({
+        "type": "search_result", "source": "s", "title": "t",
+        "content": [{ "type": "text", "text": "It snowed." }],
+    });
+    assert!(with(found).expect("a result").contains("It snowed."));
+    let pdf = json!({ "type": "document", "source": { "type": "base64", "data": "JVBERi0=" } });
+    assert!(with(pdf).is_err());
+    assert!(with(json!({ "type": "image" })).is_err());
+    assert!(with(json!({ "type": "tool_use", "id": "a", "name": "f", "input": {} })).is_err());
+}
+
+#[test]
+fn thinking_of_an_unknown_kind_is_refused() {
+    let of = |kind: &str| {
+        let body = json!({ "messages": [], "thinking": { "type": kind } });
+        let request: MessagesRequest = serde_json::from_value(body).expect("a request");
+        request.check()
+    };
+    for kind in ["enabled", "adaptive", "disabled"] {
+        assert!(of(kind).is_ok(), "{kind}");
+    }
+    assert!(of("between_tools").is_err());
+}
+
+#[test]
+fn an_effort_is_read_and_does_not_turn_thinking_on() {
+    let request = request(
+        r#"{"messages":[],"thinking":{"type":"disabled"},"output_config":{"effort":"max"}}"#,
+    );
+    assert_eq!(request.effort(), Some("max"));
+    assert!(!request.thinking_enabled(true));
+    // Nor off: a template that has such a level would close the reasoning
+    // that the reply is read as beginning in.
+    for level in ["no_think", "off", "none"] {
+        let body = json!({ "messages": [], "output_config": { "effort": level } });
+        let request: MessagesRequest = serde_json::from_value(body).expect("a request");
+        assert_eq!(request.effort(), None, "{level}");
+        assert!(request.thinking_enabled(true));
+    }
 }

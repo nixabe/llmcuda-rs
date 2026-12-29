@@ -5,6 +5,7 @@
 //! becomes text: incremental detokenization, stop sequences, and the split
 //! between the model's reasoning span and its answer.
 
+mod admission;
 mod events;
 mod generation;
 mod sampling;
@@ -15,6 +16,7 @@ mod text;
 
 #[cfg(test)]
 use super::error::Dialect;
+pub(crate) use admission::not_placed;
 #[cfg(test)]
 use events::parse_block_call;
 pub(crate) use events::{Chunk, ClientEvent, Collected, EngineFinish, Finish};

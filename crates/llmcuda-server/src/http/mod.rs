@@ -11,20 +11,24 @@
 //! argmax on the device. Tool calling is honoured too: definitions render
 //! into the model's own template section and `<tool_call>` blocks are parsed
 //! back out of the output. What is still refused, loudly, is anything that
-//! would need machinery this server does not have — `n > 1`, a forced
-//! `tool_choice` — so a caller is never handed a reply that silently answers
+//! would need machinery this server does not have — `n > 1`, `logprobs`, a
+//! forced `tool_choice` — so a caller is never handed a reply that silently answers
 //! a different question than the one it asked. See `docs/API.md`.
 
 mod anthropic;
 mod auth;
 mod chat;
 mod decide;
+mod envelope;
 mod error;
 mod generate;
 mod jinja;
 mod markup;
+mod material;
 mod mcp;
+mod models;
 mod openai;
+mod options;
 mod prompts;
 mod responses;
 mod systemone;
@@ -33,6 +37,7 @@ mod video;
 mod vision;
 
 use std::collections::HashMap;
+use std::hash::{BuildHasher, Hasher, RandomState};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -54,6 +59,11 @@ pub use vision::VisionServingConfig;
 use generate::{ClientEvent, EngineFinish, SpanMarkup};
 use llmcuda_grammar::{CallSyntax, ToolConstraint};
 use markup::{BlockMarkup, HeaderMarkup, ReasoningEnd};
+
+/// The most a request's body may hold. axum's default of 2 MB is plenty for
+/// text but not for base64 images; admission still bounds what a prompt can
+/// cost.
+const BODY_LIMIT: usize = 64 * 1024 * 1024;
 
 type ClientSender = mpsc::UnboundedSender<ClientEvent>;
 type ClientMap = Arc<Mutex<HashMap<RequestId, ClientSender>>>;
@@ -105,6 +115,15 @@ struct AppState {
     prompts: Arc<prompts::Prompts>,
     clients: ClientMap,
     next_id: Arc<AtomicU64>,
+    /// What this process's ids begin with. Counters begin at one in every
+    /// process, and a conversation that goes on after a restart must not
+    /// hold two calls of one id.
+    instance: Arc<str>,
+    /// What [`Self::new_key`] has given out.
+    keys: Arc<AtomicU64>,
+    /// The tokens a request has room for on the smallest worker, prompt and
+    /// reply. A longer prompt may still be taken, with little room after it.
+    context_length: Option<u32>,
     api_key: Option<Arc<str>>,
     /// The id of `</think>`, looked up once so the generation path can close
     /// the reasoning span on a token comparison.
@@ -263,6 +282,15 @@ impl AppState {
             })
             .transpose()?;
         let tokenizer = Arc::new(tokenizer);
+        // Read here, before the workers' loops hold their locks.
+        let context_length = (0..engine.worker_count())
+            .filter_map(|index| engine.worker(WorkerId(index as u32)))
+            .map(|worker| worker.scheduler().per_slot_token_ceiling())
+            .min()
+            .filter(|_| !config.decisions);
+        let mut random = RandomState::new().build_hasher();
+        random.write_u64(unix_now());
+        let instance = format!("{:08x}", random.finish() as u32);
         Ok(Self {
             mcp,
             engine: Arc::new(engine),
@@ -270,6 +298,9 @@ impl AppState {
             tokenizer,
             clients: Arc::new(Mutex::new(HashMap::new())),
             next_id: Arc::new(AtomicU64::new(1)),
+            instance: Arc::from(instance),
+            keys: Arc::new(AtomicU64::new(1)),
+            context_length,
             submit_waiters: Arc::new(AtomicUsize::new(0)),
             api_key: config.api_key.map(Arc::from),
             think_close_token,
@@ -288,6 +319,19 @@ impl AppState {
             decisions: config.decisions,
             decision_max_length: config.decision_max_length,
         })
+    }
+
+    /// What the ids of the request `id` have in common: unlike any other's,
+    /// of this process or an earlier one.
+    fn key(&self, id: u64) -> String {
+        format!("{}{id}", self.instance)
+    }
+
+    /// A key for what is not a request to the engine. The letter keeps it
+    /// apart from those.
+    fn new_key(&self) -> String {
+        let count = self.keys.fetch_add(1, Ordering::Relaxed);
+        format!("{}x{count}", self.instance)
     }
 
     /// The model name to echo back: whatever the caller asked for, or this
@@ -322,18 +366,10 @@ impl AppState {
     /// one raising `raise_exception`, say — is the caller's problem to see, so
     /// it comes back as a 400 naming what the template said rather than as a
     /// 500.
-    fn render(
-        &self,
-        conversation: &chat::Conversation,
-        thinking: bool,
-        dialect: error::Dialect,
-    ) -> Result<String, error::ApiError> {
-        self.render_at(conversation, thinking, None, dialect)
-    }
-
-    /// [`Self::render`] at the reasoning effort a request named, where the
-    /// model's template has levels to name (`ChatTemplate::render_at`). A
-    /// level the template refuses is its default, with a warning.
+    ///
+    /// `effort` is the reasoning effort a request named, where the model's
+    /// template has levels to name (`ChatTemplate::render_at`). A level the
+    /// template refuses is its default, with a warning.
     fn render_at(
         &self,
         conversation: &chat::Conversation,
@@ -388,77 +424,8 @@ fn sse_named<T: Serialize>(name: &str, value: &T) -> Event {
         .expect("server-owned response types serialize")
 }
 
-/// Report tools this server dropped because it cannot execute them.
-///
-/// At `warn` so it appears by default. The request still serves — refusing it
-/// outright would take the caller's own function tools down with the hosted
-/// one — but a harness that actually needed the dropped tool would otherwise
-/// only discover it as a worse answer, with nothing to point at.
-fn warn_unsupported(offered: &crate::http::tools::OfferedTools) {
-    if !offered.unsupported.is_empty() {
-        warn!(
-            "dropped {} tool(s) this server cannot execute: {}; serving the {} function tool(s) \
-             offered alongside them",
-            offered.unsupported.len(),
-            offered.unsupported.join(", "),
-            offered.definitions.len(),
-        );
-    }
-}
-
 async fn health() -> &'static str {
     "ok"
-}
-
-#[derive(Serialize)]
-struct ModelCard {
-    id: String,
-    object: &'static str,
-    created: u64,
-    owned_by: &'static str,
-    architecture: ModelArchitecture,
-}
-
-/// What a model reads and what it produces. A decision model produces
-/// `decisions` and no text, which is how a client knows to call
-/// `/v1/systemone` without probing (the convention llama.cpp's server uses).
-#[derive(Serialize)]
-struct ModelArchitecture {
-    input_modalities: Vec<&'static str>,
-    output_modalities: Vec<&'static str>,
-}
-
-#[derive(Serialize)]
-struct ModelList {
-    object: &'static str,
-    data: Vec<ModelCard>,
-}
-
-/// The model list OpenAI clients probe before their first request.
-async fn models(
-    axum::extract::State(state): axum::extract::State<AppState>,
-) -> axum::Json<ModelList> {
-    axum::Json(ModelList {
-        object: "list",
-        data: vec![ModelCard {
-            id: state.model.to_string(),
-            object: "model",
-            created: 0,
-            owned_by: "llmcuda-rs",
-            architecture: ModelArchitecture {
-                input_modalities: if state.vision.is_some() {
-                    vec!["text", "image"]
-                } else {
-                    vec!["text"]
-                },
-                output_modalities: if state.decisions {
-                    vec!["decisions"]
-                } else {
-                    vec!["text"]
-                },
-            },
-        }],
-    })
 }
 
 /// Drive one worker and fan its output out to waiting clients.
@@ -530,6 +497,11 @@ fn worker_loop(state: AppState, worker: WorkerId) {
                 let mut clients = state.clients.lock().expect("client map poisoned");
                 let mut disconnected_ids = Vec::new();
                 let stopped = &step.stopped;
+                for (id, reused) in step.begun {
+                    if let Some(client) = clients.get(&id) {
+                        let _ = client.send(ClientEvent::Begun(reused));
+                    }
+                }
                 for (id, token) in step.generated {
                     let disconnected = clients
                         .get(&id)
@@ -593,6 +565,39 @@ fn worker_loop(state: AppState, worker: WorkerId) {
     }
 }
 
+fn router(state: AppState) -> Router {
+    // `/health` stays outside the authenticated routes so a load balancer can
+    // probe the server without holding a key.
+    let api = Router::new()
+        .route("/tools", get(mcp::list_tools).post(mcp::call_tool))
+        .route("/mcp/sessions", post(mcp::create_session))
+        .route(
+            "/mcp/sessions/{id}",
+            axum::routing::delete(mcp::close_session),
+        )
+        .route("/v1/models", get(models::list))
+        .route("/v1/models/{*id}", get(models::retrieve))
+        .route("/v1/completions", post(openai::completions))
+        .route("/v1/chat/completions", post(openai::chat_completions))
+        .route("/v1/responses", post(responses::create))
+        .route("/v1/messages", post(anthropic::messages))
+        .route("/v1/messages/count_tokens", post(anthropic::count_tokens))
+        .route("/v1/systemone", post(systemone::systemone))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            auth::require_api_key,
+        ))
+        .layer(axum::extract::DefaultBodyLimit::max(BODY_LIMIT));
+    Router::new()
+        .route("/health", get(health))
+        .merge(api)
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            envelope::envelope,
+        ))
+        .with_state(state)
+}
+
 /// Bring up the HTTP surface over an already-loaded engine.
 pub async fn serve(
     engine: Engine,
@@ -613,34 +618,7 @@ pub async fn serve(
             .map_err(|error| error.to_string())?;
     }
 
-    // `/health` stays outside the authenticated routes so a load balancer can
-    // probe the server without holding a key.
-    let api = Router::new()
-        .route("/tools", get(mcp::list_tools).post(mcp::call_tool))
-        .route("/mcp/sessions", post(mcp::create_session))
-        .route(
-            "/mcp/sessions/{id}",
-            axum::routing::delete(mcp::close_session),
-        )
-        .route("/v1/models", get(models))
-        .route("/v1/completions", post(openai::completions))
-        .route("/v1/chat/completions", post(openai::chat_completions))
-        .route("/v1/responses", post(responses::create))
-        .route("/v1/messages", post(anthropic::messages))
-        .route("/v1/messages/count_tokens", post(anthropic::count_tokens))
-        .route("/v1/systemone", post(systemone::systemone))
-        .layer(axum::middleware::from_fn_with_state(
-            state.clone(),
-            auth::require_api_key,
-        ))
-        // axum's default 2 MB body cap is plenty for text but not for
-        // base64 images; admission still bounds what a prompt can cost.
-        .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024));
-    let app = Router::new()
-        .route("/health", get(health))
-        .merge(api)
-        .with_state(state.clone());
-
+    let app = router(state.clone());
     let listener = tokio::net::TcpListener::bind(address)
         .await
         .map_err(|error| error.to_string())?;

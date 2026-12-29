@@ -6,8 +6,11 @@
 //! replaced by the three tokens it puts around an image's embeddings. The
 //! template is the publisher's and is read from the model file.
 
+use super::chat::{ChatRequest, reasoning};
+use super::history::conversation;
 use super::*;
 use crate::http::jinja::ChatTemplate;
+use crate::http::tools::OfferedTools;
 
 #[derive(Deserialize)]
 struct Case {

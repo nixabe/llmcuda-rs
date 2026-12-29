@@ -1,4 +1,12 @@
+use serde_json::json;
+
+use super::chat::{ChatDelta, ChatTemplateKwargs, chat_finish_reason, reasoning, tool_call_value};
+use super::completions::{Prompt, prompt_of};
+use super::history::{ChatMessage, conversation, replayed_tool_calls};
 use super::*;
+use crate::http::chat::{Content, Turn};
+use crate::http::options::Offer;
+use crate::http::tools::ParsedToolCall;
 
 /// Whether a chat request thinks and at what effort: the template
 /// argument decides whether when it is there, a named effort otherwise,
@@ -37,9 +45,7 @@ fn message(role: &str, content: &str) -> ChatMessage {
     ChatMessage {
         role: role.to_owned(),
         content: Some(Content::Text(content.to_owned())),
-        reasoning_content: None,
-        tool_calls: None,
-        tool_call_id: None,
+        ..ChatMessage::default()
     }
 }
 
@@ -94,7 +100,7 @@ fn generated_calls_round_trip_through_sandbox_and_replay() {
         name: "run".to_owned(),
         arguments: json!({"command":"echo ok"}).as_object().unwrap().clone(),
     };
-    let wire = tool_call_value(7, 0, &call);
+    let wire = tool_call_value("7", 0, &call);
     let invocation = ToolInvocation::parse(&wire, ToolDialect::ChatCompletions).unwrap();
     assert_eq!(invocation.call, call);
     let result = invocation.result(json!("ok\n"));
@@ -127,16 +133,12 @@ fn replayed_tool_calls_parse_string_and_object_arguments() {
 
 #[test]
 fn tool_choice_auto_and_none_work_and_forcing_is_refused() {
-    assert!(tools_offered(None).expect("default is auto"));
-    assert!(tools_offered(Some(&json!("auto"))).expect("auto offers"));
-    assert!(!tools_offered(Some(&json!("none"))).expect("none withholds"));
-    assert!(tools_offered(Some(&json!("required"))).is_err());
-    assert!(
-        tools_offered(Some(
-            &json!({ "type": "function", "function": { "name": "f" } })
-        ))
-        .is_err()
-    );
+    let offer = |choice: Value| Offer::of_openai(Some(&choice));
+    assert_eq!(Offer::of_openai(None).expect("the default"), Offer::All);
+    assert_eq!(offer(json!("auto")).expect("auto offers"), Offer::All);
+    assert_eq!(offer(json!("none")).expect("withholds"), Offer::Nothing);
+    assert!(offer(json!("required")).is_err());
+    assert!(offer(json!({ "type": "function", "function": { "name": "f" } })).is_err());
 }
 
 #[test]
@@ -144,6 +146,9 @@ fn a_finished_turn_with_calls_reports_tool_calls_but_a_truncated_one_length() {
     assert_eq!(chat_finish_reason(&Finish::EndOfTurn, 2), "tool_calls");
     assert_eq!(chat_finish_reason(&Finish::EndOfTurn, 0), "stop");
     assert_eq!(chat_finish_reason(&Finish::Length, 2), "length");
+    let stopped = Finish::StopSequence("END".to_owned());
+    assert_eq!(chat_finish_reason(&stopped, 1), "tool_calls");
+    assert_eq!(chat_finish_reason(&stopped, 0), "stop");
 }
 
 #[test]
@@ -182,9 +187,7 @@ fn a_tool_message_may_carry_an_image_and_an_assistant_one_may_not() {
     let tool = ChatMessage {
         role: "tool".to_owned(),
         content: Some(serde_json::from_str(&format!("[{image}]")).expect("an image part parses")),
-        reasoning_content: None,
-        tool_calls: None,
-        tool_call_id: None,
+        ..ChatMessage::default()
     };
     let folded = conversation(vec![message("user", "screenshot it"), tool])
         .expect("a tool message's image folds");
@@ -197,9 +200,7 @@ fn a_tool_message_may_carry_an_image_and_an_assistant_one_may_not() {
     let assistant = ChatMessage {
         role: "assistant".to_owned(),
         content: Some(serde_json::from_str(&format!("[{image}]")).expect("an image part parses")),
-        reasoning_content: None,
-        tool_calls: None,
-        tool_call_id: None,
+        ..ChatMessage::default()
     };
     assert!(conversation(vec![message("user", "hi"), assistant]).is_err());
 }
@@ -212,8 +213,8 @@ fn a_turn_that_only_called_tools_carries_a_null_content_not_a_missing_one() {
     let message = ChatDelta {
         role: Some("assistant"),
         content: Some(None),
-        reasoning_content: None,
         tool_calls: Some(vec![json!({"id": "call_1_0"})]),
+        ..ChatDelta::default()
     };
     let wire = serde_json::to_value(&message).expect("serializes");
     assert_eq!(wire["content"], Value::Null);
@@ -230,4 +231,65 @@ fn a_delta_that_carries_no_text_omits_content_entirely() {
     };
     let wire = serde_json::to_value(&delta).expect("serializes");
     assert!(!wire.as_object().expect("object").contains_key("content"));
+}
+
+#[test]
+fn a_prompt_is_read_in_every_shape_that_holds_one() {
+    let text = || Prompt::Text("Hi".to_owned());
+    let tokens = || Prompt::Tokens(vec![1, 2]);
+    assert_eq!(prompt_of(json!("Hi")).expect("text"), text());
+    assert_eq!(prompt_of(json!(["Hi"])).expect("one text"), text());
+    assert_eq!(prompt_of(json!([1, 2])).expect("tokens"), tokens());
+    assert_eq!(prompt_of(json!([[1, 2]])).expect("one list"), tokens());
+    for refused in [
+        json!(null),
+        json!([]),
+        json!([[]]),
+        json!([-1]),
+        json!([1.5]),
+        json!([[[1]]]),
+        json!(["a", 1]),
+    ] {
+        assert!(prompt_of(refused.clone()).is_err(), "{refused}");
+    }
+    let batch = prompt_of(json!(["a", "b"])).expect_err("two prompts");
+    assert!(batch.message().contains("batch"));
+}
+
+/// History as clients wrote it before `tools`, and what others name a turn's
+/// reasoning.
+#[test]
+fn older_and_other_spellings_of_an_assistant_turn_are_read() {
+    let messages: Vec<ChatMessage> = serde_json::from_value(json!([
+        { "role": "user", "content": "Weather?" },
+        { "role": "assistant", "content": null, "reasoning": "Ask.",
+          "function_call": { "name": "f", "arguments": "{\"city\":\"Paris\"}" } },
+        { "role": "function", "name": "f", "content": "Sunny" },
+        { "role": "assistant", "reasoning": "a", "reasoning_content": "b", "refusal": "No." },
+    ]))
+    .expect("messages");
+    let conversation = conversation(messages).expect("a conversation");
+    let Turn::Assistant {
+        reasoning,
+        tool_calls,
+        ..
+    } = &conversation.turns[1]
+    else {
+        panic!("{:?}", conversation.turns[1]);
+    };
+    assert_eq!(reasoning, "Ask.");
+    assert_eq!(tool_calls[0].arguments["city"], "Paris");
+    assert!(matches!(&conversation.turns[2], Turn::ToolResults(results) if results == &["Sunny"]));
+    assert!(matches!(
+        &conversation.turns[3],
+        Turn::Assistant { reasoning, content, .. } if reasoning == "b" && content == "No."
+    ));
+}
+
+#[test]
+fn a_replayed_call_of_a_custom_tool_keeps_its_text() {
+    let call = json!({ "id": "c", "type": "custom", "custom": { "name": "patch", "input": "+a" } });
+    let calls = replayed_tool_calls(Some(vec![call])).expect("a call");
+    assert_eq!(calls[0].name, "patch");
+    assert_eq!(calls[0].arguments["input"], "+a");
 }

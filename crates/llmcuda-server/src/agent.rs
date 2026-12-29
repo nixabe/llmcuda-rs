@@ -11,7 +11,11 @@ pub struct ModelTurn {
     pub text: String,
     pub calls: Vec<ToolCall>,
     pub input_tokens: usize,
+    /// Those of them computed for an earlier request.
+    pub cached_tokens: usize,
     pub output_tokens: u32,
+    /// Those of them inside the reasoning.
+    pub reasoning_tokens: usize,
     /// Only a normal end-of-turn permits executing the generated calls.
     pub complete: bool,
 }
@@ -20,12 +24,14 @@ pub struct Step {
     pub turn: ModelTurn,
     pub results: Vec<ToolOutput>,
 }
-#[derive(Debug, Serialize)]
+#[derive(Debug, Default, Serialize)]
 pub struct RunResult {
     pub steps: Vec<Step>,
     pub stop_reason: &'static str,
     pub input_tokens: usize,
+    pub cached_tokens: usize,
     pub output_tokens: u32,
+    pub reasoning_tokens: usize,
 }
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -112,10 +118,8 @@ pub async fn run<M: Model, T: Tools>(
         let names: std::collections::HashSet<_> =
             tools.definitions().into_iter().map(|t| t.name).collect();
         let mut result = RunResult {
-            steps: Vec::new(),
             stop_reason: "max_iterations",
-            input_tokens: 0,
-            output_tokens: 0,
+            ..RunResult::default()
         };
         let mut output_bytes = 0;
         for iteration in 0..limits.max_iterations as usize {
@@ -127,6 +131,8 @@ pub async fn run<M: Model, T: Tools>(
             let turn = model.generate(&result.steps, remaining).await?;
             result.input_tokens = result.input_tokens.saturating_add(turn.input_tokens);
             result.output_tokens = result.output_tokens.saturating_add(turn.output_tokens);
+            result.cached_tokens += turn.cached_tokens;
+            result.reasoning_tokens += turn.reasoning_tokens;
             output_bytes += llmcuda_mcp::json_size(
                 &turn,
                 limits.max_output_bytes.saturating_sub(output_bytes),

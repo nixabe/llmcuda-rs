@@ -130,13 +130,14 @@ fn a_malformed_function_tool_is_still_an_error() {
 
 fn namespaced_envelope() -> Envelope {
     Envelope {
-        id: "resp_1".to_owned(),
+        key: "1".to_owned(),
         created: 0,
         model: "m".to_owned(),
         tools: Value::Array(vec![]),
         tool_choice: Value::String("auto".to_owned()),
         parallel_tool_calls: true,
         namespaces: HashSet::from(["crm".to_owned()]),
+        settings: Map::new(),
     }
 }
 
@@ -178,10 +179,16 @@ fn agent_history_replays_calls_results_and_final_answer() {
         ],
         stop_reason: "end_turn",
         input_tokens: 10,
+        cached_tokens: 4,
         output_tokens: 5,
+        reasoning_tokens: 2,
     };
     let object = agent_object(&namespaced_envelope(), &result);
     assert_eq!(object["usage"]["total_tokens"], 15);
+    let details = &object["usage"]["input_tokens_details"];
+    assert_eq!(details["cached_tokens"], 4);
+    let details = &object["usage"]["output_tokens_details"];
+    assert_eq!(details["reasoning_tokens"], 2);
     assert_eq!(object["output"][0]["content"][0]["text"], "answer");
     let request: ResponsesRequest =
         serde_json::from_value(json!({"input":object["mcp_history"]})).unwrap();
@@ -303,13 +310,14 @@ fn the_response_object_carries_every_field_the_sdk_requires() {
     // before a caller sees any output, so every call through
     // `openai-python` would fail regardless of what was served.
     let envelope = Envelope {
-        id: "resp_1".to_owned(),
+        key: "1".to_owned(),
         created: 0,
         model: "m".to_owned(),
         tools: Value::Array(vec![]),
         tool_choice: Value::String("auto".to_owned()),
         parallel_tool_calls: true,
         namespaces: HashSet::new(),
+        settings: Map::new(),
     };
     let object = envelope.object("completed", Value::Null, vec![], Value::Null);
     for field in [
@@ -419,20 +427,36 @@ fn system_field_becomes_the_system_turn() {
 
 #[test]
 fn minimal_reasoning_effort_turns_thinking_off() {
-    assert!(!request(r#"{"input":"Hi","reasoning":{"effort":"none"}}"#).thinking_enabled(true));
-    assert!(!request(r#"{"input":"Hi","reasoning":{"effort":"minimal"}}"#).thinking_enabled(true));
+    assert!(
+        !request(r#"{"input":"Hi","reasoning":{"effort":"none"}}"#)
+            .reasoning(true)
+            .0
+    );
+    assert!(
+        !request(r#"{"input":"Hi","reasoning":{"effort":"minimal"}}"#)
+            .reasoning(true)
+            .0
+    );
 }
 
 #[test]
 fn a_named_effort_overrides_the_server_default_either_way() {
-    assert!(request(r#"{"input":"Hi","reasoning":{"effort":"high"}}"#).thinking_enabled(false));
-    assert!(!request(r#"{"input":"Hi","reasoning":{"effort":"none"}}"#).thinking_enabled(true));
+    assert!(
+        request(r#"{"input":"Hi","reasoning":{"effort":"high"}}"#)
+            .reasoning(false)
+            .0
+    );
+    assert!(
+        !request(r#"{"input":"Hi","reasoning":{"effort":"none"}}"#)
+            .reasoning(true)
+            .0
+    );
 }
 
 #[test]
 fn a_silent_request_follows_the_server_default() {
-    assert!(request(r#"{"input":"Hi"}"#).thinking_enabled(true));
-    assert!(!request(r#"{"input":"Hi"}"#).thinking_enabled(false));
+    assert!(request(r#"{"input":"Hi"}"#).reasoning(true).0);
+    assert!(!request(r#"{"input":"Hi"}"#).reasoning(false).0);
 }
 
 #[test]
@@ -470,4 +494,139 @@ fn calls_and_results_keep_their_ids() {
     let conversation = request.conversation().expect("a conversation");
     assert_eq!(conversation.ids_of(1, 2), Some(vec!["a", "b"]));
     assert_eq!(conversation.ids_of(2, 2), Some(vec!["b", "a"]));
+}
+
+/// A reply that goes back to its text after a call, as models that frame
+/// their replies in blocks write them.
+#[test]
+fn every_item_of_a_reply_is_its_own() {
+    let envelope = namespaced_envelope();
+    let mut items = Items::default();
+    let mut events = Vec::new();
+    for chunk in [
+        Chunk::Reasoning("Look".to_owned()),
+        Chunk::Reasoning(" up.".to_owned()),
+        Chunk::Text("One moment.".to_owned()),
+        Chunk::ToolCall(parsed("crm.search")),
+        Chunk::Reasoning("Again.".to_owned()),
+        Chunk::Text("So".to_owned()),
+    ] {
+        events.extend(items.push(&envelope, chunk));
+    }
+    events.extend(items.finish(&envelope, true));
+    let output = items.into_output();
+
+    let of = |item: &Value| (item["type"].clone(), item["status"].clone());
+    let expected = [
+        ("reasoning", "completed"),
+        ("message", "completed"),
+        ("function_call", "completed"),
+        ("reasoning", "completed"),
+        ("message", "incomplete"),
+    ];
+    assert_eq!(
+        output.iter().map(of).collect::<Vec<_>>(),
+        expected.map(|(kind, status)| (json!(kind), json!(status)))
+    );
+    assert_eq!(output[0]["content"][0]["text"], "Look up.");
+    assert_eq!(output[1]["content"][0]["text"], "One moment.");
+    assert_eq!(output[4]["content"][0]["text"], "So");
+    let ids: HashSet<&str> = output.iter().filter_map(|i| i["id"].as_str()).collect();
+    assert_eq!(ids.len(), output.len(), "{ids:?}");
+
+    // What streamed is what the response holds, at the index it said.
+    let of_kind = |kind: &'static str| events.iter().filter(move |event| event["type"] == kind);
+    for (at, done) in of_kind("response.output_item.done").enumerate() {
+        assert_eq!(done["output_index"], at);
+        assert_eq!(done["item"], output[at]);
+    }
+    assert_eq!(of_kind("response.output_item.done").count(), output.len());
+    // The SDKs put a delta into a part that an event has opened.
+    let mut opened = HashSet::new();
+    for event in &events {
+        let id = event["item_id"].as_str().unwrap_or_default();
+        match event["type"].as_str().expect("a type") {
+            "response.content_part.added" => assert!(opened.insert(id)),
+            "response.reasoning_text.delta" | "response.output_text.delta" => {
+                assert!(opened.contains(id), "{event}");
+            }
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn a_reply_cut_off_in_its_reasoning_has_no_message() {
+    let envelope = namespaced_envelope();
+    let mut items = Items::default();
+    items.push(&envelope, Chunk::Reasoning("Hm".to_owned()));
+    items.finish(&envelope, true);
+    let output = items.into_output();
+    assert_eq!(output.len(), 1);
+    assert_eq!(output[0]["type"], "reasoning");
+    assert_eq!(output[0]["status"], "incomplete");
+}
+
+/// A `custom` tool is run by the caller, whose result must reach the model.
+#[test]
+fn a_custom_call_and_its_output_are_replayed() {
+    let turns = turns_of(json!({ "input": [
+        { "role": "user", "content": "patch it" },
+        { "type": "custom_tool_call", "call_id": "a", "name": "patch", "input": "+x" },
+        { "type": "custom_tool_call_output", "call_id": "a", "output": "done" },
+    ] }));
+    assert!(matches!(
+        &turns[1],
+        Turn::Assistant { tool_calls, .. } if tool_calls[0].arguments["input"] == "+x"
+    ));
+    assert!(matches!(&turns[2], Turn::ToolResults(results) if results == &["done"]));
+}
+
+#[test]
+fn what_would_be_answered_with_something_else_is_refused() {
+    let check = |extra: &str| request(&format!(r#"{{"input":"Hi",{extra}}}"#)).check();
+    for refused in [
+        r#""previous_response_id":"resp_1""#,
+        r#""conversation":"conv_1""#,
+        r#""conversation":{"id":"conv_1"}"#,
+        r#""prompt":{"id":"pmpt_1"}"#,
+        r#""background":true"#,
+        r#""top_logprobs":3"#,
+        r#""include":["message.output_text.logprobs"]"#,
+    ] {
+        assert!(check(refused).is_err(), "{refused}");
+    }
+    for served in [
+        r#""previous_response_id":null,"conversation":null,"prompt":null"#,
+        r#""background":false,"top_logprobs":0,"stream":null"#,
+        r#""include":["reasoning.encrypted_content"],"store":true"#,
+        r#""truncation":"auto","text":{"format":{"type":"json_object"}}"#,
+    ] {
+        assert!(check(served).is_ok(), "{served}");
+    }
+}
+
+#[test]
+fn an_effort_may_be_a_word_or_a_number() {
+    let of = |effort: &str| {
+        request(&format!(
+            r#"{{"input":"Hi","reasoning":{{"effort":{effort}}}}}"#
+        ))
+        .reasoning(false)
+    };
+    assert_eq!(of(r#""high""#), (true, Some("high".to_owned())));
+    assert_eq!(of("3"), (true, Some("3".to_owned())));
+    assert_eq!(of("null"), (false, None));
+}
+
+#[test]
+fn a_custom_tool_in_a_namespace_is_dropped_beside_its_functions() {
+    let request = request(
+        r#"{"input":"Hi","tools":[{"type":"namespace","name":"crm","tools":[
+            {"type":"custom","name":"patch"},{"type":"function","name":"search"}]}]}"#,
+    );
+    let offered = request.tool_definitions().expect("a namespace");
+    assert_eq!(offered.definitions.len(), 1);
+    assert_eq!(offered.definitions[0].name, "crm.search");
+    assert_eq!(offered.unsupported, ["custom"]);
 }

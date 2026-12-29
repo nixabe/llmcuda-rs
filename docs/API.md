@@ -10,7 +10,7 @@ backed by one engine and one shared prefix cache:
 | `POST /v1/responses` | OpenAI Responses | yes |
 | `POST /v1/messages` | Anthropic Messages | yes |
 | `POST /v1/messages/count_tokens` | Anthropic | — |
-| `GET /v1/models` | OpenAI | — |
+| `GET /v1/models`, `GET /v1/models/{id}` | both | — |
 | `GET /health` | — | — |
 
 `/health` is the only endpoint outside authentication, so a load balancer can
@@ -55,6 +55,20 @@ speaks:
 {"type": "error", "error": {"type": "authentication_error", "message": "…"}}
 ```
 
+An error's `code` is `context_length_exceeded` where the request can never
+fit this server, and `model_not_found` where `/v1/models/{id}` names another
+model; Anthropic's clients know the first by a message that begins `prompt is
+too long`. Both kinds are 4xx, because clients send a 5xx again as it is. A
+full queue is a `503`.
+
+Every response has its request's id in `x-request-id` (OpenAI's header) and
+`request-id` (Anthropic's), and an error on `/v1/messages` has it as
+`request_id` in its body. A path with no route, a wrong method and a body over
+64 MB are answered with an error body too.
+
+Ids — of requests, replies and tool calls — begin with a random part of the
+process's own, so a conversation that outlives a restart holds no id twice.
+
 Comparison is constant-time in the key's bytes. The key is not logged, and
 `--help` does not print the environment variable's value.
 
@@ -71,16 +85,23 @@ curl -N http://127.0.0.1:8000/v1/chat/completions \
 
 - **OpenAI completions and chat completions** emit `data:` frames and close
   with `data: [DONE]`. Chat sends the role in the first chunk and the finish
-  reason in the last. `{"stream_options": {"include_usage": true}}` adds
-  `usage` to that last chunk.
+  reason in the last. `{"stream_options": {"include_usage": true}}` adds one
+  more chunk before `[DONE]`, with `usage` and an empty `choices`; the chunks
+  before it then have `"usage": null`.
 - **Anthropic messages** emit named events: `message_start`,
   `content_block_start`, `content_block_delta`, `content_block_stop`,
-  `message_delta`, `message_stop`.
+  `message_delta`, `message_stop`; `ping` while there is nothing to send, and
+  `error` where the reply failed. `message_delta` has the whole usage.
 - **Responses** emit named events with a monotonic `sequence_number`:
   `response.created`, `response.in_progress`, `response.output_item.added`,
-  `response.output_text.delta` (or `response.reasoning_text.delta`), the
-  matching `.done` events, and `response.completed` carrying the whole
-  response object.
+  `response.content_part.added`, `response.output_text.delta` (or
+  `response.reasoning_text.delta`), the matching `.done` events, and a last
+  one carrying the response object: `response.completed`,
+  `response.incomplete` where the reply was cut off by its limit, or
+  `response.failed`, after an `error` event, with the items finished by then.
+  Items are in the order the model
+  wrote them, each with its own id, and the one a cut-off reply ended in has
+  the status `incomplete`.
 
 Failures that happen *before* the response begins — a malformed body, a
 refused parameter, a saturated engine — are ordinary HTTP status codes.
@@ -121,14 +142,14 @@ Turn it off per request:
 // messages
 {"thinking": {"type": "disabled"}}
 // responses
-{"reasoning": {"effort": "none"}}      // "minimal" also works
+{"reasoning": {"effort": "none"}}
 ```
 
 With reasoning off the prompt hands the model a closed, empty think block, so
 it answers directly. That is the model template's own mechanism, not a filter
 over its output.
 
-A chat completion can also name how hard to think, where the model's
+A request can also name how hard to think, where the model's
 template has levels for it (`qwen4exp`'s are `xhigh`, `high`, `low` and
 `off`, and `high` when a request names none; Hy4.1-flash's are `high` and
 `no_think`, and `high` when a request names none; NemoChonk's are `low`,
@@ -137,22 +158,30 @@ template has levels for it (`qwen4exp`'s are `xhigh`, `high`, `low` and
 ```jsonc
 {"reasoning_effort": "xhigh"}                           // OpenAI's field
 {"chat_template_kwargs": {"reasoning_effort": "xhigh"}} // vLLM's spelling
+{"reasoning": {"effort": "xhigh"}}                      // responses
+{"output_config": {"effort": "xhigh"}}                  // messages
 ```
 
-`none`, `off` or `no_think` is no thinking, and any other level is thinking
-whatever `--no-reasoning` says, unless the request's `enable_thinking` says
-otherwise. A level the template does not know — OpenAI's `medium`, say —
+`none`, `minimal`, `off` or `no_think` is no thinking, and any other level is
+thinking whatever `--no-reasoning` says, unless the request's
+`enable_thinking` says otherwise. On `/v1/messages` a level says only how
+hard: whether to think is `thinking`'s alone, `enabled` or `adaptive` against
+`disabled`, and another `type` is a `400`. Its `budget_tokens` and `display`
+have no effect. A level the template does not know — OpenAI's `medium`, say —
 is rendered at the template's default, with a warning in the log, so a
 client that sends OpenAI's levels to every model is not refused. A template
 with no named levels ignores the field. Where a template's way of not
 thinking is a level called `no_think`, every way of turning reasoning off
-above, in every dialect, renders that level. `/v1/messages` and `/v1/responses`
-do not pass a level through; there is no server-wide default level.
+above, in every dialect, renders that level. There is no server-wide default
+level.
 
-The `thinking` blocks this server emits carry an empty `signature`. The real
-Anthropic API signs them so they can be verified when replayed; there is
-nothing to verify here, and clients that round-trip a block still need the
-field to be present.
+The `thinking` blocks this server emits carry a `signature` that says it is
+unverified. The real Anthropic API signs them so they can be verified when
+replayed; there is nothing to verify here, and clients that round-trip a block
+still need the field to be present and not empty.
+
+A chat completion's replayed turns may hold their reasoning as
+`reasoning_content` or as `reasoning`; the first is read where both are there.
 
 ## Stop sequences
 
@@ -203,8 +232,12 @@ Speculative decoding stays exact under sampling — a draft is accepted only
 when it equals the token the target model drew — it just accepts fewer
 drafts as temperature rises.
 
-Still *accepted and ignored*: `presence_penalty`, `frequency_penalty`, and
-`logit_bias`. They do not change this server's output distribution. Comparisons
+Still *accepted and ignored*: `presence_penalty`, `frequency_penalty`,
+`repetition_penalty` and `logit_bias`, with a warning in the log where one
+would have done something. They do not change this server's output
+distribution. The warning is the completions endpoints', whose fields these
+are; so is a `top_k` of `-1` for no limit, as vLLM and llama.cpp read it.
+Comparisons
 against llama.cpp must leave these disabled; in particular, a caller's repetition
 penalties do not currently suppress repetition here.
 
@@ -246,7 +279,10 @@ the assistant turn's text, since that is what it is.
 
 The exception is content belonging to the *caller* rather than the provider:
 `input_file`, `document`, `input_audio`, `video` and their spellings are
-refused by name. This server cannot read any of them, and skipping one means
+refused by name, and so is an image or video part that names nothing to look
+at. A `document` whose source is `text` or `content` blocks of text is read,
+as is a `search_result`: title, source and context go before the text. On
+`/v1/messages` a `tool_use` block in a user message is refused as well. This server cannot read any of them, and skipping one means
 answering about something it never saw — a wrong answer, where the 400 is
 merely an unsupported one. A video is read only as a `video_url` or
 `input_video` part, and only by `muse-glimmer` on CUDA with `--mmproj`
@@ -264,14 +300,14 @@ tool-calling loop's, and is the chain the model needs to keep across the call.
 Items recording work a provider did on the model's behalf — `web_search_call`,
 `mcp_call`, anything ending `_call` — are skipped with a warning. This server
 executed none of it and cannot replay a result it never produced, but the
-turns around them are still a conversation. An `item_reference` remains a 400:
+turns around them are still a conversation. A `custom_tool_call` and its
+output are not among them: the caller ran that tool, and both are replayed. An `item_reference` remains a 400:
 it names content held server-side and this server stores nothing, so skipping
 it would silently drop conversation rather than a trace.
 
 **Hosted tools are dropped, not refused.** `web_search`, `file_search`,
-`code_interpreter`, an `mcp` server, Anthropic's dated `web_search_*` and
-`bash_*` — all of these are executed by the provider, and there is no provider
-here. Failing the request over one used to take the caller's own function
+`code_interpreter`, an `mcp` server, Anthropic's dated `web_search_*` — all
+of these are executed by the provider, and there is no provider here. Failing the request over one used to take the caller's own function
 tools down with it, so a harness offering `web_search` alongside six functions
 got nothing served at all. They are now dropped and the rest are served, in
 every dialect. The drop is not silent: a `warn!` names the types that went
@@ -282,6 +318,11 @@ invented next year from taking a working request down with it. A *malformed*
 function tool — no name, an unrenderable name — is still a 400, because that
 is the caller's bug rather than a missing capability.
 
+Three kinds of tool that the caller runs itself are worth telling apart.
+Anthropic's `bash_*` and `text_editor_*` are served, with the schemas this
+server knows for them. Its `computer_*` is dropped, as no request says what
+its schema is, and so are OpenAI's `custom` tools, whose calls are free text.
+
 A member's `defer_loading` is accepted and ignored: it exists so a schema can
 be fetched later by tool search, which this server does not implement. Every
 schema is offered up front instead — it costs prompt tokens and leaves the
@@ -290,7 +331,8 @@ tool callable, which is the better failure.
 Results go back in the dialect's own shape — the `tool` role with
 `tool_call_id`, a `tool_result` content block, a `function_call_output`
 item — and render into the model's template as `<tool_response>` blocks. A
-result is content, not just text: it may carry images as well (see
+result is content, not just text; one with `is_error` reaches the model under
+a line that says the call failed. It may carry images as well (see
 [Image input](#image-input)), which is how a tool that took a screenshot
 hands one back.
 `POST /v1/messages/count_tokens` accepts tools and prices the same prompt the
@@ -373,7 +415,10 @@ the schema's order, and refuses to repeat an optional one, which llama.cpp's
 allows.
 
 `tool_choice` `"auto"` and `"none"` are honoured (`none` withholds the tools
-from the prompt while still rendering tool history). Forcing a call —
+from the prompt while still rendering tool history), and so is OpenAI's
+`allowed_tools` in its `auto` mode, which offers the tools it lists and no
+others. `"parallel_tool_calls": false`, or Anthropic's
+`disable_parallel_tool_use`, ends a reply with its first call. Forcing a call —
 `required`, `any`, or a named function — is refused with `400`: the grammar
 above keeps a call *well-formed*, but nothing makes the model start one.
 
@@ -445,7 +490,24 @@ question than the one asked:
 | `n`, `best_of` above 1 | One completion per request; returning one where four were asked for is a wrong answer, not an approximate one. |
 | A forcing `tool_choice` | See above. |
 | `previous_response_id` | Responses are not stored, so the reference cannot be resolved; the model would answer without context the caller believed it had sent. |
-| A batch of prompts in `/v1/completions` | One prompt per request. |
+| `conversation`, `prompt`, `background` in `/v1/responses` | They too are about what a server has stored. |
+| `logprobs`, `top_logprobs` | Token probabilities are not reported. |
+| `functions` | The older spelling of `tools`, which is served. |
+| `modalities` with `audio`, `moderation` | Nothing here writes audio or moderates. |
+| A batch of prompts in `/v1/completions` | One prompt per request, as text or as token ids. |
+| `suffix` in `/v1/completions` | Nothing here writes towards a text that follows. |
+
+A field that asks for nothing — `null`, `false`, `0`, an empty list — is not
+refused. (`"logprobs": 0` in `/v1/completions` does ask: for the chosen
+token's own.)
+
+*Accepted, not done, and said in the log*: `response_format`, `text.format` and
+`output_config.format` of a kind other than `text`. **Nothing holds a reply to
+the JSON or the schema asked for**; the model has only what the prompt says, so
+check what comes back. The same goes for `store`, `web_search_options`,
+`truncation: "auto"`, `mcp_servers`, `container` and `context_management`. A
+tool's `strict` is accepted too: calls are held to their schemas as far as the
+grammar above goes, whether it is there or not.
 
 Video is refused by every model but `muse-glimmer` on CUDA, and images are
 refused whenever the rules in [Image input](#image-input) are not met — no
@@ -500,10 +562,8 @@ them byte-identical.
   across an agentic loop's intermediate steps — all exactly as the Jinja
   template does it.
 
-The template that ships in the GGUF is Jinja, and rendering it would mean
-carrying a Jinja engine plus shims for the Python string methods it calls.
-This markup is written directly instead and pinned by unit tests in
-`crates/llmcuda-server/src/http/chat.rs`.
+The hand-written markup is pinned by unit tests in
+`crates/llmcuda-server/src/http/chat/tests.rs`.
 
 ## Token accounting
 
@@ -513,6 +573,22 @@ requests with images, by the expanded `<|image_pad|>` spans.
 `completion_tokens` / `output_tokens` counts every token the model produced,
 including the reasoning span and the `</think>` that closes it, and excluding
 the end-of-turn token.
+
+| | Prompt tokens computed for an earlier request | Tokens inside the reasoning |
+| --- | --- | --- |
+| Chat and text completions | `prompt_tokens_details.cached_tokens` | `completion_tokens_details.reasoning_tokens` |
+| Responses | `input_tokens_details.cached_tokens` | `output_tokens_details.reasoning_tokens` |
+| Messages | `cache_read_input_tokens` | `output_tokens_details.thinking_tokens` |
+
+In OpenAI's dialects the cached tokens are among the prompt's. In Anthropic's
+they are not: **`input_tokens` there is what had to be computed, and the prompt
+is the sum of the two.** The count is the worker's own, from when the request
+began to run; `message_start` is sent before that and has the router's estimate,
+which `message_delta` corrects.
+
+A reply is cut off by the caller's limit or by the end of its slot's context,
+whichever is first. `/v1/messages` tells them apart, `max_tokens` against
+`model_context_window_exceeded`; OpenAI's dialects have one word for both.
 
 `POST /v1/messages/count_tokens` returns `{"input_tokens": N}` for a request
 body, doing the same templating and tokenization the request itself would do
@@ -524,6 +600,10 @@ and nothing else. It needs no `max_tokens`.
 `--alias` says otherwise. Responses echo back whatever `model` the
 request named, or that name if the request named none. The engine serves one
 model per process; the field is not a selector.
+
+The card has the fields of OpenAI's and Anthropic's lists, and `max_model_len`
+(vLLM's name): the tokens one slot of the smallest worker has room for, prompt
+and reply together.
 
 ## Defaults an operator can move
 

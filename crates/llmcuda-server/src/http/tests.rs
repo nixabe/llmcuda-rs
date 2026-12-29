@@ -18,7 +18,7 @@ use crate::tokenizer::prompt_tests::of_bytes;
 
 /// A state over the 256 bytes and the tags of [`STAND_IN`] as tokens; the
 /// last one ends a turn.
-fn state() -> AppState {
+pub(super) fn state() -> AppState {
     let ArgTags {
         calls,
         call,
@@ -87,6 +87,24 @@ async fn answer<F>(
 where
     F: Future<Output = Result<Response, error::ApiError>>,
 {
+    let done = ClientEvent::Done(EngineFinish::Eos);
+    answer_ending(state, handler, body, reply, done).await
+}
+
+/// How many of the prompt's tokens a worker says it had computed before.
+const REUSED: usize = 3;
+
+/// As [`answer`], with the worker's last word on the request.
+async fn answer_ending<F>(
+    state: &AppState,
+    handler: impl FnOnce(State<AppState>, Bytes) -> F,
+    body: Value,
+    reply: &str,
+    last: ClientEvent,
+) -> Vec<Value>
+where
+    F: Future<Output = Result<Response, error::ApiError>>,
+{
     let answered = async {
         let response = handler(State(state.clone()), Bytes::from(body.to_string())).await;
         let response = response.unwrap_or_else(|e| panic!("{}", e.payload()));
@@ -95,13 +113,15 @@ where
     };
     let written = async {
         let client = client_of(state).await;
+        let begun = client.send(ClientEvent::Begun(REUSED as u32));
+        begun.expect("open");
         let tokens = state.tokenizer.encode(reply, false).expect("encodes");
         for &token in tokens.get_ids() {
-            client.send(ClientEvent::Token(token as i32)).expect("open");
+            // A reply that ends before its tokens do has closed its end.
+            let _ = client.send(ClientEvent::Token(token as i32));
             tokio::task::yield_now().await;
         }
-        let done = client.send(ClientEvent::Done(EngineFinish::Eos));
-        done.expect("open");
+        let _ = client.send(last);
     };
     let (text, ()) = tokio::join!(answered, written);
     if let Ok(whole) = serde_json::from_str(&text) {
@@ -181,6 +201,7 @@ async fn a_chat_completion_splits_reasoning_text_and_calls() {
     assert_eq!(streamed, expected);
     let last = events.last().expect("events");
     assert_eq!(last["choices"][0]["finish_reason"], "tool_calls");
+    assert_eq!(last.get("usage"), None, "none was asked for");
 }
 
 /// A client tries again after a server's error, and what is too long stays so.
@@ -205,7 +226,7 @@ async fn a_refused_request_is_the_callers_error_and_a_failed_one_the_servers() {
     let (answered, ()) = tokio::join!(anthropic::messages(State(state.clone()), bytes()), told);
     let error = answered.expect_err("no answer").payload();
     assert_eq!(error["error"]["type"], "invalid_request_error");
-    assert_eq!(error["error"]["message"], "too long");
+    assert_eq!(error["error"]["message"], "prompt is too long: too long");
 }
 
 /// Counting a request's tokens needs no `max_tokens`, as Anthropic's does not;
@@ -425,4 +446,255 @@ async fn a_connection_sends_each_piece_when_it_is_written() {
         tokio::join!(tokio::net::TcpStream::connect(address), listener.accept());
     client.unwrap();
     assert!(stream.nodelay().unwrap());
+}
+
+/// The tokens of [`REPLY`]'s reasoning, a token a byte or tag.
+fn reasoning_tokens(state: &AppState) -> usize {
+    let tokens = state.tokenizer.encode(REASONING, false);
+    tokens.expect("encodes").get_ids().len()
+}
+
+#[tokio::test]
+async fn the_usage_says_what_was_reused_and_what_was_reasoning() {
+    let state = state();
+    let thought = reasoning_tokens(&state);
+    let ask = |stream: bool| {
+        json!({
+            "max_tokens": 1000, "messages": [{ "role": "user", "content": "look" }],
+            "input": "look", "stream": stream, "stream_options": { "include_usage": true },
+        })
+    };
+    // OpenAI's: the prompt whole, and the usage a stream was asked for in a
+    // chunk without a choice, the others saying they have none.
+    let whole = answer(&state, openai::chat_completions, ask(false), REPLY).await;
+    let mut events = answer(&state, openai::chat_completions, ask(true), REPLY).await;
+    let last = events.pop().expect("a last chunk");
+    assert_eq!(last["choices"], json!([]));
+    assert!(events.iter().all(|event| event["usage"].is_null()));
+    assert!(events.iter().all(|event| event.get("usage").is_some()));
+    assert!(
+        events
+            .iter()
+            .all(|event| event["choices"][0].get("logprobs") == Some(&Value::Null))
+    );
+    for usage in [&whole[0]["usage"], &last["usage"]] {
+        assert_eq!(usage["prompt_tokens_details"]["cached_tokens"], REUSED);
+        assert_eq!(
+            usage["completion_tokens_details"]["reasoning_tokens"],
+            thought
+        );
+    }
+    let prompt = whole[0]["usage"]["prompt_tokens"]
+        .as_u64()
+        .expect("a count") as usize;
+    let message = &whole[0]["choices"][0]["message"];
+    assert_eq!(message.get("refusal"), Some(&Value::Null));
+
+    let whole = answer(&state, responses::create, ask(false), REPLY).await;
+    let events = answer(&state, responses::create, ask(true), REPLY).await;
+    let last = events.last().expect("events");
+    assert_eq!(last["type"], "response.completed");
+    for response in [&whole[0], &last["response"]] {
+        let usage = &response["usage"];
+        assert_eq!(usage["input_tokens"], prompt);
+        assert_eq!(usage["input_tokens_details"]["cached_tokens"], REUSED);
+        assert_eq!(usage["output_tokens_details"]["reasoning_tokens"], thought);
+        assert_eq!(response["temperature"], 1.0);
+        assert_eq!(response["error"], Value::Null);
+        assert!(response["completed_at"].is_u64());
+    }
+
+    // Anthropic's: what was reused is not in `input_tokens`.
+    let whole = answer(&state, anthropic::messages, ask(false), REPLY).await;
+    let events = answer(&state, anthropic::messages, ask(true), REPLY).await;
+    let delta = events.iter().find(|event| event["type"] == "message_delta");
+    for usage in [&whole[0]["usage"], &delta.expect("a delta")["usage"]] {
+        assert_eq!(usage["input_tokens"], prompt - REUSED);
+        assert_eq!(usage["cache_read_input_tokens"], REUSED);
+        assert_eq!(usage["output_tokens_details"]["thinking_tokens"], thought);
+    }
+    // Before the request ran nothing was known to be reused.
+    assert_eq!(events[0]["message"]["usage"]["input_tokens"], prompt);
+}
+
+/// A caller that takes one call a turn gets the first, in every dialect.
+#[tokio::test]
+async fn a_reply_ends_with_its_first_call_when_one_is_all_that_is_taken() {
+    let state = state();
+    let body = |tools: Value, extra: Value| {
+        let mut body = json!({
+            "max_tokens": 1000, "messages": [{ "role": "user", "content": "look" }],
+            "input": "look", "tools": tools,
+        });
+        let extra = extra.as_object().expect("an object").clone();
+        body.as_object_mut().expect("an object").extend(extra);
+        body
+    };
+    let one = json!({ "parallel_tool_calls": false });
+    let tools = json!([
+        { "type": "function", "name": "read", "parameters": parameters() },
+        { "type": "function", "name": "now" },
+    ]);
+    let asked = body(tools.clone(), one.clone());
+    let whole = answer(&state, openai::chat_completions, asked, REPLY).await;
+    let choice = &whole[0]["choices"][0];
+    assert_eq!(
+        choice["message"]["tool_calls"].as_array().map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(choice["finish_reason"], "tool_calls");
+
+    let whole = answer(&state, responses::create, body(tools, one), REPLY).await;
+    let output = whole[0]["output"].as_array().expect("items");
+    let calls = output.iter().filter(|item| item["type"] == "function_call");
+    assert_eq!(calls.count(), 1);
+    assert_eq!(whole[0]["parallel_tool_calls"], false);
+
+    let tools = json!([{ "name": "read", "input_schema": parameters() }, { "name": "now" }]);
+    let one = json!({ "tool_choice": { "type": "auto", "disable_parallel_tool_use": true } });
+    let whole = answer(&state, anthropic::messages, body(tools, one), REPLY).await;
+    let content = whole[0]["content"].as_array().expect("blocks");
+    let calls = content.iter().filter(|block| block["type"] == "tool_use");
+    assert_eq!(calls.count(), 1);
+    assert_eq!(whole[0]["stop_reason"], "tool_use");
+}
+
+/// A reply cut off by the end of the context is told from one cut off by its
+/// caller's limit, where the dialect has a word for it.
+#[tokio::test]
+async fn a_reply_that_is_cut_off_says_by_what() {
+    let state = state();
+    let cut = || ClientEvent::Done(EngineFinish::Length);
+    let ask = |limit: u32, stream: bool| {
+        json!({
+            "max_tokens": limit, "max_output_tokens": limit, "stream": stream,
+            "messages": [{ "role": "user", "content": "x" }], "input": "x",
+        })
+    };
+    let room = state.context_length.expect("a context");
+    for (limit, reason) in [
+        (9, "max_tokens"),
+        (2 * room, "model_context_window_exceeded"),
+    ] {
+        let asked = ask(limit, false);
+        let whole = answer_ending(&state, anthropic::messages, asked, "Hm", cut()).await;
+        assert_eq!(whole[0]["stop_reason"], reason);
+    }
+    let events = answer_ending(&state, responses::create, ask(9, true), "Hm", cut()).await;
+    let last = events.last().expect("events");
+    assert_eq!(last["type"], "response.incomplete");
+    assert_eq!(last["response"]["status"], "incomplete");
+    assert_eq!(last["response"]["output"][0]["status"], "incomplete");
+}
+
+/// A worker looks for work while there is a client on the list.
+#[tokio::test]
+async fn a_client_that_leaves_is_taken_off_the_list() {
+    let state = state();
+    let body = json!({ "stream": true, "messages": [{ "role": "user", "content": "x" }] });
+    let bytes = Bytes::from(body.to_string());
+    let response = openai::chat_completions(State(state.clone()), bytes).await;
+    let waiting = || state.clients.lock().expect("clients").len();
+    assert_eq!(waiting(), 1);
+    drop(response);
+    assert_eq!(waiting(), 0);
+}
+
+/// A stream that fails ends with an event each client knows for one.
+#[tokio::test]
+async fn a_stream_that_fails_says_so() {
+    let state = state();
+    let ask = json!({ "input": "x", "stream": true });
+    for (last, code) in [
+        (
+            ClientEvent::Error("a card is gone".to_owned()),
+            "server_error",
+        ),
+        (
+            ClientEvent::Refused("too long".to_owned()),
+            "context_length_exceeded",
+        ),
+    ] {
+        let events = answer_ending(&state, responses::create, ask.clone(), "Hm", last).await;
+        let [.., error, failed] = events.as_slice() else {
+            panic!("{events:?}");
+        };
+        assert_eq!(error["type"], "error");
+        assert_eq!(error["code"], code);
+        assert_eq!(error["error"]["code"], code);
+        assert_eq!(failed["type"], "response.failed");
+        assert_eq!(failed["response"]["status"], "failed");
+        // It was still writing the only item.
+        assert_eq!(failed["response"]["output"], json!([]));
+        assert_eq!(failed["response"]["error"]["code"], code);
+        let numbers = events.iter().map(|event| event["sequence_number"].as_u64());
+        assert!(numbers.eq((0..events.len() as u64).map(Some)));
+    }
+}
+
+/// What no worker could ever hold is the caller's to shorten; a client sends
+/// a server's error again as it is.
+#[tokio::test]
+async fn a_prompt_no_worker_could_hold_is_too_long() {
+    let state = state();
+    let text = "x".repeat(1024 * 256 + 1);
+    let body = json!({ "max_tokens": 9, "messages": [{ "role": "user", "content": text }] });
+    let bytes = || Bytes::from(body.to_string());
+    let refused = openai::chat_completions(State(state.clone()), bytes()).await;
+    let error = refused.expect_err("too long").payload();
+    assert_eq!(error["error"]["type"], "invalid_request_error");
+    assert_eq!(error["error"]["code"], "context_length_exceeded");
+    let refused = anthropic::messages(State(state.clone()), bytes()).await;
+    let error = refused.expect_err("too long").payload();
+    assert_eq!(error["error"]["type"], "invalid_request_error");
+    let message = error["error"]["message"].as_str().expect("a message");
+    assert!(message.starts_with("prompt is too long: "), "{message}");
+}
+
+/// A raw completion is what the model wrote, tags and all, and after its
+/// prompt where the caller asked for that.
+#[tokio::test]
+async fn a_completion_is_verbatim_and_can_begin_with_its_prompt() {
+    let state = state();
+    let tokens = state.tokenizer.encode("ab", false).expect("encodes");
+    for (prompt, echo, expected) in [
+        (json!("ab"), json!(null), "\n c<think:t>"),
+        (json!("ab"), json!(true), "ab\n c<think:t>"),
+        (json!(tokens.get_ids()), json!(true), "ab\n c<think:t>"),
+    ] {
+        for stream in [json!(null), json!(true)] {
+            let body = json!({ "prompt": prompt, "echo": echo, "stream": stream, "top_k": -1 });
+            let events = answer(&state, openai::completions, body, "\n c<think:t>").await;
+            assert_eq!(joined(&events, "/choices/0/text"), expected);
+        }
+    }
+    let unknown = Bytes::from(json!({ "prompt": [999_999] }).to_string());
+    let refused = openai::completions(State(state.clone()), unknown).await;
+    let message = refused.expect_err("no such token").payload();
+    assert!(message.to_string().contains("999999"), "{message}");
+}
+
+#[tokio::test]
+async fn a_chat_request_for_what_is_not_served_is_refused() {
+    let state = state();
+    for extra in [
+        json!({ "logprobs": true }),
+        json!({ "top_logprobs": 2 }),
+        json!({ "functions": [{ "name": "f" }] }),
+        json!({ "modalities": ["text", "audio"] }),
+    ] {
+        let mut body = extra.clone();
+        body["messages"] = json!([{ "role": "user", "content": "x" }]);
+        let bytes = Bytes::from(body.to_string());
+        let refused = openai::chat_completions(State(state.clone()), bytes).await;
+        assert!(refused.is_err(), "{extra}");
+    }
+    // Their spellings of nothing are not.
+    let body = json!({
+        "messages": [{ "role": "user", "content": "x" }], "logprobs": false, "top_logprobs": null,
+        "functions": [], "modalities": ["text"], "stream": null, "suffix": null,
+        "response_format": { "type": "json_object" }, "presence_penalty": 0.5,
+    });
+    let whole = answer(&state, openai::chat_completions, body, "</think:t>yes").await;
+    assert_eq!(whole[0]["choices"][0]["message"]["content"], "yes");
 }

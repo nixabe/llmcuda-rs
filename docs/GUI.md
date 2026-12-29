@@ -168,7 +168,9 @@ the SDK for.
 | Linux | AMD | amdgpu sysfs and hwmon | utilisation, memory, temperature, power |
 
 A value a source does not have is shown as missing, not as zero. The server
-reports the same numbers at [`GET /v1/status`](API.md#status).
+reports the same numbers at [`GET /v1/status`](API.md#status), but leaves out
+cards that `CUDA_VISIBLE_DEVICES` or `HIP_VISIBLE_DEVICES` hides from it, which
+are shown here.
 
 ## Environment and secrets
 

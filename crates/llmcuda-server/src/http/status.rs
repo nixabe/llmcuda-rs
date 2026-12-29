@@ -10,8 +10,10 @@ use std::time::{Duration, Instant};
 use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
+use llmcuda_engine::backends::left_visible;
 use llmcuda_engine::{Totals, WorkerStatus};
-use llmcuda_monitor::{GpuSample, Os, Sample, Sampler};
+use llmcuda_model::DeviceBackend;
+use llmcuda_monitor::{Address, GpuSample, Only, Os, Sample, Sampler};
 use serde::Serialize;
 use tokio::sync::Mutex;
 
@@ -47,6 +49,23 @@ struct Look {
     sample: Arc<Sample>,
 }
 
+/// The cards `CUDA_VISIBLE_DEVICES` and its like leave the engine: those it
+/// hides are not this server's to report.
+fn visible() -> Only {
+    let of = |backend| {
+        let cards = left_visible(backend)?.into_iter();
+        let address = cards.map(|card| Address {
+            pci: card.pci,
+            luid: card.luid,
+        });
+        Some(address.collect())
+    };
+    Only {
+        nvidia: of(DeviceBackend::Cuda),
+        amd: of(DeviceBackend::Hip),
+    }
+}
+
 impl Host {
     pub(super) fn new() -> Self {
         Self {
@@ -65,7 +84,9 @@ impl Host {
         // without a thread, also when a driver does not answer.
         let looking = tokio::task::spawn_blocking(move || {
             let last = &mut *last;
-            let sampler = last.sampler.get_or_insert_with(Sampler::new);
+            let sampler = last
+                .sampler
+                .get_or_insert_with(|| Sampler::with_only(visible()));
             let this = Some(std::process::id());
             let before = last.look.take();
             if before.as_ref().is_none_or(|b| b.at.elapsed() > LONGEST) {

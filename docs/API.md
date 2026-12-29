@@ -652,9 +652,12 @@ the card and the system: [GUI.md](GUI.md#where-the-gpu-numbers-come-from) has
 the table, and the numbers are the same ones. On Windows a card that is not
 NVIDIA's has no temperature, power, clocks or fan.
 
-- `gpus` are all of the host's, whether the engine uses them or not. A worker's
-  `devices` are its backend's own numbers for its cards and are not places in
-  that list.
+- `gpus` are the host's, whether the engine uses them or not, less the cards
+  that `CUDA_VISIBLE_DEVICES` or `HIP_VISIBLE_DEVICES` hides from the engine.
+  AMD's runtime goes by `CUDA_VISIBLE_DEVICES` too where
+  `HIP_VISIBLE_DEVICES` is not set, and on Linux by `ROCR_VISIBLE_DEVICES`.
+  Cards of other makers are always listed. A worker's `devices` are its
+  backend's own numbers for its cards and are not places in that list.
 - `requests.total` and `tokens` count from the engine's start, so a rate is the
   difference between two answers. `cached_prompt` is the part of `prompt` that
   an earlier request had computed.

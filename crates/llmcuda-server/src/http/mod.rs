@@ -46,7 +46,7 @@ use axum::Router;
 use axum::response::sse::Event;
 use axum::routing::{get, post};
 use axum::serve::{Listener, ListenerExt};
-use llmcuda_engine::{Engine, RuntimeError, WorkerId};
+use llmcuda_engine::{Engine, RuntimeError, StepFailure, WorkerId};
 use llmcuda_sched::request::RequestId;
 use serde::Serialize;
 use tokenizers::Tokenizer;
@@ -440,6 +440,7 @@ async fn health() -> &'static str {
 /// interleave at whatever rate their own work allows. See
 /// `docs/BENCHMARKS.md`.
 fn worker_loop(state: AppState, worker: WorkerId) {
+    let mut failing = false;
     loop {
         if state
             .clients
@@ -456,6 +457,7 @@ fn worker_loop(state: AppState, worker: WorkerId) {
             // this is only reachable in a partially bound fleet.
             Ok(None) => std::thread::sleep(Duration::from_millis(1)),
             Ok(Some(step)) => {
+                failing = false;
                 // A client is registered *before* its request reaches the
                 // engine (see `generate`), so a non-empty client map does
                 // not mean there is work to do. Between those two moments
@@ -543,24 +545,31 @@ fn worker_loop(state: AppState, worker: WorkerId) {
                 }
             }
             Err(failure) => {
-                // A step failure is not attributable to one client, so every
-                // client this worker could have been serving is told. The
-                // other workers' loops are untouched: their sessions are on
-                // different cards and are still being served.
-                error!(worker = worker.0, "device scheduler failed: {failure}");
-                let mut clients = state.clients.lock().expect("client map poisoned");
-                let failed = clients
-                    .drain()
-                    .map(|(id, client)| {
-                        let _ = client.send(ClientEvent::Error(failure.to_string()));
-                        id
-                    })
-                    .collect::<Vec<_>>();
-                drop(clients);
-                for id in failed {
-                    state.engine.cancel(id);
+                // A worker whose device is gone fails every step it is asked
+                // for, also those with nothing in them, for as long as the
+                // others have clients: said once, and again with each request
+                // it takes down.
+                if !failing || !failure.requests.is_empty() {
+                    error!(worker = worker.0, "device scheduler failed: {failure}");
                 }
+                failing = true;
+                tell_lost(&state.clients, &failure);
+                std::thread::sleep(FAILED_STEP_WAIT);
             }
+        }
+    }
+}
+
+/// How long a worker whose step failed waits before its next.
+const FAILED_STEP_WAIT: Duration = Duration::from_millis(20);
+
+/// Tell the clients of the requests a failed step ended. The other workers'
+/// are on other cards, which go on serving them.
+fn tell_lost(clients: &ClientMap, failure: &StepFailure) {
+    let mut clients = clients.lock().expect("client map poisoned");
+    for id in &failure.requests {
+        if let Some(client) = clients.remove(id) {
+            let _ = client.send(ClientEvent::Error(failure.to_string()));
         }
     }
 }

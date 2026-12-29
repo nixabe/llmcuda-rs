@@ -1,6 +1,7 @@
 //! Why a request was not placed, or a step not run.
 
 use llmcuda_sched::error::AdmissionError;
+use llmcuda_sched::request::RequestId;
 
 use crate::serving::router::RoutingError;
 use crate::serving::worker::{WorkerExecutionError, WorkerId};
@@ -50,6 +51,22 @@ impl EngineExecutionError {
         }
     }
 }
+
+/// A step that failed, and the requests that ended with it: all its worker
+/// had, and no other worker's. The engine holds nothing of them any more.
+#[derive(Debug)]
+pub struct StepFailure {
+    pub error: EngineExecutionError,
+    pub requests: Vec<RequestId>,
+}
+
+impl core::fmt::Display for StepFailure {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}", self.error)
+    }
+}
+
+impl core::error::Error for StepFailure {}
 
 impl From<PlacementError> for EngineExecutionError {
     fn from(error: PlacementError) -> Self {

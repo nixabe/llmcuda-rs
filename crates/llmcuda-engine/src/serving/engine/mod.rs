@@ -12,6 +12,6 @@ mod step;
 #[cfg(test)]
 mod tests;
 
-pub use error::{EngineExecutionError, PlacementError};
+pub use error::{EngineExecutionError, PlacementError, StepFailure};
 pub use fleet::{Engine, WorkerPlan};
 pub use place::Placement;

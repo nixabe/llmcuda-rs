@@ -37,7 +37,6 @@ impl Worker {
         }
         // Granted for prompt the runtime then said it already had.
         let mut not_run = 0;
-        let mut refused = SmallVec::new();
         let mut begun = SmallVec::new();
         let mut index = 0;
         while let Some(item) = self.batch_scratch.prefills.get(index) {
@@ -68,7 +67,7 @@ impl Worker {
                     Err(error) => {
                         self.cancel(id);
                         self.batch_scratch.prefills.remove(index);
-                        refused.push((id, error));
+                        self.refused.push((id, error));
                         continue;
                     }
                 }
@@ -157,9 +156,22 @@ impl Worker {
             stopped: step.stopped,
             retained: step.retained,
             decisions: step.decisions,
-            refused,
+            refused: std::mem::take(&mut self.refused),
             begun,
         })
+    }
+
+    /// Let go of every request this worker had when a step failed, and say
+    /// which they were: what the step would have given each is lost, so none
+    /// of them can go on.
+    pub(crate) fn abandon(&mut self) -> Vec<RequestId> {
+        let refused = std::mem::take(&mut self.refused);
+        let mut lost: Vec<RequestId> = self.scheduler.requests().collect();
+        for &id in &lost {
+            self.cancel(id);
+        }
+        lost.extend(refused.into_iter().map(|(id, _)| id));
+        lost
     }
 
     /// Give the runtime a request that begins. Returns how many of its

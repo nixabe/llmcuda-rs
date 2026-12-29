@@ -16,6 +16,7 @@ use llmcuda_sched::ngram_mod::NgramModConfig;
 use llmcuda_sched::request::{BatchDescription, NewRequest, RequestId};
 use llmcuda_sched::scheduler::Scheduler;
 use llmcuda_sched::spec::SelfSpecConfig;
+use smallvec::SmallVec;
 
 use super::config::{Devices, ServingConfig, Speculation, WorkerId};
 use crate::cache::snapshots::SnapshotSlots;
@@ -45,6 +46,9 @@ pub struct Worker {
     /// A run of steps that carry prompt and decode nothing: when it began,
     /// with the device idle, and the prompt tokens so far.
     pub(super) prompt_run: Option<(Instant, u32)>,
+    /// Requests the runtime would not take in the step in progress. Here and
+    /// not in the step, for one that fails after it has let go of them.
+    pub(super) refused: SmallVec<[(RequestId, RuntimeError); 1]>,
 }
 
 pub(super) struct CacheReservation {
@@ -96,6 +100,7 @@ impl Worker {
         Self {
             board,
             prompt_run: None,
+            refused: SmallVec::new(),
             id,
             devices,
             cache,

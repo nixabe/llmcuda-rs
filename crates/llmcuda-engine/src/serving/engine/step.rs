@@ -2,10 +2,11 @@
 
 use std::sync::Arc;
 
+use llmcuda_sched::request::RequestId;
 use smallvec::SmallVec;
 use tracing::{debug, warn};
 
-use super::error::EngineExecutionError;
+use super::error::{EngineExecutionError, StepFailure};
 use super::fleet::Engine;
 use crate::cache::prefix::SequenceChain;
 use crate::cache::snapshots::SequenceSnapshot;
@@ -106,23 +107,60 @@ impl Engine {
     ///
     /// `Ok(None)` means the worker has no device bound and there was nothing
     /// to step.
-    pub fn step_worker(
-        &self,
-        worker: WorkerId,
-    ) -> Result<Option<DeviceStep>, EngineExecutionError> {
+    pub fn step_worker(&self, worker: WorkerId) -> Result<Option<DeviceStep>, StepFailure> {
         let mut step = {
             let Some(mut guard) = self.worker(worker) else {
-                return Err(EngineExecutionError::MissingWorker(worker));
+                return Err(StepFailure {
+                    error: EngineExecutionError::MissingWorker(worker),
+                    requests: Vec::new(),
+                });
             };
             if !guard.is_device_bound() {
                 return Ok(None);
             }
-            guard
-                .step_device()
-                .map_err(|source| EngineExecutionError::Worker { worker, source })?
+            match guard.step_device() {
+                Ok(step) => step,
+                Err(source) => {
+                    let requests = guard.abandon();
+                    drop(guard);
+                    let error = EngineExecutionError::Worker { worker, source };
+                    return Err(self.lost(worker, error, requests));
+                }
+            }
         };
-        self.apply_step(worker, &mut step)?;
+        if let Err(error) = self.apply_step(worker, &mut step) {
+            // Those that ended with the step are not the worker's any more,
+            // and nobody has been told of them.
+            let guard = self.worker(worker);
+            let mut requests = guard.map_or_else(Vec::new, |mut guard| guard.abandon());
+            requests.extend(&step.completed);
+            requests.extend(step.refused.iter().map(|(request, _)| request));
+            return Err(self.lost(worker, error, requests));
+        }
         Ok(Some(step))
+    }
+
+    /// Forget `requests`, which ended with a step of `worker`'s that failed.
+    fn lost(
+        &self,
+        worker: WorkerId,
+        error: EngineExecutionError,
+        requests: Vec<RequestId>,
+    ) -> StepFailure {
+        for &request in &requests {
+            self.forget(worker, request);
+        }
+        StepFailure { error, requests }
+    }
+
+    /// Drop what is kept of a request beside its worker: its chain, and its
+    /// hold on the blocks it began with.
+    fn forget(&self, worker: WorkerId, request: RequestId) {
+        self.request_chains.lock().remove(&(worker, request));
+        let hashes = self.request_refs.lock().remove(&(worker, request));
+        if let Some(hashes) = hashes {
+            self.prefixes(worker).tree().decr_ref_chain(&hashes);
+        }
     }
 
     /// Fold one worker's completed step into the shared cache bookkeeping.
@@ -164,11 +202,7 @@ impl Engine {
         }
         let refused = step.refused.iter().map(|(request, _)| request);
         for request in step.completed.iter().chain(refused) {
-            self.request_chains.lock().remove(&(worker, *request));
-            let hashes = self.request_refs.lock().remove(&(worker, *request));
-            if let Some(hashes) = hashes {
-                self.prefixes(worker).tree().decr_ref_chain(&hashes);
-            }
+            self.forget(worker, *request);
         }
         Ok(())
     }
@@ -194,7 +228,7 @@ impl Engine {
                 .filter_map(|(worker, handle)| match handle.join() {
                     Ok(Ok(Some(step))) => Some(Ok((worker, step))),
                     Ok(Ok(None)) => None,
-                    Ok(Err(error)) => Some(Err(error)),
+                    Ok(Err(failure)) => Some(Err(failure.error)),
                     Err(_) => Some(Err(EngineExecutionError::WorkerPanicked(worker))),
                 })
                 .collect()

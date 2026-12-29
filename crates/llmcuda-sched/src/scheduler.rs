@@ -127,6 +127,11 @@ impl Scheduler {
         self.running.len()
     }
 
+    /// Every request it holds, running or waiting.
+    pub fn requests(&self) -> impl Iterator<Item = RequestId> + '_ {
+        self.running.iter().chain(&self.waiting).map(|r| r.id)
+    }
+
     pub fn is_running(&self, id: RequestId) -> bool {
         self.running.iter().any(|r| r.id == id)
     }

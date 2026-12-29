@@ -698,3 +698,30 @@ async fn a_chat_request_for_what_is_not_served_is_refused() {
     let whole = answer(&state, openai::chat_completions, body, "</think:t>yes").await;
     assert_eq!(whole[0]["choices"][0]["message"]["content"], "yes");
 }
+
+/// Three cards share one list of clients, and a step that fails on one is
+/// nothing to those of the others.
+#[test]
+fn a_failed_step_ends_its_own_workers_requests_alone() {
+    let clients = ClientMap::default();
+    let mut waiting = Vec::new();
+    for id in 0..3 {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        clients
+            .lock()
+            .expect("clients")
+            .insert(RequestId(id), sender);
+        waiting.push(receiver);
+    }
+    let failure = StepFailure {
+        error: llmcuda_engine::EngineExecutionError::WorkerPanicked(WorkerId(1)),
+        requests: vec![RequestId(1), RequestId(7)],
+    };
+    tell_lost(&clients, &failure);
+    assert!(matches!(waiting[1].try_recv(), Ok(ClientEvent::Error(_))));
+    for other in [0, 2] {
+        assert!(waiting[other].try_recv().is_err(), "nothing was sent");
+        assert!(!waiting[other].is_closed(), "it still waits");
+    }
+    assert_eq!(clients.lock().expect("clients").len(), 2);
+}

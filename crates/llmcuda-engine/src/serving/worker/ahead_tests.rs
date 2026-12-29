@@ -24,6 +24,8 @@ const REACHING: Duration = Duration::from_millis(20);
 const BLOCKS: u32 = 256;
 /// The longest prompt the stand-in takes.
 const LONGEST: u32 = 32 * PIECE;
+/// A step with this request in it fails.
+const BROKEN: RequestId = RequestId(666);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Asked {
@@ -92,6 +94,9 @@ impl ModelRuntime for StandIn {
     }
 
     fn execute(&mut self, scheduled: BatchDescription) -> Result<RuntimeStep, RuntimeError> {
+        if scheduled.prefills.iter().any(|item| item.id == BROKEN) {
+            return Err(self.refuse("the step"));
+        }
         let mut generated = SmallVec::new();
         for item in &scheduled.decodes {
             self.note(Asked::Decode(item.id));
@@ -346,5 +351,33 @@ fn a_request_the_model_does_not_take_ends_alone() {
     assert!(
         !log.iter()
             .any(|a| matches!(a, Asked::Prompt(id, ..) if *id == long))
+    );
+}
+
+/// Whoever waits for a request of a step that failed is told by its id, also
+/// of one the model had turned away before the step did.
+#[test]
+fn a_failed_step_gives_up_every_request_the_worker_had() {
+    let (mut worker, _) = worker(0);
+    // First, for the long one to share its step and not to fill one.
+    ask(&mut worker, BROKEN.0, 256, 1);
+    let refused = ask(&mut worker, 1, LONGEST + PIECE, 1);
+    // More than run at once, so that some wait.
+    let others = [3, 4, 5].map(|id| ask(&mut worker, id, 256, 1));
+    assert!(worker.step_device().is_err());
+    assert_eq!(worker.refused.len(), 1, "it was let go of before that");
+    let mut lost = worker.abandon();
+    lost.sort_by_key(|id| id.0);
+    for id in [refused, BROKEN].into_iter().chain(others) {
+        assert!(lost.contains(&id), "{id:?} of {lost:?}");
+    }
+    assert_eq!(lost.len(), 5, "each once");
+    assert_eq!(worker.scheduler().requests().count(), 0);
+    assert_eq!(worker.kv_utilization(), 0.0);
+    // And it goes on with the next.
+    ask(&mut worker, 9, 256, 1);
+    assert_eq!(
+        worker.step_device().unwrap().completed.as_slice(),
+        [RequestId(9)]
     );
 }

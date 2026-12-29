@@ -49,6 +49,18 @@ pub(super) struct ModelList {
     last_id: String,
 }
 
+/// What a model reads beside text: a tower that takes video takes images too.
+fn input_modalities(images: bool, video: bool) -> Vec<&'static str> {
+    let mut modalities = vec!["text"];
+    if images {
+        modalities.push("image");
+    }
+    if video {
+        modalities.push("video");
+    }
+    modalities
+}
+
 fn card(state: &AppState) -> ModelCard {
     ModelCard {
         id: state.model.to_string(),
@@ -60,11 +72,10 @@ fn card(state: &AppState) -> ModelCard {
         created_at: "1970-01-01T00:00:00Z",
         max_model_len: state.context_length,
         architecture: ModelArchitecture {
-            input_modalities: if state.vision.is_some() {
-                vec!["text", "image"]
-            } else {
-                vec!["text"]
-            },
+            input_modalities: input_modalities(
+                state.vision.is_some(),
+                state.vision.as_ref().is_some_and(|v| v.video.is_some()),
+            ),
             output_modalities: if state.decisions {
                 vec!["decisions"]
             } else {
@@ -95,4 +106,16 @@ pub(super) async fn retrieve(
     }
     let message = format!("the model `{id}` is not served here; `{}` is", state.model);
     Err(ApiError::new(StatusCode::NOT_FOUND, Dialect::OpenAi, message).with_code("model_not_found"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tower_that_takes_video_says_so() {
+        assert_eq!(input_modalities(false, false), ["text"]);
+        assert_eq!(input_modalities(true, false), ["text", "image"]);
+        assert_eq!(input_modalities(true, true), ["text", "image", "video"]);
+    }
 }

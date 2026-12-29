@@ -604,7 +604,8 @@ model per process; the field is not a selector.
 
 The card has the fields of OpenAI's and Anthropic's lists, and `max_model_len`
 (vLLM's name): the tokens one slot of the smallest worker has room for, prompt
-and reply together.
+and reply together. `architecture.input_modalities` has `image` with `--mmproj`,
+and `video` too where the model takes it ([Image input](#image-input)).
 
 ## Status
 

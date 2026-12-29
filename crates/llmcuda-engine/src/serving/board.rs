@@ -15,6 +15,7 @@ use llmcuda_sched::scheduler::Scheduler;
 use parking_lot::Mutex;
 
 use crate::cache::{Held, PrefixCache, Prompt};
+use crate::serving::engine::WorkerStatus;
 use crate::serving::router::{Candidate, Resume};
 use crate::serving::worker::{Devices, WorkerId};
 
@@ -53,6 +54,27 @@ impl Costs {
     }
 }
 
+/// What a worker has done since it started.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Totals {
+    /// Requests it began on.
+    pub requests: u64,
+    /// Tokens of their prompts, and those of them that were computed for an
+    /// earlier request.
+    pub prompt_tokens: u64,
+    pub cached_tokens: u64,
+    pub generated_tokens: u64,
+}
+
+impl Totals {
+    pub fn add(&mut self, more: Self) {
+        self.requests += more.requests;
+        self.prompt_tokens += more.prompt_tokens;
+        self.cached_tokens += more.cached_tokens;
+        self.generated_tokens += more.generated_tokens;
+    }
+}
+
 /// One worker's board.
 pub(crate) struct Board {
     id: WorkerId,
@@ -72,6 +94,9 @@ struct Posted {
     /// if they were not coming.
     coming: Vec<(RequestId, Session)>,
     costs: Costs,
+    totals: Totals,
+    /// Whether its last step failed.
+    failing: bool,
 }
 
 impl Board {
@@ -83,6 +108,8 @@ impl Board {
                 outlook: Outlook::idle(scheduler.capacity()),
                 coming: Vec::new(),
                 costs: Costs::default(),
+                totals: Totals::default(),
+                failing: false,
             }),
             kept_here: OnceLock::new(),
         }
@@ -101,6 +128,7 @@ impl Board {
             outlook,
             coming,
             costs,
+            ..
         } = &mut *posted;
         scheduler.outlook_into(outlook);
         costs.prompt = outlook.pace.prompt_cost();
@@ -133,6 +161,37 @@ impl Board {
             Some(before) => before + RESTORE_WEIGHT * (each - before),
             None => each,
         });
+    }
+
+    /// A step went through, and did `work`.
+    pub(crate) fn worked(&self, work: Totals) {
+        let mut posted = self.posted.lock();
+        posted.totals.add(work);
+        posted.failing = false;
+    }
+
+    pub(crate) fn failed(&self) {
+        self.posted.lock().failing = true;
+    }
+
+    /// How it stands, on a card called `card`.
+    pub(crate) fn status(&self, card: String) -> WorkerStatus {
+        let posted = self.posted.lock();
+        let outlook = &posted.outlook;
+        let config = &outlook.capacity.config;
+        let tokens = |blocks: u32| u64::from(blocks) * u64::from(config.block_size());
+        WorkerStatus {
+            worker: self.id,
+            devices: self.devices.clone(),
+            card,
+            slots: config.max_concurrent_decodes(),
+            running: outlook.running.len(),
+            waiting: outlook.waiting.len(),
+            context_tokens: tokens(outlook.capacity.blocks),
+            free_context_tokens: tokens(outlook.free_blocks),
+            failing: posted.failing,
+            totals: posted.totals,
+        }
     }
 
     pub(crate) fn costs(&self) -> Costs {

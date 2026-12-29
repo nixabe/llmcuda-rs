@@ -13,6 +13,7 @@ use llmcuda_sched::scheduler::Scheduler;
 use super::*;
 use crate::cache::prefix::SequenceChain;
 use crate::cache::{Held, PrefixCache, Prompt};
+use crate::serving::board::Totals;
 use crate::serving::worker::{DeviceId, Worker, WorkerId};
 
 /// A small pool, so capacity limits are reachable in a test.
@@ -375,4 +376,42 @@ fn a_request_on_its_way_counts_before_it_arrives() {
     let refuse = |_: &mut Worker, _| Err::<RequestId, ()>(());
     assert!(e.admit_on(to, &lost, refuse).is_err());
     assert_eq!(e.candidates(&lost, &[])[to.0 as usize].sessions, 0);
+}
+
+#[test]
+fn how_a_worker_stands_is_told_while_it_is_in_a_step() {
+    let e = uneven();
+    let placed = e.place(req(1, 500, 60_000), &[]).unwrap();
+    assert_eq!(placed.worker, WorkerId(0));
+    let waits = &e.status()[0];
+    assert_eq!((waits.running, waits.waiting), (0, 1));
+    assert_eq!(
+        (waits.context_tokens, waits.free_context_tokens),
+        (2048, 2048)
+    );
+    // As its thread holds it for the whole of a step.
+    let mut held = e.worker(WorkerId(0)).unwrap();
+    held.step();
+    let board = held.board();
+    board.worked(Totals {
+        requests: 1,
+        prompt_tokens: 500,
+        cached_tokens: 256,
+        generated_tokens: 3,
+    });
+    board.failed();
+    let status = e.status();
+    let [first, second] = status.as_slice() else {
+        panic!("{status:?}");
+    };
+    assert_eq!((first.running, first.waiting, first.slots), (1, 0, 2));
+    // Its half of the card is its own until it ends.
+    assert_eq!(first.free_context_tokens, 1024);
+    assert_eq!(first.totals.cached_tokens, 256);
+    assert!(first.failing && !second.failing);
+    assert_eq!(second.devices, DeviceId::hip(0).into());
+    assert_eq!(second.context_tokens, 32 * 256);
+    assert_eq!(second.totals, Totals::default());
+    board.worked(Totals::default());
+    assert!(!e.status()[0].failing);
 }

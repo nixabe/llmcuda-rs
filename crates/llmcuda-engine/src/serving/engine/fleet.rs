@@ -51,6 +51,8 @@ pub struct Engine {
     pub(super) workers: Vec<Mutex<Worker>>,
     /// How each worker stood after its last step, in their order.
     pub(super) boards: Vec<Arc<Board>>,
+    /// Each worker's [`WorkerPlan::card`].
+    pub(super) cards: Vec<String>,
     /// What the workers of each backend can resume from.
     ///
     /// Apart by backend: a snapshot is in the page-locked memory of the
@@ -165,6 +167,7 @@ impl Engine {
                 plans.iter().position(same).expect("itself at least")
             })
             .collect();
+        let cards = plans.iter().map(|plan| plan.card.clone()).collect();
         let workers: Vec<Worker> = plans
             .into_iter()
             .enumerate()
@@ -183,6 +186,7 @@ impl Engine {
         Self {
             boards: workers.iter().map(|w| Arc::clone(w.board())).collect(),
             workers: workers.into_iter().map(Mutex::new).collect(),
+            cards,
             prefixes,
             group,
             alike,

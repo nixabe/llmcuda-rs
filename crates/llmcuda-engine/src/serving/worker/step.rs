@@ -11,6 +11,7 @@ use super::error::WorkerExecutionError;
 use super::host::{PendingSequence, Worker};
 use crate::cache::snapshots::SequenceSnapshot;
 use crate::serving::Executed;
+use crate::serving::board::Totals;
 use crate::serving::runtime::{DeviceStep, RuntimeError};
 
 impl Worker {
@@ -38,6 +39,7 @@ impl Worker {
         // Granted for prompt the runtime then said it already had.
         let mut not_run = 0;
         let mut begun = SmallVec::new();
+        let mut work = Totals::default();
         let mut index = 0;
         while let Some(item) = self.batch_scratch.prefills.get(index) {
             let (id, granted) = (item.id, item.tokens);
@@ -50,16 +52,22 @@ impl Worker {
                     .snapshot
                     .as_ref()
                     .map_or(0, |hold| hold.snapshot().position() as u32);
+                let mut begin = |reused: u32| {
+                    begun.push((id, reused));
+                    work.requests += 1;
+                    work.prompt_tokens += u64::from(prompt_tokens);
+                    work.cached_tokens += u64::from(reused);
+                };
                 match self.hand_over(pending) {
                     // A runtime that resumed a sequence of its own: the
                     // scheduler learns of it only now, its first grant
                     // already made, and counts the prefix from here.
                     Ok(computed) if computed > 0 => {
-                        begun.push((id, computed));
+                        begin(computed);
                         self.scheduler.credit_prefix(id, computed);
                         not_run += granted.saturating_sub(prompt_tokens.saturating_sub(computed));
                     }
-                    Ok(_) => begun.push((id, restored)),
+                    Ok(_) => begin(restored),
                     // Without its thread the worker serves nobody.
                     Err(error @ RuntimeError::RuntimeStopped) => return Err(error.into()),
                     // Too long for the model's passes, or no room for its
@@ -148,6 +156,8 @@ impl Worker {
         }
         self.batch_scratch = std::mem::take(&mut step.scheduled);
         self.post();
+        work.generated_tokens = step.generated.len() as u64;
+        self.board.worked(work);
         Ok(DeviceStep {
             decode_items,
             prefill_items,

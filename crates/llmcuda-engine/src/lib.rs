@@ -70,10 +70,12 @@ pub use models::qwen35moe::state::SequenceState;
 pub use models::qwen35moe::weights::{DeviceWeights, LoadError, LoadReport, TensorPlacement};
 pub use sampling::{Sampler, SamplingParams};
 #[cfg(feature = "device")]
+pub use serving::board::Totals;
+#[cfg(feature = "device")]
 pub use serving::decision::DecisionSpans;
 #[cfg(feature = "device")]
 pub use serving::engine::{
-    Engine, EngineExecutionError, Placement, PlacementError, StepFailure, WorkerPlan,
+    Engine, EngineExecutionError, Placement, PlacementError, StepFailure, WorkerPlan, WorkerStatus,
 };
 #[cfg(feature = "device")]
 pub use serving::router::{Candidate, Resume, RoutingError};

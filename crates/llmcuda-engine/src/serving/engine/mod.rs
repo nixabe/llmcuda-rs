@@ -8,6 +8,7 @@
 mod error;
 mod fleet;
 mod place;
+mod status;
 mod step;
 #[cfg(test)]
 mod tests;
@@ -15,3 +16,4 @@ mod tests;
 pub use error::{EngineExecutionError, PlacementError, StepFailure};
 pub use fleet::{Engine, WorkerPlan};
 pub use place::Placement;
+pub use status::WorkerStatus;

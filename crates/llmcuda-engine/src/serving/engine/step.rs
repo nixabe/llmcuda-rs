@@ -122,6 +122,7 @@ impl Engine {
                 Ok(step) => step,
                 Err(source) => {
                     let requests = guard.abandon();
+                    guard.board().failed();
                     drop(guard);
                     let error = EngineExecutionError::Worker { worker, source };
                     return Err(self.lost(worker, error, requests));

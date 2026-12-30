@@ -8,21 +8,21 @@ use llmcuda_backend::{Backend, KernelLaunch, PushArg};
 use super::super::inkling::{InklingError, cfg};
 use super::super::muse::Act22;
 use super::kernels::NemoKernels;
-use super::products::WARPS;
+use super::products::{SINGLE_ROWS, WARPS};
 use super::rows::address;
 use super::stack::{RUNS, StackArg, TakenRun, WiredRun};
 use crate::dev::{Cuda, CudaSlice, CudaStream};
 
 /// How many rows of activations there are kernels for. Those of any format
 /// are as fast with two rows, and faster with three.
-pub const PLAIN_ROWS: [usize; 2] = [1, 4];
+pub const PLAIN_ROWS: [usize; 4] = [1, 4, 5, 6];
 
 /// Whether these kernels are the ones for `matrices` of `k` columns, all in
 /// their formats, and so many rows of activations. The others give the same
 /// bits, so it is which is faster (`bench_nemo_gemv`): a single matrix's own
 /// launch is for one row and where it is narrow.
 pub(super) fn is_plain_for(matrices: usize, positions: usize, k: usize) -> bool {
-    let own = matrices == 1 && (positions == 1 || k <= 1024);
+    let own = matrices == 1 && positions <= SINGLE_ROWS && (positions == 1 || k <= 1024);
     PLAIN_ROWS.contains(&positions) && !own
 }
 

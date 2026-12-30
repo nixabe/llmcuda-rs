@@ -181,3 +181,5 @@ __device__ __forceinline__ void npl_block(const NemoStack& of, const signed char
     }
 NEMO_PLAIN(1, 5)
 NEMO_PLAIN(4, 3)
+NEMO_PLAIN(5, 3)
+NEMO_PLAIN(6, 3)

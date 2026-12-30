@@ -257,7 +257,7 @@ impl NemoCards {
         tokens: &[u32],
     ) -> Res<()> {
         if self.cards.iter().any(|card| card.pass.drafts.is_none())
-            || tokens.len() > GEMV_MAX_ROWS
+            || tokens.len() > GEMV_MAX_ROWS.min(each.len() + NemoPass::DRAFTED)
             || sequences.len() != each.len()
         {
             return Err(err("a pass that keeps no rows' states"));

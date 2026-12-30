@@ -6,7 +6,7 @@ use llmcuda_backend::Backend;
 
 use super::super::inkling::InklingError;
 use super::plain::PLAIN_ROWS;
-use super::products::GEMV_MAX_ROWS;
+use super::products::{GEMV_MAX_ROWS, SINGLE_ROWS};
 use super::step::Meet;
 use crate::dev::{Cuda, CudaContext, CudaFunction};
 
@@ -36,7 +36,7 @@ const SRC: &str = concat!(
 pub struct NemoKernels {
     pub(super) quant22: CudaFunction,
     /// By format (those of `LowBit`, then Q8_0), then by rows.
-    pub(super) gemv: [[CudaFunction; GEMV_MAX_ROWS]; 6],
+    pub(super) gemv: [[CudaFunction; SINGLE_ROWS]; 6],
     /// By format, as `gemv`.
     pub(super) half: [CudaFunction; 6],
     pub(super) gemv_bf16: CudaFunction,
@@ -101,15 +101,15 @@ impl NemoKernels {
         })?;
         let m = Cuda::load(ctx, &ptx)?;
         let k = |name: &str| Cuda::kernel(&m, name);
+        let of_rows = |name: &str, rows: usize| k(&format!("{name}_r{rows}"));
         let by_rows = |name: &str| -> Result<[CudaFunction; GEMV_MAX_ROWS], InklingError> {
-            Ok([
-                k(&format!("{name}_r1"))?,
-                k(&format!("{name}_r2"))?,
-                k(&format!("{name}_r3"))?,
-                k(&format!("{name}_r4"))?,
-            ])
+            let of = |rows| of_rows(name, rows);
+            Ok([of(1)?, of(2)?, of(3)?, of(4)?, of(5)?, of(6)?])
         };
-        let gemv = |f: &str| by_rows(&format!("nemo_gemv_{f}"));
+        let gemv = |f: &str| -> Result<[CudaFunction; SINGLE_ROWS], InklingError> {
+            let of = |rows| of_rows(&format!("nemo_gemv_{f}"), rows);
+            Ok([of(1)?, of(2)?, of(3)?, of(4)?])
+        };
         Ok(Self {
             quant22: k("muse_quant22")?,
             gemv: [
@@ -132,7 +132,12 @@ impl NemoKernels {
             gemv_f32: k("nemo_gemv_f32")?,
             widen: k("nemo_widen")?,
             stack: [by_rows("nemo_stack")?, by_rows("nemo_stack_q6k")?],
-            plain: [k("nemo_plain_r1")?, k("nemo_plain_r4")?],
+            plain: [
+                k("nemo_plain_r1")?,
+                k("nemo_plain_r4")?,
+                k("nemo_plain_r5")?,
+                k("nemo_plain_r6")?,
+            ],
             fan_out: k("nemo_fan_out")?,
             step: k("nemo_step")?,
             step_narrow: k("nemo_step_narrow")?,

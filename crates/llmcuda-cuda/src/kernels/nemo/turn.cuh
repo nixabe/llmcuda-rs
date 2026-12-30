@@ -4,7 +4,7 @@
 // same order of every sum: the state, the history and the output are their
 // bits.
 //
-// A pass's rows are one sequence's, or those of up to four, one's after the
+// A pass's rows are one sequence's, or those of several, one's after the
 // other's: a block has a head of one sequence, and walks down its rows alone.
 // So sequences run beside each other, and a row's bits are the ones it has
 // without the others.
@@ -16,8 +16,8 @@
 // norms what the query read.
 //
 // `kept`, if any, takes the history and then the state as they are after each
-// row but a sequence's last, `apart` floats from one row's of the pass to the
-// next: where a drafted row may turn out not to stand.
+// row but a sequence's last, one such row's `apart` floats behind the other's:
+// where a drafted row may turn out not to stand.
 // `gate` `[rows][heads][ND_V]`, `norm` `[heads][ND_V]`; the output as
 // `nemo_gated_norm`'s. grid: (heads, sequences).
 //
@@ -25,8 +25,8 @@
 // (`NemoRows` says why), and the row its own end before. Mirrors `RunsArg` of
 // `delta.rs`.
 struct NdRuns {
-    unsigned long long hist[4], state[4];
-    int end[4];
+    unsigned long long hist[NEMO_FEW], state[NEMO_FEW];
+    int end[NEMO_FEW];
 };
 extern "C" __global__ void __launch_bounds__(256) nemo_turn(
     const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
@@ -100,7 +100,8 @@ extern "C" __global__ void __launch_bounds__(256) nemo_turn(
             }
         }
         if (kept && r + 1 < end) {
-            float* after = kept + (long long)r * apart;
+            // Of each sequence before this one there is a row less.
+            float* after = kept + (long long)(r - run) * apart;
             if (taps) {
                 float4* h = (float4*)(after + my.ch);
                 h[0] = x0;

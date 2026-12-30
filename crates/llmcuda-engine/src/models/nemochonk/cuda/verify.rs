@@ -20,23 +20,32 @@ use super::pass::NemoPass;
 use super::state::{NemoCheckpoint, NemoState};
 use super::weights::is_narrow;
 use super::{Res, err};
+use crate::drafting::together::Pace;
 
-/// Rows of a pass that may be taken back.
-const DRAFTED: usize = GEMV_MAX_ROWS - 1;
+/// Rows of a pass that may be taken back, of all its sequences together.
+pub(super) const DRAFTED: usize = 3;
 /// Sequences the MTP block drafts for in one pass.
-pub(super) const DRAFTED_TOGETHER: usize = 2;
+pub(super) const DRAFTED_TOGETHER: usize = Pace::MOST;
 
 /// What a pass has for drafts beside its scratch.
 pub(super) struct DraftParts {
-    /// The recurrent layers' states after each row but the last,
+    /// The recurrent layers' states after each row but a sequence's last,
     /// `[DRAFTED][..]` in the order of a checkpoint.
     kept: CudaSlice<f32>,
+    /// Rows of each of the last pass's sequences.
+    each: SmallVec<[usize; GEMV_MAX_ROWS]>,
     /// What the drafter's choice is read from, on the card and here.
     sure: CudaSlice<u32>,
     parts: Vec<u32>,
 }
 
 impl DraftParts {
+    /// A pass begins over so many rows of `each` of its sequences.
+    pub(super) fn begin(&mut self, each: impl Iterator<Item = usize>) {
+        self.each.clear();
+        self.each.extend(each);
+    }
+
     /// Where the layer whose floats start at `at` of a checkpoint leaves
     /// its states.
     pub(super) fn kept_at(&mut self, at: usize) -> DeltaKept<'_> {
@@ -49,12 +58,17 @@ impl DraftParts {
 }
 
 impl NemoPass {
+    /// Rows of a [`Self::verify`] that may be taken back, of all its
+    /// sequences together.
+    pub const DRAFTED: usize = DRAFTED;
+
     /// This pass, for drafting and verifying too.
     pub fn with_drafts(mut self, stream: &Arc<CudaStream>, model: &NemoModel) -> Res<Self> {
         let floats = DRAFTED * NemoCheckpoint::floats(model);
         let sure = DRAFTED_TOGETHER * 4 * model.vocab().div_ceil(SURE_PART);
         self.drafts = Some(DraftParts {
             kept: Cuda::alloc_zeros::<f32>(stream, floats).map_err(err)?,
+            each: SmallVec::new(),
             sure: Cuda::alloc_zeros::<u32>(stream, sure).map_err(err)?,
             parts: vec![0; sure],
         });
@@ -67,8 +81,8 @@ impl NemoPass {
         4 * DRAFTED * states
     }
 
-    /// [`Self::run`] of at most [`GEMV_MAX_ROWS`] tokens with every row's
-    /// logits, of which any but the first may be taken back by
+    /// [`Self::run`] of a token and at most [`Self::DRAFTED`] behind it with
+    /// every row's logits, of which any but the first may be taken back by
     /// [`Self::stand`].
     pub fn verify(
         &mut self,
@@ -90,7 +104,8 @@ impl NemoPass {
         rows: &[usize],
         tokens: &[u32],
     ) -> Res<()> {
-        if self.drafts.is_none() || !is_narrow(tokens.len()) || states.len() != rows.len() {
+        let few = is_narrow(tokens.len()) && tokens.len() <= rows.len() + DRAFTED;
+        if self.drafts.is_none() || !few || states.len() != rows.len() {
             return Err(err("a pass that keeps no rows' states"));
         }
         let turns = states.iter_mut().zip(rows);
@@ -128,7 +143,14 @@ impl NemoPass {
         if stand == rows {
             return Ok(());
         }
-        let at = (from + stand - 1) * (parts.kept.len() / DRAFTED);
+        // Of each sequence before this one there is a row less.
+        let mut end = 0;
+        let ends = parts.each.iter().map(|rows| {
+            end += rows;
+            end
+        });
+        let before = ends.take_while(|&end| end <= from).count();
+        let at = (from - before + stand - 1) * (parts.kept.len() / DRAFTED);
         let position = state.position - rows + stand;
         state.go_back_to(stream, &parts.kept, at, position)
     }

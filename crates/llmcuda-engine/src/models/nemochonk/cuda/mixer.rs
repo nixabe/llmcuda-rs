@@ -384,6 +384,8 @@ impl MixerPass {
 }
 
 /// The caches an attention reads, the pass's own rows in them.
+// Made on the stack for a launch, and gone behind it.
+#[allow(clippy::large_enum_variant)]
 enum Reads {
     /// Of a wide pass: one sequence's.
     One(KeyValue, Attend),

@@ -139,12 +139,9 @@ fn check(file: &GgufFile, model: &ModelConfig) -> Res<()> {
     }
 }
 
-/// The trunk's rows the block reads: some of one buffer, then of another.
-struct Trunk<'a> {
-    first: &'a CudaSlice<f32>,
-    of_first: usize,
-    rest: Option<&'a CudaSlice<f32>>,
-}
+/// The trunk's rows the block reads: some buffers' first ones, so many of
+/// each, one buffer's after another's.
+type Trunk<'a> = [(&'a CudaSlice<f32>, usize)];
 
 /// What is wanted of the block's rows.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -224,16 +221,15 @@ impl NemoPass {
         stream: &Arc<CudaStream>,
         model: &NemoModel,
         embeddings: &[f32],
-        trunk: Trunk<'_>,
+        trunk: &Trunk<'_>,
     ) -> Res<()> {
         let n = model.hidden();
         let mut embedded = self.scratch.get(stream, &self.parts.embedded);
         self.upload(stream, embeddings, &mut embedded)?;
         let mut h = self.scratch.get(stream, &self.parts.h);
-        let (first, k, rest) = (trunk.first, trunk.of_first, trunk.rest);
         let rows = embeddings.len() / n;
         let kernels = &model.nemo_kernels;
-        kernels.pair(stream, &embedded, first, rest, &mut h, k, rows, n)?;
+        kernels.pair(stream, &embedded, trunk, &mut h, rows, n)?;
         Ok(())
     }
 
@@ -285,12 +281,8 @@ impl NemoPass {
         let hidden = self.scratch.get(stream, &self.x.full);
         if count > 0 {
             let embeddings = core::mem::take(&mut self.embeddings);
-            let trunk = Trunk {
-                first: &draft.trunk,
-                of_first: before,
-                rest: Some(&hidden),
-            };
-            let paired = self.pair(stream, model, &embeddings[(1 - before) * n..], trunk);
+            let trunk = [(&draft.trunk, before), (&*hidden, rows - 1)];
+            let paired = self.pair(stream, model, &embeddings[(1 - before) * n..], &trunk);
             self.embeddings = embeddings;
             paired?;
         }
@@ -367,12 +359,7 @@ impl NemoPass {
         for &t in tokens {
             model.embedding(t, &mut embeddings);
         }
-        let trunk = Trunk {
-            first: &draft.trunk,
-            of_first: rows,
-            rest: None,
-        };
-        self.pair(stream, model, &embeddings, trunk)?;
+        self.pair(stream, model, &embeddings, &[(&draft.trunk, rows)])?;
         let first = draft.read;
         (draft.read, draft.unread) = (first + rows, left);
         if left > 0 {
@@ -440,12 +427,7 @@ impl NemoPass {
             }
             let mut embedding = Vec::with_capacity(n);
             model.embedding(drafted[drafted.len() - 1].0, &mut embedding);
-            let trunk = Trunk {
-                first: &last,
-                of_first: 1,
-                rest: None,
-            };
-            self.pair(stream, model, &embedding, trunk)?;
+            self.pair(stream, model, &embedding, &[(&last, 1)])?;
             rows = 1;
             let draft = state.draft.as_mut().ok_or_else(|| err("no draft state"))?;
             let shares = alone(&mut draft.cache, at, 1);
@@ -453,8 +435,8 @@ impl NemoPass {
         }
     }
 
-    /// Draft the next token of one or two sequences in one pass of the block,
-    /// each with how likely it has it: `tokens` are the ones after each of
+    /// Draft the next token of each of a few sequences in one pass of the
+    /// block, with how likely it has it: `tokens` are the ones after each of
     /// their rows it has not read, at most [`GEMV_MAX_ROWS`] together.
     pub fn draft_together(
         &mut self,
@@ -478,7 +460,8 @@ impl NemoPass {
         mut aid: Option<Aid<'_>>,
     ) -> Res<SmallVec<[(u32, f32); DRAFTED_TOGETHER]>> {
         let rows: usize = tokens.iter().map(|t| t.len()).sum();
-        if states.len() != tokens.len() || rows > GEMV_MAX_ROWS {
+        let few = (1..=DRAFTED_TOGETHER).contains(&states.len()) && rows <= GEMV_MAX_ROWS;
+        if states.len() != tokens.len() || !few {
             return Err(err(format!("{rows} rows to draft from together")));
         }
         let n = model.hidden();
@@ -497,17 +480,10 @@ impl NemoPass {
             }
             drafts.push(draft);
         }
-        let (first, rest) = match &drafts[..] {
-            [first] => (first, None),
-            [first, second] => (first, Some(&second.trunk)),
-            _ => return Err(err("one or two sequences are drafted for together")),
-        };
-        let trunk = Trunk {
-            first: &first.trunk,
-            of_first: first.unread,
-            rest,
-        };
-        let paired = self.pair(stream, model, &embeddings, trunk);
+        let trunk = drafts.iter().map(|draft| (&draft.trunk, draft.unread));
+        let trunk: SmallVec<[_; DRAFTED_TOGETHER]> = trunk.collect();
+        let paired = self.pair(stream, model, &embeddings, &trunk);
+        drop(trunk);
         self.embeddings = embeddings;
         paired?;
         let shares = drafts.iter_mut().map(|draft| {

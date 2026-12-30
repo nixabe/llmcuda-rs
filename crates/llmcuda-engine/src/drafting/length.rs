@@ -30,9 +30,10 @@ use smallvec::SmallVec;
 #[derive(Debug, Clone, Copy)]
 pub struct Prior {
     /// Milliseconds of a pass by its rows from one on, each row's choice on
-    /// the host. The widest is one row more than the longest draft.
+    /// the host.
     pub passes: &'static [f32],
-    /// Milliseconds of a draft by its tokens from one on.
+    /// Milliseconds of a draft by its tokens from one on. The longest has a
+    /// pass that verifies it, a row wider.
     pub drafts: &'static [f32],
     /// The chance that the model agrees with a token: its logit is this much
     /// of the logit of what the drafter says, and that much more.
@@ -115,7 +116,7 @@ impl Costs {
 
     /// Tokens of the longest draft a pass verifies.
     fn longest(&self) -> usize {
-        self.passes.shape.len() - 1
+        self.drafts.shape.len().min(self.passes.shape.len() - 1)
     }
 
     /// Milliseconds of a pass of `rows`, and of a draft of `tokens`.

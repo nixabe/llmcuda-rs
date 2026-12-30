@@ -14,8 +14,12 @@ use super::stack::{StackWeight, WiredRun};
 use crate::comm::WireOut;
 use crate::dev::{Cuda, CudaSlice, CudaStream};
 
-/// Most rows one launch contracts.
-pub const GEMV_MAX_ROWS: usize = 4;
+/// Most rows one launch contracts, and so of a narrow pass. Mirrors
+/// `NEMO_FEW`.
+pub const GEMV_MAX_ROWS: usize = 6;
+/// Most rows that a matrix by itself has a kernel for: more go where a stack
+/// of matrices does.
+pub(super) const SINGLE_ROWS: usize = 4;
 
 /// Output rows a warp takes, and warps a block: what `gemv.cuh` instantiates.
 pub(super) const TILE: usize = 4;
@@ -137,7 +141,7 @@ impl NemoKernels {
     ) -> Result<(), InklingError> {
         if rows > GEMV_MAX_ROWS || !k.is_multiple_of(256) || !n_rows.is_multiple_of(TILE) {
             return Err(InklingError::Shape(
-                "at most four rows against whole superblocks, a multiple of four of them",
+                "a few rows against whole superblocks, a multiple of four of them",
             ));
         }
         need("gemv planes", planes.elements, rows * k)?;
@@ -146,7 +150,8 @@ impl NemoKernels {
         if rows == 0 || n_rows == 0 {
             return Ok(());
         }
-        if matches!(w, NemoWeight::Q8_0 { .. }) && is_plain_for(1, rows, k) {
+        let plain = matches!(w, NemoWeight::Q8_0 { .. }) && is_plain_for(1, rows, k);
+        if plain || rows > SINGLE_ROWS {
             let run = WiredRun {
                 w: StackWeight::Nemo(w),
                 rows: n_rows,
@@ -158,7 +163,12 @@ impl NemoKernels {
             let run = core::iter::once(run);
             // SAFETY: the lengths are checked above, and `y` is borrowed until
             // the launch is on `stream`, which orders it.
-            return unsafe { self.plain(stream, planes, None, run, &[], rows, k) };
+            return unsafe {
+                match plain {
+                    true => self.plain(stream, planes, None, run, &[], rows, k),
+                    false => self.stack_formats(stream, planes, None, run, &[], rows, k),
+                }
+            };
         }
         let (n_i, k_i) = (n_rows as i32, k as i32);
         let mut l = Cuda::launch(stream, &self.gemv[format][rows - 1]);

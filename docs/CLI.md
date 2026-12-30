@@ -584,10 +584,10 @@ llmcuda -m NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf -ctk q8_0 -ctv q8_0
   passes of this server take, down to none. The default of 3 is the setting.
   `--spec-draft-p-min` ends a draft before the first token of a lower
   confidence, before that decision. It is not needed.
-- **Sequences that decode at once share a pass**, a token each, up to four of
-  them and then four at a time, with a drafter or without. A sequence alone is
-  drafted for as above, two that share a pass by a token each at most, and
-  three or four not at all. No option is needed, and sharing a pass changes no
+- **Sequences that decode at once share a pass**, a token each, up to six of
+  them and then six at a time, with a drafter or without. A sequence alone is
+  drafted for as above, two or three that share a pass by a token each at most,
+  and more not at all. No option is needed, and sharing a pass changes no
   token. How a prompt is cut beside others can
   ([BENCHMARKS.md](BENCHMARKS.md#two-and-four-slots)).
 - It costs 1.68 GiB, a layer more of a sequence's caches, and 0.09 GiB.

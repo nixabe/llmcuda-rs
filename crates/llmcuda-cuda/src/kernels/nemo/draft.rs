@@ -6,7 +6,6 @@ use llmcuda_backend::{Backend, KernelLaunch, PushArg};
 
 use super::super::inkling::{InklingError, cfg, need};
 use super::kernels::NemoKernels;
-use super::rows::address;
 use crate::dev::{Cuda, CudaSlice, CudaStream};
 
 /// Logits a [`SurePart`] is of. Mirrors `NEMO_SURE_PART`.
@@ -35,38 +34,38 @@ pub fn surest(parts: &[SurePart]) -> (u32, f32) {
 impl NemoKernels {
     /// The two inputs of `rows` rows of the MTP block as streams `h`
     /// `[rows][3][n]`: the embeddings `x` `[rows][n]`, then the trunk's rows
-    /// one position before each, `k` of them in `first` and the others in
-    /// `rest`, then zeros.
+    /// one position before each, then zeros. Of the trunk's, `trunk` has some
+    /// buffers' first ones, so many of each, one buffer's after another's.
     #[allow(clippy::too_many_arguments)]
     pub fn pair(
         &self,
         stream: &Arc<CudaStream>,
         x: &CudaSlice<f32>,
-        first: &CudaSlice<f32>,
-        rest: Option<&CudaSlice<f32>>,
+        trunk: &[(&CudaSlice<f32>, usize)],
         h: &mut CudaSlice<f32>,
-        k: usize,
         rows: usize,
         n: usize,
     ) -> Result<(), InklingError> {
         need("pair x", x.len(), rows * n)?;
-        need("pair first", first.len(), k.min(rows) * n)?;
-        need(
-            "pair rest",
-            rest.map_or(0, CudaSlice::len),
-            rows.saturating_sub(k) * n,
-        )?;
         need("pair h", h.len(), 3 * rows * n)?;
-        if rows == 0 {
-            return Ok(());
+        if trunk.iter().map(|of| of.1).sum::<usize>() != rows {
+            return Err(InklingError::Shape("a row of the trunk for each token"));
         }
-        let rest = address(rest, stream);
-        let (k, count, n_i) = (k as i64, rows as i64, n as i32);
-        let mut l = Cuda::launch(stream, &self.pair);
-        l.arg(x).arg(first).arg(&rest).arg(&mut *h);
-        l.arg(&k).arg(&count).arg(&n_i);
-        // SAFETY: a thread an element below `rows * n`, lengths checked.
-        unsafe { l.launch(cfg(((rows * n).div_ceil(256), 1, 1), 256, 0)) }?;
+        let (x, h) = (Cuda::address(x, stream), Cuda::address(&*h, stream));
+        let (mut from, n_i) = (0, n as i32);
+        for &(of, count) in trunk.iter().filter(|of| of.1 > 0) {
+            need("pair trunk", of.len(), count * n)?;
+            let x = x.element::<f32>(from * n).raw();
+            let h = h.element::<f32>(3 * from * n).raw();
+            let count_i = count as i64;
+            let mut l = Cuda::launch(stream, &self.pair);
+            l.arg(&x).arg(of).arg(&h).arg(&count_i).arg(&n_i);
+            // SAFETY: a thread an element below `count * n`; `x` and `h` have
+            // as many behind the rows before, all lengths checked above, and
+            // are borrowed until the launch is on `stream`, which orders it.
+            unsafe { l.launch(cfg(((count * n).div_ceil(256), 1, 1), 256, 0)) }?;
+            from += count;
+        }
         Ok(())
     }
 

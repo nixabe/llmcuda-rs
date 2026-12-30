@@ -98,7 +98,8 @@ impl Rig {
     fn everything(&mut self) {
         let mut a = self.enter(&tokens(1, PROMPT));
         let mut b = self.enter(&tokens(2, 33));
-        let next = tokens(3, 16);
+        let mut c = self.enter(&tokens(4, 300));
+        let next = tokens(3, 33);
         if let Some(mtp) = &self.mtp {
             let mut drafted = Vec::new();
             let more = |so_far: &[(u32, f32)]| so_far.len() < 3;
@@ -149,6 +150,40 @@ impl Rig {
         let last = &next[13..15];
         (self.cards.run_together(&mut [&mut b, &mut a], last)).unwrap();
         self.keep(2);
+        self.stand(&mut b, 0, 1, 1);
+        self.stand(&mut a, 1, 1, 1);
+        // Three, of two rows each, of which one or two stand; and then a
+        // token drafted for all of them, from one row or two of each.
+        let mut states = [&mut a, &mut b, &mut c];
+        let six = &next[15..21];
+        self.cards.verify(&mut states, &[2; 3], six).unwrap();
+        self.keep(6);
+        for (i, (state, stand)) in states.iter_mut().zip([2, 1, 2]).enumerate() {
+            self.stand(state, 2 * i, 2, stand);
+        }
+        if let Some(mtp) = &self.mtp {
+            // The block has read all but the last row or two of each.
+            let of = |i: usize| next[21 + 4 * i..].iter().copied();
+            let mut tokens: Vec<Vec<u32>> = Vec::new();
+            for (i, (state, left)) in states.iter_mut().zip([2, 1, 2]).enumerate() {
+                let unread: Vec<u32> = of(i).cycle().take(state.unread()).collect();
+                let (read, rest) = unread.split_at(unread.len() - left);
+                self.cards.catch_up(mtp, state, read).unwrap();
+                tokens.push(rest.to_vec());
+            }
+            let tokens: Vec<&[u32]> = tokens.iter().map(|t| &t[..]).collect();
+            let drafted = self.cards.draft_together(mtp, &mut states, &tokens);
+            self.drafts.extend(drafted.unwrap());
+        }
+        // And six dealt otherwise, whose next rows say what stood.
+        let dealt = [(0, 3, 2), (3, 1, 1), (4, 2, 1)];
+        self.cards.verify(&mut states, &[3, 1, 2], six).unwrap();
+        self.keep(6);
+        for (state, (from, rows, stand)) in states.iter_mut().zip(dealt) {
+            self.stand(state, from, rows, stand);
+        }
+        self.cards.run_together(&mut states, &next[..3]).unwrap();
+        self.keep(3);
     }
 }
 
@@ -170,7 +205,7 @@ fn there() -> Option<(GgufFile, [Arc<CudaStream>; 2])> {
 /// The rows of [`Rig::everything`] that are one pass run again, from what was
 /// saved before it.
 const AGAIN: Range<usize> = {
-    let before = PROMPT.div_ceil(WIDTH) + 1 + 4;
+    let before = PROMPT.div_ceil(WIDTH) + 1 + 1 + 4;
     before..before + 4
 };
 

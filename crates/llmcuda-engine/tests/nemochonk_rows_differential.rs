@@ -585,7 +585,7 @@ fn a_narrow_pass_keeps_what_is_carried_after_each_row() {
         return;
     };
     let mut rng = Xorshift64Star::new(55);
-    for (rows, heads) in [(4, 24), (2, 24), (1, 24), (3, 5)] {
+    for (rows, heads) in [(6, 24), (4, 24), (2, 24), (1, 24), (3, 5)] {
         let x = Recurrent::new(&mut rng, rows, heads);
         let hist = rng.vec_f32(3 * heads * DELTA_RECORD, -2.0, 2.0);
         let start = rng.vec_f32(heads * DELTA_KEY * DELTA_VALUE, -1.0, 1.0);
@@ -620,7 +620,7 @@ fn sequences_of_a_narrow_pass_do_not_meet() {
     let (stream, k) = &device;
     let mut rng = Xorshift64Star::new(57);
     let heads = 24;
-    let cases: [&[usize]; 7] = [
+    let cases: [&[usize]; 10] = [
         &[1, 1, 1, 1],
         &[1, 1],
         &[1, 1, 1],
@@ -628,6 +628,9 @@ fn sequences_of_a_narrow_pass_do_not_meet() {
         &[1, 3],
         &[2, 2],
         &[4],
+        &[2, 1, 3],
+        &[1; 6],
+        &[6],
     ];
     for runs in cases {
         let rows = runs.iter().sum::<usize>();
@@ -645,6 +648,8 @@ fn sequences_of_a_narrow_pass_do_not_meet() {
         let (out, carried) = x.together(stream, k, runs, &starts, &mut kept);
         let kept = down(stream, &kept);
         let (n, mut first, mut worst) = (heads * DELTA_VALUE, 0, 0.0f32);
+        // Those of every row but a sequence's last lie one behind the other.
+        let mut kept = kept.chunks(one);
         for ((&rows, (hist, state)), carried) in runs.iter().zip(&starts).zip(&carried) {
             let own = x.part(first, rows);
             let out = &out[first * n..][..rows * n];
@@ -652,17 +657,10 @@ fn sequences_of_a_narrow_pass_do_not_meet() {
             assert!(out == alone.out, "output in {runs:?}");
             assert!(carried.0 == alone.hist, "history in {runs:?}");
             assert!(carried.1 == alone.state, "state in {runs:?}");
-            for r in 0..rows {
-                let kept = &kept[(first + r) * one..][..one];
-                if r + 1 == rows {
-                    assert!(kept.iter().all(|&v| v == 7.0), "a last row is not kept");
-                    continue;
-                }
-                let ends = own.device(&device, (&[r + 1], true), -4.0, hist, state);
-                assert!(
-                    kept == [ends.hist, ends.state].concat(),
-                    "row {r} in {runs:?}"
-                );
+            for (r, kept) in (1..rows).zip(&mut kept) {
+                let ends = own.device(&device, (&[r], true), -4.0, hist, state);
+                let ends = [ends.hist, ends.state].concat();
+                assert!(kept == ends, "after {r} rows of one in {runs:?}");
             }
             let mut after = state.clone();
             let (rule, next) = own.reference(rows, -4.0, hist, &mut after);
@@ -696,34 +694,24 @@ fn a_draft_s_inputs_are_paired_and_its_certainty_is_the_softmax() {
     };
     let mut rng = Xorshift64Star::new(56);
     let n = 3072;
-    for (rows, before) in [(1, 1), (5, 1), (4, 4), (3, 0)] {
+    // Rows of each of up to three buffers, which have more.
+    for each in [&[1][..], &[1, 4], &[4], &[0, 3], &[2, 1, 3]] {
+        let rows = each.iter().sum::<usize>();
         let x = rng.vec_f32(rows * n, -1.0, 1.0);
-        let (first, rest) = (
-            rng.vec_f32(4 * n, -9.0, 9.0),
-            rng.vec_f32(rows * n, -9.0, 9.0),
-        );
+        let trunk = each.iter().map(|_| rng.vec_f32(5 * n, -9.0, 9.0));
+        let trunk: Vec<Vec<f32>> = trunk.collect();
         let mut h = up(&stream, &vec![5.0; 3 * rows * n]);
-        let on = [&x, &first, &rest].map(|v| up(&stream, v));
-        k.pair(
-            &stream,
-            &on[0],
-            &on[1],
-            Some(&on[2]),
-            &mut h,
-            before,
-            rows,
-            n,
-        )
-        .unwrap();
-        let trunk = [&first[..before * n], &rest[..(rows - before) * n]].concat();
+        let on: Vec<_> = trunk.iter().map(|v| up(&stream, v)).collect();
+        let on: Vec<_> = on.iter().zip(each.iter().copied()).collect();
+        k.pair(&stream, &up(&stream, &x), &on, &mut h, rows, n)
+            .unwrap();
+        let read = trunk.iter().zip(each).flat_map(|(v, &rows)| &v[..rows * n]);
+        let trunk: Vec<f32> = read.copied().collect();
         let rows_of = x.chunks(n).zip(trunk.chunks(n));
         let want: Vec<f32> = rows_of
             .flat_map(|(x, t)| [x, t, &vec![0.0; n]].concat())
             .collect();
-        assert!(
-            down(&stream, &h) == want,
-            "{rows} rows, {before} from before"
-        );
+        assert!(down(&stream, &h) == want, "{each:?} rows of the trunk's");
     }
 
     // A vocabulary that ends inside a part, a tie across parts, and one

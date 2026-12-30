@@ -63,8 +63,8 @@ struct RunsArg {
 unsafe impl DeviceRepr for RunsArg {}
 
 /// Where a narrow pass leaves what is carried as it is after each row but a
-/// sequence's last: the history and then the state of row `r` at `at + r * apart` of
-/// `floats`.
+/// sequence's last: the history and then the state of the `i`th such row of
+/// the pass at `at + i * apart` of `floats`.
 pub struct DeltaKept<'a> {
     pub floats: &'a mut CudaSlice<f32>,
     pub at: usize,
@@ -345,7 +345,7 @@ impl NemoKernels {
         heads: usize,
     ) -> Result<(), InklingError> {
         if runs.is_empty() || runs.len() > GEMV_MAX_ROWS {
-            return Err(InklingError::Shape("the rows of one to four sequences"));
+            return Err(InklingError::Shape("the rows of a few sequences"));
         }
         let (mut arg, mut rows) = (RunsArg::default(), 0);
         for (i, run) in runs.iter_mut().enumerate() {
@@ -358,14 +358,15 @@ impl NemoKernels {
         check(x, r, w, rows, heads)?;
         g.check(rows, heads)?;
         let (mut kept_at, mut apart) = (0u64, 0i64);
+        let count = rows - runs.len().min(rows);
         if let Some(k) = &kept
-            && rows > 1
+            && count > 0
         {
             let one = heads * (3 * DELTA_RECORD + DELTA_VALUE * DELTA_KEY);
-            if rows > 2 && k.apart < one {
+            if count > 1 && k.apart < one {
                 return Err(InklingError::Shape("kept rows apart from each other"));
             }
-            let end = k.at + (rows - 2) * k.apart + one;
+            let end = k.at + (count - 1) * k.apart + one;
             need("delta kept", k.floats.len(), end)?;
             let floats = Cuda::address(&*k.floats, stream);
             (kept_at, apart) = (floats.element::<f32>(k.at).raw(), k.apart as i64);

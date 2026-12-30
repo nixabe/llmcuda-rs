@@ -3,16 +3,14 @@
 // choice.
 
 // Streams `h` `[rows][3][n]` of token embeddings and of the trunk's rows
-// before them: row r has `x[r]`, then row r of `first` `[k][n]` and `rest`
-// `[rows - k][n]` end to end, then zeros.
-extern "C" __global__ void nemo_pair(const float* __restrict__ x, const float* __restrict__ first,
-                                     const float* __restrict__ rest, float* __restrict__ h,
-                                     long long k, long long rows, int n) {
+// before them: row r has `x[r]`, then `trunk[r]`, then zeros.
+extern "C" __global__ void nemo_pair(const float* __restrict__ x, const float* __restrict__ trunk,
+                                     float* __restrict__ h, long long rows, int n) {
     const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= rows * n) return;
     const long long r = i / n, e = i - r * n;
     h[(3 * r) * n + e] = x[i];
-    h[(3 * r + 1) * n + e] = r < k ? first[i] : rest[i - k * n];
+    h[(3 * r + 1) * n + e] = trunk[i];
     h[(3 * r + 2) * n + e] = 0.0f;
 }
 

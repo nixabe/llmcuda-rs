@@ -275,7 +275,7 @@ could not start sooner.
 (`nemochonk/cuda/share.rs`). With two cards, and room for it on both, each has
 a copy of some of the other's dense matrices: about half the rows of a mixer's
 projections, of a dense block and of the head, and the whole MLP that stands
-beside a layer's routed experts. In a pass of up to four rows the card whose
+beside a layer's routed experts. In a pass of up to six rows the card whose
 layer it is contracts with the first rows and the other with the last, at the
 same time. A row of a product is the same sum wherever it is computed, so the
 pass has the same bits shared or not, and it is shared whenever the other card

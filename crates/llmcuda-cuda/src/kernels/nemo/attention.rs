@@ -21,6 +21,10 @@ pub const INDEX_DIM: usize = 128;
 
 /// Keys a window of the attention kernel reads. Mirrors `NA_KEYS`.
 const WINDOW: usize = 16;
+/// Blocks that the rows of a pass deal their keys to, and at most each row of
+/// a narrow one, whatever rows are beside it.
+const SPLITS: usize = 144;
+const ROW_SPLITS: usize = 36;
 
 /// The lowest bits of the digits a score is settled by, from the top.
 /// `select.cuh` has their width.
@@ -380,14 +384,19 @@ impl NemoKernels {
     /// The same for a pass of `rows` rows of which none reads more than
     /// `keys`.
     pub(super) fn splits_for(keys: usize, rows: usize) -> usize {
-        (144 / rows.max(GEMV_MAX_ROWS)).clamp(1, keys.div_ceil(WINDOW).div_ceil(4).max(1))
+        let most = match rows {
+            0..=GEMV_MAX_ROWS => ROW_SPLITS,
+            _ => SPLITS / rows,
+        };
+        most.clamp(1, keys.div_ceil(WINDOW).div_ceil(4).max(1))
     }
 
     /// Floats of the splits' sums that [`Self::attend`] needs for up to
     /// `rows` rows.
     pub fn attention_workspace(rows: usize) -> usize {
         // `rows * splits` is at most this for any shape.
-        144.max(rows) * Q_HEADS * (HEAD_DIM + 2)
+        let splits = SPLITS.max(GEMV_MAX_ROWS * ROW_SPLITS).max(rows);
+        splits * Q_HEADS * (HEAD_DIM + 2)
     }
 
     /// `softmax(q k^T * scale) v` for `at.rows` rows of [`Q_HEADS`] queries

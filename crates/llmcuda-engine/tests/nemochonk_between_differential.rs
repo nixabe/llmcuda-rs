@@ -335,9 +335,10 @@ fn a_step_between_two_cards_is_the_step_of_one() {
     };
     let mut rng = Xorshift64Star::new(72);
     for path in PATHS {
-        let swaps = Swaps::new([&a.stream, &b.stream], 4 * N, path).unwrap();
-        let wires = Wires::new([&a.stream, &b.stream], [4 * N; 2], path).unwrap();
-        for rows in 1..=4 {
+        let words = GEMV_MAX_ROWS * N;
+        let swaps = Swaps::new([&a.stream, &b.stream], words, path).unwrap();
+        let wires = Wires::new([&a.stream, &b.stream], [words; 2], path).unwrap();
+        for rows in 1..=GEMV_MAX_ROWS {
             let h = rng.vec_f32(3 * rows * N, -2.0, 2.0);
             let step = Step {
                 h: &h,
@@ -409,8 +410,8 @@ fn a_norm_of_two_cards_parts_is_the_norm_of_their_sum() {
     const LATENT: usize = 768;
     let mut rng = Xorshift64Star::new(73);
     for path in PATHS {
-        let swaps = Swaps::new([&a.stream, &b.stream], 4 * LATENT, path).unwrap();
-        for rows in 1..=4 {
+        let swaps = Swaps::new([&a.stream, &b.stream], GEMV_MAX_ROWS * LATENT, path).unwrap();
+        for rows in 1..=GEMV_MAX_ROWS {
             let weight = rng.vec_f32(LATENT, 0.0, 2.0);
             let parts = [0, 1].map(|_| rng.vec_f32(rows * LATENT, -4.0, 4.0));
             let sum: Vec<f32> = parts[0].iter().zip(&parts[1]).map(|(a, b)| a + b).collect();

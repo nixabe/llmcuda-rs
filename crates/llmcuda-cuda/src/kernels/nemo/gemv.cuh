@@ -15,6 +15,7 @@
 // fp16 scales `[n_rows][k / 32]`. `k % 256 == 0`, `n_rows % RPW == 0`.
 #define NEMO_Q8 5
 #define NEMO_GWARPS 4
+#define NEMO_FEW 6  // rows of a narrow pass at most: `GEMV_MAX_ROWS`
 
 template <int F>
 __device__ __forceinline__ void nemo_codes(const unsigned char* __restrict__ w,

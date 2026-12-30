@@ -178,6 +178,9 @@ impl NemoPass {
         if let Some(t) = tokens.iter().find(|&&t| t as usize >= model.vocab()) {
             return Err(err(format!("token {t} is outside the vocabulary")));
         }
+        if let Some(drafts) = &mut self.drafts {
+            drafts.begin(turns.iter().map(|turn| turn.rows));
+        }
         self.begin(stream, model, tokens, given)
     }
 

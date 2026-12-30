@@ -29,10 +29,10 @@ __device__ __forceinline__ unsigned ns_key(float x) {
 }
 
 // How many scores a row of a tile has: one more than the row before it, or,
-// with `first` at zero, each of at most four its own number. Mirrors `Seen`
+// with `first` at zero, each of a narrow pass its own number. Mirrors `Seen`
 // of `attention.rs`.
 struct NsSeen {
-    int first, own[4];
+    int first, own[NEMO_FEW];
     __device__ __forceinline__ int by(int row) const {
         return first ? first + row : nemo_of(own, row);
     }

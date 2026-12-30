@@ -1954,7 +1954,7 @@ F32 at load, for the products over blocks take eight rows at a time. Another,
 `MXFP4_MOE`, has every layer's routed experts in MXFP4 and every other matrix in
 Q8_0, the head and the embedding with them; its router is F32.
 
-The experts are `moe_low`'s, packed at load. A pass of up to four rows
+The experts are `moe_low`'s, packed at load. A pass of up to six rows
 contracts everything else on GEMVs against activations rounded to 22 bits a
 block of 32, and a row's bits do not depend on the rows beside it. A wider
 pass is on the tensor cores in binary16 with fp32 sums (`hgemm`, which reads
@@ -2219,11 +2219,11 @@ is expected to pay at the rate the text is running at, down to none. What
 passes cost is taken from the server's own steps. `--spec-draft-n-max` is the
 most, 3 at most, which is the default and the setting.
 
-A sequence that decodes alone is drafted for so. Two that share a pass are
-drafted for together, in one pass of the block, a token each at most, where
-the row that verifies it is worth its time. Three or four are not: there a row
-of the pass costs more than a draft brings
-([BENCHMARKS.md](BENCHMARKS.md#nemochonk-sequences-that-decode-together-read-the-weights-once)),
+A sequence that decodes alone is drafted for so. Two or three that share a
+pass are drafted for together, in one pass of the block, a token each at most,
+where the row that verifies it is worth its time
+([BENCHMARKS.md](BENCHMARKS.md#nemochonk-sequences-that-decode-together-read-the-weights-once)).
+More are not, for a pass has six rows,
 and the block goes over the rows it has missed some 30 at a time, so that it
 can draft again once the others are done. The file repeats the model's
 embedding and head in Q8_0. They are not loaded: the model's own serve the
@@ -2257,13 +2257,13 @@ so does llama.cpp, as `models/templates/mistralai-NemoChonk.jinja`.
 ## What exists, and what does not
 
 - **Forward**: `NemoModel`, `NemoPass`, `NemoState`. A pass is one
-  sequence's consecutive positions, or the next token of each of up to four
-  sequences (`run_together`), or that of two with a draft behind each
+  sequence's consecutive positions, or the next token of each of up to six
+  sequences (`run_together`), or that of two or three with a draft behind each
   (`verify_together`): a row then reads and writes its own sequence's caches
   and states, whose addresses go with the launch, and the weights are read
   once for all.
 - **Serving**: chunked prefill, decode, plain or drafted, a pass for up to
-  four sequences together, and prefix reuse by checkpoints of the recurrent
+  six sequences together, and prefix reuse by checkpoints of the recurrent
   states, as `muse-glimmer`'s.
 - **Several cards**: split by layer (`cuda/cards.rs`, `cuda/share.rs`) over
   two or more, or by tensor (`cuda/halves.rs`) over two, with everything above.

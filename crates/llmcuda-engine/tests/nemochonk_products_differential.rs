@@ -161,7 +161,7 @@ fn the_decode_products_match_the_exact_ones() {
     let mut rng = Xorshift64Star::new(43);
     // An odd count of superblocks (768) and the model's widths.
     for (n, k) in [(8, 256), (40, 768), (72, 1536), (264, 3072), (48, 12_288)] {
-        for rows in 1..=4 {
+        for rows in 1..=GEMV_MAX_ROWS {
             let x = rng.vec_f32(rows * k, -3.0, 3.0);
             let xd = Cuda::upload(&stream, &x).unwrap();
             let mut planes = Act22::new(&stream, rows * k).unwrap();
@@ -425,7 +425,7 @@ fn a_stack_of_matrices_has_each_ones_own_bits() {
         8 => StackWeight::Bf16(&brain),
         _ => StackWeight::F32(&full),
     };
-    for rows in 1..=4 {
+    for rows in 1..=GEMV_MAX_ROWS {
         let x = Cuda::upload(&stream, &rng.vec_f32(rows * k, -3.0, 3.0)).unwrap();
         let mut planes = Act22::new(&stream, rows * k).unwrap();
         nemo.quantize(&stream, &x, &mut planes, rows, k).unwrap();

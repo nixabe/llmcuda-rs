@@ -222,7 +222,7 @@ impl NemoKernels {
     ) -> Result<(), InklingError> {
         if runs.len() > STACK_RUNS || taken.len() > TAKEN_RUNS || positions > GEMV_MAX_ROWS {
             return Err(InklingError::Shape(
-                "at most six matrices, four taken, four rows",
+                "at most six matrices, four taken, a few rows",
             ));
         }
         let mut each = runs.clone();

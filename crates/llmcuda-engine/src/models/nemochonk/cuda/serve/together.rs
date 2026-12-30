@@ -1,6 +1,6 @@
 //! A decode step of several sequences in one pass: a token of each and, where
-//! they are two, what the MTP block drafts after it in the rows they leave
-//! free.
+//! they are two or three, what the MTP block drafts after it in the rows they
+//! leave free.
 
 use std::time::Instant;
 
@@ -131,12 +131,12 @@ impl NemoRuntime {
         let Some(drafting) = self
             .drafting
             .as_ref()
-            .filter(|_| taken.len() == Pace::TEXTS)
+            .filter(|_| (2..=Pace::MOST).contains(&taken.len()))
         else {
             return Ok(drafted);
         };
         let wanted = |(_, seq): &(RequestId, Sequence)| drafting.room(&self.residents, seq) > 0;
-        let wanted: SmallVec<[bool; Pace::TEXTS]> = taken.iter().map(wanted).collect();
+        let wanted: SmallVec<[bool; Pace::MOST]> = taken.iter().map(wanted).collect();
         let count = wanted.iter().filter(|w| **w).count();
         if count == 0 {
             return Ok(drafted);
@@ -149,10 +149,10 @@ impl NemoRuntime {
             seq.tokens[from..].iter().map(|&t| t as u32).collect()
         };
         let of = || (0..wanted.len()).filter(|&i| wanted[i]);
-        let tokens: SmallVec<[_; Pace::TEXTS]> = of().map(|i| unread(&taken[i].1)).collect();
-        let tokens: SmallVec<[&[u32]; Pace::TEXTS]> = tokens.iter().map(|t| &t[..]).collect();
+        let tokens: SmallVec<[_; Pace::MOST]> = of().map(|i| unread(&taken[i].1)).collect();
+        let tokens: SmallVec<[&[u32]; Pace::MOST]> = tokens.iter().map(|t| &t[..]).collect();
         let states = taken.iter_mut().zip(&wanted).filter(|(_, w)| **w);
-        let mut states: SmallVec<[&mut NemoSequence; Pace::TEXTS]> =
+        let mut states: SmallVec<[&mut NemoSequence; Pace::MOST]> =
             states.map(|((_, seq), _)| &mut seq.state).collect();
         let Some(drafting) = &self.drafting else {
             return Ok(drafted);
@@ -165,9 +165,9 @@ impl NemoRuntime {
     }
 
     /// Which of the tokens `drafted` are verified.
-    fn worth_a_row(&self, taken: &Taken, drafted: &Drafted) -> Verified {
+    fn worth_a_row(&mut self, taken: &Taken, drafted: &Drafted) -> Verified {
         let mut verified = Verified::from_elem(false, taken.len());
-        let Some(drafting) = &self.drafting else {
+        let Some(drafting) = self.drafting.as_mut() else {
             return verified;
         };
         let chance = |((_, seq), said): (&(RequestId, Sequence), &Option<(u32, f32)>)| {
@@ -176,14 +176,13 @@ impl NemoRuntime {
         };
         let chances: SmallVec<[Option<f32>; NemoPass::TOGETHER]> =
             taken.iter().zip(drafted).map(chance).collect();
-        if let Ok(chances) = chances[..].try_into() {
-            let rows = drafting.pace.verified(&drafting.costs, chances);
-            verified.copy_from_slice(&rows);
+        if let Some((pace, costs)) = drafting.shared(taken.len()) {
+            pace.verified(costs, &chances, &mut verified);
         }
         verified
     }
 
-    /// What the step says of two texts' drafts and of what they cost.
+    /// What the step says of the texts' drafts and of what they cost.
     fn learn(
         &mut self,
         taken: &mut Taken,
@@ -192,15 +191,11 @@ impl NemoRuntime {
         chosen: &[(usize, i32)],
         step: SharedStep,
     ) {
-        let Some(drafting) = self
-            .drafting
-            .as_mut()
-            .filter(|_| taken.len() == Pace::TEXTS)
-        else {
+        let drafting = self.drafting.as_mut();
+        let Some((pace, costs)) = drafting.and_then(|d| d.shared(taken.len())) else {
             return;
         };
-        let costs = &mut drafting.costs;
-        let (draft, row) = drafting.pace.observe(costs, step);
+        let (draft, row) = pace.observe(costs, step);
         for (i, (_, seq)) in taken.iter_mut().enumerate() {
             let (kept, next) = chosen[i];
             let first = drafted[i].map(|(token, sure)| (sure, token as i32 == next));

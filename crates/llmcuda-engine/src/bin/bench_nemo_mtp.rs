@@ -48,8 +48,10 @@ use std::time::Instant;
 use cudarc::driver::Profiler;
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
+use llmcuda_cuda::kernels::nemo::GEMV_MAX_ROWS;
 use llmcuda_engine::cache::buffer::Home;
 use llmcuda_engine::drafting::length::{Costs, Lengths, Step};
+use llmcuda_engine::drafting::together::Pace;
 use llmcuda_engine::models::nemochonk::cuda::serve::DRAFTS;
 use llmcuda_engine::models::nemochonk::cuda::{
     NemoCards, NemoMtp, NemoPass, NemoSave, NemoSequence,
@@ -64,9 +66,9 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 /// A prompt's name, the prompt, and the text to trace behind it, if given.
 type Text = (String, Vec<u32>, Vec<u32>);
 
-/// Rows of the widest verify pass, and tokens of the longest draft.
-const ROWS: usize = 4;
-const MOST: usize = ROWS - 1;
+/// Tokens of the longest draft, and rows of the widest pass that verifies one.
+const MOST: usize = NemoPass::DRAFTED;
+const ROWS: usize = MOST + 1;
 /// Rows of a prompt's pass, unless `LLMCUDA_BENCH_WIDTH` says otherwise.
 const WIDTH: usize = 2048;
 
@@ -463,18 +465,56 @@ impl Rig {
         Ok(())
     }
 
-    /// Milliseconds of a pass by its rows, each row's choice on the host, and
-    /// of a draft by its tokens: medians, the widths taking turns.
+    /// Milliseconds of a pass by its rows, each row's choice on the host, of a
+    /// draft by its tokens, and of a token each for a few sequences in one
+    /// pass of the block: medians, the widths taking turns. The rows are one
+    /// sequence's as far as it may have so many, and then a few sequences'.
     fn prices(&mut self, prompt: &[u32]) -> Result<()> {
         const TIMES: usize = 25;
+        const TOGETHER: usize = Pace::MOST;
         let started = Instant::now();
         self.enter(&prompt[..prompt.len() - ROWS])?;
         let seconds = started.elapsed().as_secs_f64();
         let at = self.state.position();
         info!("at {at}: read at {:.0} tok/s", at as f64 / seconds);
-        let mut passes = [const { Vec::new() }; ROWS];
+        let mut passes = [const { Vec::new() }; GEMV_MAX_ROWS];
         let mut drafts = [const { Vec::new() }; MOST];
+        // What their caches hold makes no difference to the time.
+        let mut others = Vec::new();
+        for _ in 0..TOGETHER {
+            let (capacity, cache) = (self.state.capacity(), KvCacheTypes::from_env()?.k);
+            others.push(self.cards.sequence(capacity, cache, true)?);
+        }
+        let mut together = [const { Vec::new() }; TOGETHER];
         for _ in 0..TIMES {
+            for count in 1..=TOGETHER {
+                let mut states: Vec<&mut NemoSequence> = others.iter_mut().take(count).collect();
+                for state in &mut states {
+                    state.restore(&self.cards, &self.entered)?;
+                }
+                self.cards.synchronize()?;
+                let next = vec![&prompt[at..=at]; count];
+                let started = Instant::now();
+                (self.cards).draft_together(&self.mtp, &mut states, &next)?;
+                together[count - 1].push(started.elapsed().as_secs_f64() * 1e3);
+            }
+            for rows in ROWS + 1..=GEMV_MAX_ROWS {
+                let mut states: Vec<&mut NemoSequence> = others.iter_mut().collect();
+                for state in &mut states {
+                    state.restore(&self.cards, &self.entered)?;
+                }
+                self.cards.synchronize()?;
+                // As even as they go.
+                let each: Vec<usize> = (0..TOGETHER).map(|i| (rows + i) / TOGETHER).collect();
+                // Other tokens each, which are for other experts.
+                let of = |(i, &rows): (usize, &usize)| &prompt[at - 64 * i..][..rows];
+                let tokens = each.iter().enumerate().flat_map(of).copied();
+                let tokens: Vec<u32> = tokens.collect();
+                let started = Instant::now();
+                self.cards.verify(&mut states, &each, &tokens)?;
+                self.cards.greedy(rows)?;
+                passes[rows - 1].push(started.elapsed().as_secs_f64() * 1e3);
+            }
             for rows in 1..=ROWS {
                 self.state.restore(&self.cards, &self.entered)?;
                 self.cards.synchronize()?;
@@ -507,13 +547,18 @@ impl Rig {
         };
         let passes: Vec<String> = passes.iter_mut().map(median).collect();
         let drafts: Vec<String> = drafts.iter_mut().map(median).collect();
+        let together: Vec<String> = together.iter_mut().map(median).collect();
         info!(
-            "at {at}: a pass of 1 to {ROWS} rows {} ms",
+            "at {at}: a pass of 1 to {GEMV_MAX_ROWS} rows {} ms",
             passes.join(" ")
         );
         info!(
             "at {at}: a draft of 1 to {MOST} tokens {} ms",
             drafts.join(" ")
+        );
+        info!(
+            "at {at}: a token each for 1 to {TOGETHER} sequences {} ms",
+            together.join(" ")
         );
         Ok(())
     }

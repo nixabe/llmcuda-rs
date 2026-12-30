@@ -18,13 +18,13 @@ use crate::sampling::picker::{Generated, Stopped};
 use crate::serving::runtime::{RuntimeConfig, RuntimeError};
 
 /// Before a step has been timed: `bench_nemo_mtp` on a Quadro RTX 8000, after
-/// 434 tokens.
+/// 434 tokens. The two widest passes go on as those before them do.
 ///
 /// The block claims a little too much. The line is a logistic fit of 2,400
 /// tokens of six greedy texts traced by that bench: of those it gives 0.75,
 /// the model chose 0.55, and of those it gives 0.95 and more, 0.93.
 pub const DRAFTS: Prior = Prior {
-    passes: &[8.9, 11.7, 14.3, 16.9],
+    passes: &[8.9, 11.7, 14.3, 16.9, 19.5, 22.1],
     drafts: &[1.13, 2.25, 3.37],
     slope: 0.75,
     shift: -0.51,
@@ -40,8 +40,8 @@ pub(super) struct Drafting {
     pub(super) p_min: f32,
     drafted: Vec<(u32, f32)>,
     pub(super) costs: Costs,
-    /// The pace of two sequences that share a pass.
-    pub(super) pace: Pace,
+    /// The pace of two sequences that share a pass, and of three.
+    paces: [Pace; Pace::MOST - 1],
 }
 
 impl Drafting {
@@ -55,13 +55,20 @@ impl Drafting {
         let costs = Costs::new(DRAFTS);
         Ok(Self {
             mtp: cards.load_mtp(&file)?,
-            most: runtime.mtp_drafts.min(GEMV_MAX_ROWS - 1),
+            most: runtime.mtp_drafts.min(NemoPass::DRAFTED),
             least: runtime.draft_n_min,
             p_min: runtime.draft_p_min,
             drafted: Vec::with_capacity(GEMV_MAX_ROWS),
-            pace: Pace::new(&costs),
+            paces: core::array::from_fn(|i| Pace::new(&costs, i + 2)),
             costs,
         })
+    }
+
+    /// The pace of `texts` sequences that share a pass, if they are as many as
+    /// are drafted for, and what their steps cost.
+    pub(super) fn shared(&mut self, texts: usize) -> Option<(&mut Pace, &mut Costs)> {
+        let pace = self.paces.get_mut(texts.checked_sub(2)?)?;
+        Some((pace, &mut self.costs))
     }
 
     /// The most tokens to draft for `seq` now: as many as its text has been

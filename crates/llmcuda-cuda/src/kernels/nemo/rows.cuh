@@ -21,11 +21,15 @@ __device__ __forceinline__ float nemo_block_sum(float v, float* scratch) {
     return total;
 }
 
-// One of four values in a kernel's argument. Indexed with what is not known
+// One of a few values in a kernel's argument. Indexed with what is not known
 // before it runs, an argument is copied whole to every thread's stack.
-template <class T>
-__device__ __forceinline__ T nemo_of(const T (&of)[4], int i) {
-    return i < 2 ? (i ? of[1] : of[0]) : (i > 2 ? of[3] : of[2]);
+template <class T, int N>
+__device__ __forceinline__ T nemo_of(const T (&of)[N], int i) {
+    T v = of[0];
+#pragma unroll
+    for (int j = 1; j < N; ++j)
+        if (i == j) v = of[j];
+    return v;
 }
 
 struct NemoRead {

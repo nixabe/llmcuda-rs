@@ -4,7 +4,7 @@
 //! the bits it has in a pass of its own.
 //!
 //! The rows' addresses are arguments of a launch and not a table on the
-//! device: four rows need no more, and there is nothing to keep up to date.
+//! device: a few rows need no more, and there is nothing to keep up to date.
 
 use std::sync::Arc;
 
@@ -59,7 +59,7 @@ impl RowsArg {
     /// `rows` as the kernels take them, and how their caches hold a row.
     fn new(rows: &[RowAt]) -> Result<(Self, CacheRow), InklingError> {
         let Some(first) = rows.first().filter(|_| rows.len() <= GEMV_MAX_ROWS) else {
-            return Err(InklingError::Shape("one to four rows"));
+            return Err(InklingError::Shape("one row to a narrow pass's"));
         };
         let mut arg = Self::default();
         for (r, row) in rows.iter().enumerate() {

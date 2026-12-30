@@ -11,7 +11,7 @@
 // loads going to registers while this one is worked.
 //
 // A wide pass's rows are at consecutive positions of one sequence (`NaPass`).
-// Each of the at most four of a narrow one names its own (`NemoRows`).
+// Each of the few of a narrow one names its own (`NemoRows`).
 //
 // With `splits` above one a row's windows are dealt to that many blocks,
 // whose sums `nemo_attn_combine` puts together: a decode step's one row
@@ -47,7 +47,7 @@ struct NaPass {
     __device__ __forceinline__ int seen_by(int row) const { return first + row + 1; }
     __device__ __forceinline__ int dealt(int, int splits) const { return splits; }
 };
-// Rows of a pass of at most four: addresses, and how many positions each has
+// Rows of a narrow pass: addresses, and how many positions each has
 // behind it with its own. Mirrors `RowsArg` of `each.rs`.
 //
 // A pointer made of an address could be to any memory, as far as the compiler
@@ -55,8 +55,8 @@ struct NaPass {
 // takes a null pointer too, `mem`, and adds them to that: what is reached
 // from a kernel's pointer is global memory.
 struct NemoRows {
-    unsigned long long keys[4], values[4], index[4];
-    int seen[4];
+    unsigned long long keys[NEMO_FEW], values[NEMO_FEW], index[NEMO_FEW];
+    int seen[NEMO_FEW];
 };
 struct NaEach {
     const char* mem;

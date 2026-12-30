@@ -139,6 +139,7 @@ fn the_picked_positions_are_the_reference_s() {
         (2040, 24, 2048, 5),
         (20_000, 40, 2048, 34),
         (70_001, 3, 2048, 3),
+        (20_001, 6, 2048, 6),
     ] {
         for draw in [Draw::Spread, Draw::Near, Draw::Few, Draw::Zero] {
             let total = first + rows;
@@ -346,6 +347,8 @@ fn attention_reads(row: CacheRow) {
         (126, 3, 2048),
         (1021, 4, 2048),
         (2046, 4, 2048),
+        (2043, 6, 2048),
+        (5000, 9, 2048),
     ] {
         let total = first + rows;
         // Keys and queries large enough that the softmax is not flat.
@@ -495,12 +498,13 @@ fn rows_of_several_sequences_keep_to_their_own_caches() {
         rng.vec_f32(INDEX_DIM, -1.0, 1.0),
     );
     let (norm_on, bias_on) = (up(&stream, &norm), up(&stream, &bias));
-    let cases: [&[usize]; 5] = [
+    let cases: [&[usize]; 6] = [
         &[3, 2047, 2048, 9000],
         &[20_000, 100],
         &[0, 6000, 0],
         &[2046, 2047],
         &[5000, 4999, 5001, 300],
+        &[2047, 9000, 40, 2048, 5000, 3],
     ];
     for (case, row) in cases
         .into_iter()

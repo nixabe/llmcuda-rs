@@ -6,7 +6,7 @@
 //! first.
 //!
 //! **Decode.** Sequences that decode beside each other share a pass, a row
-//! each, up to four; more go four at a time (`together`). A row has the bits
+//! each, up to six; more go six at a time (`together`). A row has the bits
 //! it has alone, so a sequence's tokens do not depend on what else is served.
 //!
 //! **Prefix reuse.** A sequence that ends stays on the device, a resident,

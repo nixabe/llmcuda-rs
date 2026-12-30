@@ -285,7 +285,7 @@ fn texts(s: &mut Served, pictured: bool) -> (Vec<Vec<i32>>, usize) {
         asked.copied().collect::<Vec<i32>>()
     };
     let (short, long, random) = (asked(2), asked(95), prompt(7, 60));
-    let other = asked(5);
+    let (other, third) = (asked(5), asked(9));
     let before = s.steps;
     let mut said = Vec::new();
     let drawn = SamplingParams {
@@ -298,9 +298,11 @@ fn texts(s: &mut Served, pictured: bool) -> (Vec<Vec<i32>>, usize) {
         s.sampling = sampling;
         s.forget();
         said.extend(s.serve(&[&short, &random], TOKENS).0);
-        // Two that are both drafted for, in one pass.
+        // Two that are both drafted for in one pass, and three.
         s.forget();
         said.extend(s.serve(&[&short, &other], TOKENS).0);
+        s.forget();
+        said.extend(s.serve(&[&other, &third, &short], TOKENS).0);
         s.forget();
         said.extend(s.serve(&[&long], TOKENS).0);
         if pictured {

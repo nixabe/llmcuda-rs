@@ -2137,8 +2137,8 @@ The template, the projector and the MTP block are the ones above.
 Without the MTP block, one conversation alone writes 140 to 148 tok/s with this
 file, less than with `Q4_K_M`: a row alone reads 5.5 GB of weights and not 4.0.
 Prompts are read alike, at 5,800 to 6,100 tok/s from 7,000 to 30,000 tokens.
-Three slots of 520,000 tokens each are read in under five minutes, and write 192
-tok/s in all then
+Three slots of 520,000 tokens each are read in under five minutes, and write some
+300 tok/s in all then
 ([BENCHMARKS.md](BENCHMARKS.md#mxfp4_moe-over-two-cards)).
 
 ## Images (`--mmproj`)

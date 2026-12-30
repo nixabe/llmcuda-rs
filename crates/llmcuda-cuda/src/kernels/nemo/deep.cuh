@@ -76,6 +76,26 @@ struct NpKeys {
     }
 };
 
+// Queries `[rows][NI_HEADS][NI_DIM]` in binary16, or in fp32 to be rounded to
+// it: dimensions `8 i` to `8 i + 7` of a head.
+struct NpHalves {
+    const unsigned short* q;
+    __device__ __forceinline__ uint4 at(long long head, int i) const {
+        return ((const uint4*)(q + head * NI_DIM))[i];
+    }
+};
+struct NpFloats {
+    const float* q;
+    __device__ __forceinline__ uint4 at(long long head, int i) const {
+        const float4* p = (const float4*)(q + head * NI_DIM) + 2 * i;
+        const float4 a = p[0], b = p[1];
+        return make_uint4((unsigned)muse_f2h(a.x) | (unsigned)muse_f2h(a.y) << 16,
+                          (unsigned)muse_f2h(a.z) | (unsigned)muse_f2h(a.w) << 16,
+                          (unsigned)muse_f2h(b.x) | (unsigned)muse_f2h(b.y) << 16,
+                          (unsigned)muse_f2h(b.z) | (unsigned)muse_f2h(b.w) << 16);
+    }
+};
+
 // S sets of four rows' queries as a warp holds them: a set's sixteen heads
 // are the sixteen rows of `mma.m16n8k8`, keys its eight columns.
 //
@@ -92,19 +112,18 @@ struct NpQueries {
 
     // A row that is not there is loaded as another and weighs nothing: no
     // load waits behind a branch.
-    __device__ __forceinline__ void load(int s, const unsigned short* q, const float* w,
-                                         const int (&row)[4], int rows, float scale) {
+    template <class Q>
+    __device__ __forceinline__ void load(int s, const Q& q, const float* w, const int (&row)[4],
+                                         int rows, float scale) {
         const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
         const int ra = row[g >> 2], rb = row[2 + (g >> 2)], head = g & 3;
         const bool la = ra < rows, lb = rb < rows;
         const long long ia = la ? ra : 0, ib = lb ? rb : 0;
-        const uint4* pa = (const uint4*)(q + (ia * NI_HEADS + head) * NI_DIM) + t;
-        const uint4* pb = (const uint4*)(q + (ib * NI_HEADS + head) * NI_DIM) + t;
         uint4 x[4], y[4];
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            x[i] = pa[4 * i];
-            y[i] = pb[4 * i];
+            x[i] = q.at(ia * NI_HEADS + head, 4 * i + t);
+            y[i] = q.at(ib * NI_HEADS + head, 4 * i + t);
         }
         const float va = w[ia * NI_HEADS + head], vb = w[ib * NI_HEADS + head];
 #pragma unroll
@@ -189,7 +208,7 @@ __device__ __forceinline__ void np_rows_walk(const unsigned short* q, const floa
     for (int s = 0; s < S; ++s) {
         const int r = row0 + 4 * s;
         const int four[4] = {r, r + 1, r + 2, r + 3};
-        held.load(s, q, w, four, rows, scale);
+        held.load(s, NpHalves{q}, w, four, rows, scale);
         mine[s] = r + (lane >> 4) + 2 * ((lane >> 3) & 1);
         seen[s] = mine[s] < rows ? (visible + mine[s]) / step : 0;
     }
@@ -237,240 +256,4 @@ extern "C" __global__ void __launch_bounds__(128, 2) nemo_deep_scan(
             list.put((int)atomicAdd(list.head, 1u), key, p);
         }
     });
-}
-
-// Three counts summed over the block, none over 32 a thread.
-__device__ __forceinline__ int3 np_sum(int3 v, uint2* warps) {
-    const int lane = threadIdx.x & 31;
-    unsigned xy = (unsigned)v.x | (unsigned)v.y << 16, z = (unsigned)v.z;
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) {
-        xy += __shfl_xor_sync(0xffffffff, xy, o);
-        z += __shfl_xor_sync(0xffffffff, z, o);
-    }
-    if (lane == 0) warps[threadIdx.x >> 5] = make_uint2(xy, z);
-    __syncthreads();
-    const uint2 t = lane < NP_WARPS ? warps[lane] : make_uint2(0u, 0u);
-    xy = t.x, z = t.y;
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) {
-        xy += __shfl_xor_sync(0xffffffff, xy, o);
-        z += __shfl_xor_sync(0xffffffff, z, o);
-    }
-    __syncthreads();
-    return make_int3((int)(xy & 0xffffu), (int)(xy >> 16), (int)z);
-}
-
-// A level that no fewer than `keep` of the block's keys reach and fewer than
-// `keep` pass: exactly `keep` reach it, or it is the `keep`-th largest. A
-// key that is not there is 0.
-template <int N>
-__device__ __forceinline__ unsigned np_threshold(const unsigned (&held)[N], int keep,
-                                                 uint2* warps) {
-    unsigned level = 0u;
-    for (int bit = 30; bit >= 0; bit -= 2) {
-        const unsigned c1 = level | 1u << bit, c2 = level | 2u << bit, c3 = level | 3u << bit;
-        int3 n = make_int3(0, 0, 0);
-#pragma unroll
-        for (int i = 0; i < N; ++i) {
-            n.x += held[i] >= c1;
-            n.y += held[i] >= c2;
-            n.z += held[i] >= c3;
-        }
-        n = np_sum(n, warps);
-        if (n.x == keep) return c1;
-        if (n.y == keep) return c2;
-        if (n.z == keep) return c3;
-        level = n.z >= keep ? c3 : n.y >= keep ? c2 : n.x >= keep ? c1 : level;
-    }
-    return level;
-}
-
-// Where the total order of the block's entries ends after its first `keep`,
-// which there are. An entry that is not there has position -1 and key 0.
-template <int N>
-__device__ __forceinline__ NpFloor np_cut(const unsigned (&keys)[N], const int (&positions)[N],
-                                          int keep, uint2* warps) {
-    NpFloor cut;
-    cut.key = np_threshold(keys, keep, warps);
-    int3 n = make_int3(0, 0, 0);
-#pragma unroll
-    for (int i = 0; i < N; ++i) {
-        n.x += positions[i] >= 0 && keys[i] > cut.key;
-        n.y += positions[i] >= 0 && keys[i] == cut.key;
-    }
-    n = np_sum(n, warps);
-    cut.position = NP_NONE;
-    if (n.x + n.y > keep) {
-        // The earliest of the equals.
-        unsigned early[N];
-#pragma unroll
-        for (int i = 0; i < N; ++i)
-            early[i] = positions[i] >= 0 && keys[i] == cut.key ? (unsigned)(NP_NONE - positions[i])
-                                                                 : 0u;
-        cut.position = NP_NONE - (int)np_threshold(early, keep - n.x, warps);
-    }
-    return cut;
-}
-
-// A row's floor from its sample, of which a thread holds up to HELD.
-template <int HELD>
-__device__ __forceinline__ void np_make_floor(unsigned* __restrict__ lists, int visible, int step,
-                                              int rank, uint2* warps) {
-    const int tid = threadIdx.x, sampled = (visible + (int)blockIdx.x) / step;
-    const NpList list(lists, blockIdx.x);
-    NpFloor floor = {0u, NP_NONE};
-    if (sampled > rank) {
-        unsigned keys[HELD];
-        int positions[HELD];
-#pragma unroll
-        for (int i = 0; i < HELD; ++i) {
-            const int at = tid + i * NP_THREADS;
-            keys[i] = at < sampled ? ns_key(((const float*)list.head)[at]) : 0u;
-            positions[i] = at < sampled ? np_position(at, step) : -1;
-        }
-        floor = np_cut(keys, positions, rank, warps);
-    }
-    if (tid == 0) {
-        list.head[0] = 0u;
-        list.head[1] = floor.key;
-        list.head[2] = (unsigned)floor.position;
-    }
-}
-
-// A row whose whole sample is no more than `rank` lists all it sees. The
-// first is for samples of up to half of NP_SAMPLED.
-// grid: (rows); block: 512 threads.
-extern "C" __global__ void __launch_bounds__(NP_THREADS) nemo_deep_floor_half(
-    unsigned* __restrict__ lists, int visible, int step, int rank) {
-    __shared__ uint2 warps[NP_WARPS];
-    np_make_floor<NP_SAMPLED / NP_THREADS / 2>(lists, visible, step, rank, warps);
-}
-extern "C" __global__ void __launch_bounds__(NP_THREADS) nemo_deep_floor(
-    unsigned* __restrict__ lists, int visible, int step, int rank) {
-    __shared__ uint2 warps[NP_WARPS];
-    np_make_floor<NP_SAMPLED / NP_THREADS>(lists, visible, step, rank, warps);
-}
-
-// The sum of `v` over the threads before this one.
-__device__ __forceinline__ int np_before(int v, uint2* warps) {
-    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-    int upto = v;
-#pragma unroll
-    for (int o = 1; o < 32; o <<= 1) {
-        const int u = __shfl_up_sync(0xffffffff, upto, o);
-        if (lane >= o) upto += u;
-    }
-    if (lane == 31) warps[warp].x = (unsigned)upto;
-    __syncthreads();
-    int before = upto - v;
-#pragma unroll
-    for (int w = 0; w < NP_WARPS; ++w) before += w < warp ? (int)warps[w].x : 0;
-    __syncthreads();
-    return before;
-}
-
-// The block's NP_BUDGET values in ascending order, four a thread: a bitonic
-// network whose steps are a thread's own, a warp's, or go through `line`.
-__device__ __forceinline__ void np_sort(int (&v)[4], int* line) {
-    const int tid = threadIdx.x;
-#pragma unroll
-    for (int k = 2; k <= NP_BUDGET; k <<= 1)
-#pragma unroll
-        for (int j = k >> 1; j > 0; j >>= 1) {
-            int u[4];
-            if (j < 4) {
-#pragma unroll
-                for (int e = 0; e < 4; ++e) u[e] = v[e ^ j];
-            } else if (j < 128) {
-#pragma unroll
-                for (int e = 0; e < 4; ++e) u[e] = __shfl_xor_sync(0xffffffff, v[e], j >> 2);
-            } else {
-                __syncthreads();
-                *(int4*)(line + 4 * tid) = make_int4(v[0], v[1], v[2], v[3]);
-                __syncthreads();
-                const int4 o = *(const int4*)(line + 4 * (tid ^ (j >> 2)));
-                u[0] = o.x, u[1] = o.y, u[2] = o.z, u[3] = o.w;
-            }
-#pragma unroll
-            for (int e = 0; e < 4; ++e) {
-                const int at = 4 * tid + e;
-                v[e] = ((at & k) == 0) == ((at & j) == 0) ? min(v[e], u[e]) : max(v[e], u[e]);
-            }
-        }
-}
-
-// `sel` `[rows][budget]`, ascending. A row that sees no more than `budget`
-// has nothing written.
-// grid: (rows); block: 512 threads.
-extern "C" __global__ void __launch_bounds__(NP_THREADS) nemo_deep_choose(
-    const unsigned short* __restrict__ q, const float* __restrict__ w,
-    const unsigned short* __restrict__ index, unsigned* lists, int* __restrict__ sel, int visible,
-    int rows, int budget, float scale) {
-    __shared__ uint2 warps[NP_WARPS];
-    __shared__ __align__(16) int line[NP_BUDGET];
-    __shared__ int listed;
-    const int HELD = (NP_LIST + NP_THREADS - 1) / NP_THREADS;
-    const int row = blockIdx.x, tid = threadIdx.x, n = visible + row;
-    if (n <= budget) return;
-    const NpList list(lists, row);
-    int count = (int)list.head[0];
-    unsigned keys[HELD];
-    int positions[HELD];
-    for (;;) {
-#pragma unroll
-        for (int i = 0; i < HELD; ++i) {
-            const int at = tid + i * NP_THREADS;
-            const bool live = at < min(count, NP_LIST);
-            keys[i] = live ? list.keys()[at] : 0u;
-            positions[i] = live ? list.positions()[at] : -1;
-        }
-        NpFloor cut = {0u, NP_NONE};
-        if (count >= budget) cut = np_cut(keys, positions, budget, warps);
-        if (count >= budget && count <= NP_LIST) {
-            int mine = 0;
-#pragma unroll
-            for (int i = 0; i < HELD; ++i)
-                mine += positions[i] >= 0 && cut.under(keys[i], positions[i]);
-            int to = np_before(mine, warps);
-#pragma unroll
-            for (int e = 0; e < 4; ++e)
-                if (4 * tid + e >= budget) line[4 * tid + e] = NP_NONE;
-#pragma unroll
-            for (int i = 0; i < HELD; ++i)
-                if (positions[i] >= 0 && cut.under(keys[i], positions[i])) line[to++] = positions[i];
-            __syncthreads();
-            int v[4] = {line[4 * tid], line[4 * tid + 1], line[4 * tid + 2], line[4 * tid + 3]};
-            np_sort(v, line);
-#pragma unroll
-            for (int e = 0; e < 4; ++e)
-                if (4 * tid + e < budget) sel[(long long)row * budget + 4 * tid + e] = v[e];
-            return;
-        }
-        // Again, a share of the positions a warp.
-        __syncthreads();
-        listed = 0;
-        __syncthreads();
-        const int share = ((n + NP_WARPS - 1) / NP_WARPS + 15) & ~15, from = (tid >> 5) * share;
-        if (from < n) {
-            const int four[4] = {row, rows, rows, rows};
-            NpQueries<1> held;
-            held.load(0, q, w, four, rows, scale);
-            // The lanes whose fold ends with the first row of the set.
-            const bool first = (tid & 24) == 0;
-            np_walk(held, index, from, min(from + share, n), 1,
-                    [&](int position, const float (&s)[1][2]) {
-#pragma unroll
-                for (int o = 0; o < 2; ++o) {
-                    const unsigned key = ns_key(s[0][o]);
-                    const int p = position + 8 * o;
-                    if (first && p < min(from + share, n) && cut.under(key, p))
-                        list.put(atomicAdd(&listed, 1), key, p);
-                }
-            });
-        }
-        __syncthreads();
-        count = listed;
-        __syncthreads();
-    }
 }

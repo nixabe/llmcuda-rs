@@ -66,47 +66,10 @@ extern "C" __global__ void nemo_put16(const float* __restrict__ x, unsigned shor
 }
 
 // scores[r][j] = sum_h max(q[r][h] . keys[j], 0) * w[r][h] * scale for the
-// rows `r` of a narrow pass and the positions `j < of.seen[r]` of its own
-// `[..][NI_DIM]` binary16 keys: none for a row that reads every position.
-// `q` is `[rows][NI_HEADS][NI_DIM]`, a row of scores `stride` long.
-// A thread a key. grid: (ceil(stride / 256), rows).
-extern "C" __global__ void __launch_bounds__(256) nemo_score(
-    const float* __restrict__ q, const float* __restrict__ w, const char* __restrict__ mem,
-    NemoRows of, float* __restrict__ scores, int stride, float scale) {
-    __shared__ __align__(16) float qs[NI_HEADS * NI_DIM];
-    const int row = blockIdx.y, tid = threadIdx.x;
-    const long long j = (long long)blockIdx.x * 256 + tid;
-    const float* qr = q + (long long)row * NI_HEADS * NI_DIM;
-    if (tid < NI_HEADS * NI_DIM / 4) ((float4*)qs)[tid] = ((const float4*)qr)[tid];
-    __syncthreads();
-    if (j >= nemo_of(of.seen, row)) return;
-    const unsigned short* __restrict__ keys =
-        (const unsigned short*)(mem + nemo_of(of.index, row));
-    float dot[NI_HEADS] = {0.0f, 0.0f, 0.0f, 0.0f};
-    for (int d = 0; d < NI_DIM; d += 8) {
-        const uint4 v = *(const uint4*)(keys + j * NI_DIM + d);
-        const float k[8] = {muse_h2f((unsigned short)v.x), muse_h2f((unsigned short)(v.x >> 16)),
-                            muse_h2f((unsigned short)v.y), muse_h2f((unsigned short)(v.y >> 16)),
-                            muse_h2f((unsigned short)v.z), muse_h2f((unsigned short)(v.z >> 16)),
-                            muse_h2f((unsigned short)v.w), muse_h2f((unsigned short)(v.w >> 16))};
-#pragma unroll
-        for (int h = 0; h < NI_HEADS; ++h) {
-            const float4 a = *(const float4*)(qs + h * NI_DIM + d);
-            const float4 b = *(const float4*)(qs + h * NI_DIM + d + 4);
-            dot[h] += a.x * k[0] + a.y * k[1] + a.z * k[2] + a.w * k[3] + b.x * k[4] + b.y * k[5] +
-                      b.z * k[6] + b.w * k[7];
-        }
-    }
-    const float* wr = w + (long long)row * NI_HEADS;
-    float s = 0.0f;
-#pragma unroll
-    for (int h = 0; h < NI_HEADS; ++h) s += fmaxf(dot[h], 0.0f) * (wr[h] * scale);
-    scores[(long long)row * stride + j] = s;
-}
-
-// The same for a wide pass, on the tensor cores: `q` in binary16, and every
-// key up to `stride` scored for every row, those past a row's own to be
-// left unread. A block takes 128 keys against 32 rows, sixteen warps of 32
+// rows `r` of a wide pass and the positions `j < stride`, those past a row's
+// own to be left unread, on the tensor cores: `q` is `[rows][NI_HEADS]
+// [NI_DIM]` and `keys` `[..][NI_DIM]`, both binary16. A block takes 128 keys
+// against 32 rows, sixteen warps of 32
 // keys by 8 rows, and the rows' blocks of the same keys run together, so
 // the keys are read from memory once a tile and not once a row.
 //

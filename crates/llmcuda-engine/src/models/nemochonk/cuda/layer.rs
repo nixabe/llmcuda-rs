@@ -72,13 +72,16 @@ pub(super) struct Run<'a> {
 /// that waits for the other's half must be given nothing more until the other
 /// has been given what makes it: the cards take turns at these, and none waits
 /// but in its last launch. A wide pass waits to add up a block's output, a
-/// narrow one in what reads it.
+/// narrow one in what reads it, and for the positions the other picks from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Phase {
     /// The routed experts, which read what the mixer does and nothing it
     /// makes: they begin here, on the second stream, and all up to
     /// [`Self::Sum`] runs beside them.
     Route,
+    /// What the attention of a narrow pass does up to the positions it reads,
+    /// of which two cards may look through half each.
+    Seek,
     /// The mixer, up to its output.
     Mix,
     /// The streams' step to the feed-forward block.
@@ -92,8 +95,9 @@ pub(super) enum Phase {
 }
 
 impl Phase {
-    pub(super) const ALL: [Self; 6] = [
+    pub(super) const ALL: [Self; 7] = [
         Self::Route,
+        Self::Seek,
         Self::Mix,
         Self::Enter,
         Self::Feed,
@@ -198,7 +202,7 @@ impl NemoPass {
             match phase {
                 Phase::Mix => tap("read", run.l, &self.scratch.get(stream, &self.mixer.read))?,
                 Phase::Leave => tap("l_out", run.l, &self.scratch.get(stream, &self.parts.h))?,
-                Phase::Route | Phase::Enter | Phase::Feed | Phase::Sum => {}
+                Phase::Route | Phase::Seek | Phase::Enter | Phase::Feed | Phase::Sum => {}
             }
         }
         Ok(())
@@ -255,6 +259,12 @@ impl NemoPass {
         let mut p = Products::new(stream, model, scratch, fp32, library, parts, rows);
         p.join(self.joint.as_ref());
         match (phase, ffn) {
+            (Phase::Seek, _) => match &layer.mixer {
+                Mixer::Attention(w) if is_narrow(rows) => {
+                    self.mixer.seek(&mut p, w, &mut run.shares, &self.x)
+                }
+                _ => Ok(()),
+            },
             (Phase::Mix, _) => {
                 p.later = aid.is_none().then_some(&self.later);
                 p.shared = aid.and_then(|aid| aid.products());

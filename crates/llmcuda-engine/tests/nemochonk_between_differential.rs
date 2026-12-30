@@ -13,8 +13,9 @@ use llmcuda_cuda::device::driver_available;
 use llmcuda_cuda::kernels::hgemm::LowBit;
 use llmcuda_cuda::kernels::muse::Act22;
 use llmcuda_cuda::kernels::nemo::{
-    Between, GEMV_MAX_ROWS, LastProduct, Made, NemoKernels, NemoWeight, STACK_BLOCK, StackRun,
-    StackWeight, StreamRead, StreamWrite, TakenRun, WiredRun,
+    Between, CacheRow, GEMV_MAX_ROWS, HalfWalk, INDEX_DIM, INDEX_HEADS, KeyValue, LastProduct,
+    Made, NemoKernels, NemoWeight, RowAt, STACK_BLOCK, StackRun, StackWeight, StreamRead,
+    StreamWrite, TakenRun, WiredRun,
 };
 use llmcuda_cuda::{CommPath, Cuda};
 use llmcuda_kernels::rng::Xorshift64Star;
@@ -550,6 +551,178 @@ fn a_product_with_its_step_is_one_after_the_other() {
             }
         }
         swaps.check().unwrap();
+    }
+}
+
+/// What a sequence's keys are to the queries of the test below.
+#[derive(Debug, Clone, Copy)]
+enum Keys {
+    Spread,
+    /// Every score is zero.
+    Zero,
+    /// Seven keys over and over.
+    Few,
+    /// The positions that a floor's sample takes are the worst of all, so far
+    /// more than a list holds reach it, or the best, so too few do.
+    Misled(bool),
+}
+
+/// Where place `place` of a sample of one position in every `step` is, as
+/// `np_position` has it.
+fn sampled(place: usize, step: usize) -> usize {
+    let spread = (place as u32).wrapping_mul(0x9E37_79B1) >> 16;
+    place * step + ((spread * step as u32) >> 16) as usize
+}
+
+impl Keys {
+    fn make(self, positions: usize, rng: &mut Xorshift64Star) -> Vec<u16> {
+        let mut keys = rng.vec_f32(positions * INDEX_DIM, -1.0, 1.0);
+        let width = INDEX_DIM;
+        match self {
+            Self::Spread => {}
+            Self::Zero => keys.iter_mut().for_each(|v| *v = -v.abs()),
+            Self::Few => (7..positions)
+                .for_each(|p| keys.copy_within(p % 7 * width..(p % 7 + 1) * width, p * width)),
+            Self::Misled(best) => {
+                let (seen, rest) = if best { (1.0, 0.1) } else { (0.1, 1.0) };
+                keys.iter_mut().for_each(|v| *v = v.abs() * rest);
+                for at in (0..).map(|i| sampled(i, 32)) {
+                    let Some(key) = keys.get_mut(at * width..(at + 1) * width) else {
+                        break;
+                    };
+                    key.iter_mut().for_each(|v| *v *= seen / rest);
+                }
+            }
+        }
+        let halves = keys.iter().map(|&v| half::f16::from_f32(v).to_bits());
+        halves.collect()
+    }
+}
+
+/// Two cards that look through half of a sequence's positions each pick what
+/// one does that looks through all, and so does a row without the others.
+#[test]
+fn halves_of_the_positions_are_picked_from_as_all_of_them() {
+    let Some([a, b]) = ends() else {
+        return;
+    };
+    let mut rng = Xorshift64Star::new(75);
+    const BUDGET: usize = 2048;
+    let words = NemoKernels::picks_words();
+    let swaps = Swaps::new([&a.stream, &b.stream], words, CommPath::Auto).unwrap();
+    // The rows of a pass: which sequence, and its position there.
+    let passes: [&[(usize, usize)]; 4] = [
+        &[(0, 40_000)],
+        &[(0, 39_997), (0, 39_998), (0, 39_999), (0, 40_000)],
+        &[(0, 39_999), (0, 40_000), (1, 100), (2, 9_000), (2, 9_001)],
+        &[
+            (0, 20_000),
+            (1, 2_047),
+            (1, 2_048),
+            (2, 40_000),
+            (0, 20_001),
+            (0, 20_002),
+        ],
+    ];
+    let queries = GEMV_MAX_ROWS * INDEX_HEADS * INDEX_DIM;
+    for keys in [
+        Keys::Spread,
+        Keys::Zero,
+        Keys::Few,
+        Keys::Misled(false),
+        Keys::Misled(true),
+    ] {
+        let sequences: Vec<Vec<u16>> = (0..3).map(|_| keys.make(40_001, &mut rng)).collect();
+        let mut q = rng.vec_f32(queries, -1.0, 1.0);
+        let mut w = rng.vec_f32(GEMV_MAX_ROWS * INDEX_HEADS, -0.5, 2.0);
+        if !matches!(keys, Keys::Spread | Keys::Few) {
+            q.iter_mut().for_each(|v| *v = v.abs());
+            w.iter_mut().for_each(|v| *v = v.abs() + 0.1);
+        }
+        let of_end = |end: &End| {
+            let keys: Vec<_> = sequences.iter().map(|keys| end.up(keys)).collect();
+            (keys, end.up(&q), end.up(&w))
+        };
+        let on = [&a, &b].map(of_end);
+        // The picks of the pass's rows from `from` on, on one card.
+        let pick = |card: usize, rows: &[(usize, usize)], from: usize, half: Option<HalfWalk>| {
+            let end = [&a, &b][card];
+            let (keys, q, w) = &on[card];
+            let at = |&(sequence, at): &(usize, usize)| RowAt {
+                kv: KeyValue {
+                    row: CacheRow::F16,
+                    keys: 0,
+                    values: 0,
+                    index: Cuda::address(&keys[sequence], &end.stream).raw(),
+                    capacity: 40_001,
+                },
+                at,
+            };
+            let rows: Vec<RowAt> = rows.iter().map(at).collect();
+            let some = rows.len() * INDEX_HEADS;
+            let (q, w) = match from {
+                0 => (q.clone(), w.clone()),
+                _ => {
+                    let q = Cuda::download(&end.stream, q).unwrap();
+                    let w = Cuda::download(&end.stream, w).unwrap();
+                    let from = from * INDEX_HEADS;
+                    let q = &q[from * INDEX_DIM..][..some * INDEX_DIM];
+                    (end.up(q), end.up(&w[from..][..some]))
+                }
+            };
+            let lists = NemoKernels::few_lists(rows.len());
+            let mut lists = Cuda::alloc_zeros::<f32>(&end.stream, lists).unwrap();
+            let mut sel = end.up(&vec![-1i32; rows.len() * BUDGET]);
+            // SAFETY: the keys hold every row's position, and both cards are
+            // given their halves.
+            unsafe {
+                let (s, lists, sel) = (&end.stream, &mut lists, &mut sel);
+                (end.k).select_each(s, &q, &w, &rows, lists, sel, BUDGET, 0.04, half)
+            }
+            .unwrap();
+            sel
+        };
+        for (case, rows) in passes.iter().enumerate() {
+            let which = format!("{keys:?}, pass {case}");
+            let whole = Cuda::download(&a.stream, &pick(0, rows, 0, None)).unwrap();
+            let halves = [0, 1].map(|card| {
+                let (take, leave) = swaps.next(card, words);
+                let second = card == 1;
+                pick(
+                    card,
+                    rows,
+                    0,
+                    Some(HalfWalk {
+                        second,
+                        take,
+                        leave,
+                    }),
+                )
+            });
+            for (card, (end, sel)) in [&a, &b].into_iter().zip(&halves).enumerate() {
+                let sel = Cuda::download(&end.stream, sel).unwrap();
+                assert!(sel == whole, "{which}: card {card}");
+            }
+            swaps.check().unwrap();
+            for (r, (row, picks)) in rows.iter().zip(whole.chunks(BUDGET)).enumerate() {
+                let alone = pick(0, core::slice::from_ref(row), r, None);
+                let alone = Cuda::download(&a.stream, &alone).unwrap();
+                assert!(alone == picks, "{which}: row {r} alone");
+                if row.1 < BUDGET {
+                    assert!(
+                        picks.iter().all(|&p| p == -1),
+                        "{which}: row {r} has no list"
+                    );
+                    continue;
+                }
+                assert!(picks.windows(2).all(|p| p[0] < p[1]), "{which}: row {r}");
+                assert!(picks[0] >= 0 && picks[BUDGET - 1] as usize <= row.1);
+                if matches!(keys, Keys::Zero) {
+                    let first: Vec<i32> = (0..BUDGET as i32).collect();
+                    assert!(picks == first, "{which}: row {r}, all equal");
+                }
+            }
+        }
     }
 }
 

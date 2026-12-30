@@ -290,7 +290,9 @@ little of the card. So their part of a pass's scratch is no other block's.
 **Split by tensor, both cards run every layer** (`nemochonk/cuda/halves.rs`),
 each with half of the recurrent heads and half the inner width of every
 feed-forward block. The streams, the router and the attention layers' caches
-are on both. They add up what they made one to three times a layer.
+are on both. They add up what they made one to three times a layer. Deep into a
+sequence each looks through half of the positions that a decoded row may read,
+and the lists of what is best there cross the link (`nemo/few.cuh`).
 
 **What two cards exchange within a layer goes inside the kernels**
 (`llmcuda-cuda::comm::wire`, `words.cuh`). A launch costs some 3 us whatever it

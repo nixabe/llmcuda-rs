@@ -6,7 +6,7 @@ use std::sync::Arc;
 use cudarc::driver::CudaStream;
 use llmcuda_backend::Collective;
 use llmcuda_cuda::comm::{Pair, Swaps};
-use llmcuda_cuda::kernels::nemo::{Between, GEMV_MAX_ROWS};
+use llmcuda_cuda::kernels::nemo::{Between, GEMV_MAX_ROWS, HalfWalk, NemoKernels};
 use llmcuda_cuda::{Comm, CommConfig, CommPath};
 
 use super::{Res, err};
@@ -20,6 +20,9 @@ pub(in crate::models::nemochonk) struct Joints {
     /// For narrow ones, whose parts are left and taken by the kernels that
     /// read the sums.
     swaps: Rc<Swaps>,
+    /// For what each finds in its half of the positions an attention picks
+    /// from.
+    picks: Rc<Swaps>,
     sizes: Sizes,
 }
 
@@ -37,6 +40,7 @@ struct Sizes {
 pub(super) struct Joint {
     pub(super) comm: Comm,
     swaps: Rc<Swaps>,
+    picks: Rc<Swaps>,
     sizes: Sizes,
     /// Whether the rows of a long pass are divided ([`Self::divided`]).
     pub(super) divides: bool,
@@ -54,6 +58,9 @@ impl Joints {
         Ok(Self {
             pair: Pair::new(ends, &Self::config(width, hidden)).map_err(err)?,
             swaps: Rc::new(Swaps::new(ends, words, CommPath::Auto).map_err(err)?),
+            picks: Rc::new(
+                Swaps::new(ends, NemoKernels::picks_words(), CommPath::Auto).map_err(err)?,
+            ),
             sizes: Sizes {
                 width,
                 hidden,
@@ -68,14 +75,16 @@ impl Joints {
 
     /// Device bytes of it on either card.
     pub(in crate::models::nemochonk) fn bytes_for(width: usize, hidden: usize) -> u64 {
-        let swaps = Swaps::bytes_for(GEMV_MAX_ROWS * hidden) as u64;
-        Self::config(width, hidden).mailbox_bytes(0, 2) + swaps
+        let swaps = [GEMV_MAX_ROWS * hidden, NemoKernels::picks_words()];
+        let swaps: usize = swaps.into_iter().map(Swaps::bytes_for).sum();
+        Self::config(width, hidden).mailbox_bytes(0, 2) + swaps as u64
     }
 
     pub(super) fn end(&self, card: usize) -> Joint {
         Joint {
             comm: self.pair.end(card).clone(),
             swaps: Rc::clone(&self.swaps),
+            picks: Rc::clone(&self.picks),
             sizes: self.sizes,
             divides: true,
         }
@@ -86,20 +95,23 @@ impl Joints {
         for card in 0..2 {
             self.pair.end(card).check().map_err(err)?;
         }
-        self.swaps.check().map_err(err)
+        self.swaps.check().map_err(err)?;
+        self.picks.check().map_err(err)
     }
 
     /// Have what waits give up, now and until [`Self::reset`].
     pub(super) fn halt(&self) {
         self.pair.halt();
         self.swaps.halt();
+        self.picks.halt();
     }
 
     /// Start over once both cards are idle.
     pub(super) fn reset(&self) -> Res<()> {
         self.halt();
         self.pair.reset().map_err(err)?;
-        self.swaps.reset().map_err(err)
+        self.swaps.reset().map_err(err)?;
+        self.picks.reset().map_err(err)
     }
 }
 
@@ -124,6 +136,18 @@ impl Joint {
         let latents = cut * latent * size_of::<f32>() <= self.comm.run_room() * size_of::<u16>();
         let divided = Divided::new(&self.comm, rows, cut, hidden);
         divided.filter(|_| latents)
+    }
+
+    /// This card's half of the next picks that the two make together. Both
+    /// ask in the same order.
+    pub(super) fn half_walk(&self) -> HalfWalk {
+        let rank = self.comm.rank();
+        let (take, leave) = self.picks.next(rank, NemoKernels::picks_words());
+        HalfWalk {
+            second: rank == 1,
+            take,
+            leave,
+        }
     }
 
     /// The next sum of a narrow pass, of `words` words: this card's part to

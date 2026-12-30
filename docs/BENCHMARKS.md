@@ -1636,16 +1636,19 @@ tokens: split by tensor, `-c 1843200 -s 3 -ctk q8_0 -ctv q8_0 --prefill-chunk
 Texts and questions as above, 300 greedy tokens. With the block a length has six
 texts for one conversation and three sets for several, three loads in all; without
 it two rounds of one load; the ranges, and one number where there was one run.
-How much a draft gives is the text's more than the length's. One conversation,
-tok/s:
+How much a draft gives is the text's more than the length's. The decode of the
+last two lengths is of a later build, whose attention finds what it reads faster
+there ([below](#nemochonk-a-pick-at-depth-keeps-no-scores-either)), three
+questions to each text; at 30,000 tokens that is 1 to 3% of a pass. One
+conversation, tok/s:
 
 | Prompt | Prefill | drafting | Decode | drafting | llama.cpp: prefill | decode |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 1,824 | 5,701–5,721 | 5,246–5,736 | 147–148 | **188–220** | 1,398–1,407 | 65 |
 | 6,983 | 6,004–6,016 | 5,836–5,942 | 141–142 | **191–220** | 1,512–1,513 | 63 |
 | 29,992 | 6,078–6,102 | 5,956–6,073 | 140 | **177–218** | 1,622–1,640 | 60 |
-| 144,004 | 5,911 | 5,890 | 130 | **168** | 1,097 | 51 |
-| 527,649 | | 5,450 | | **131** | | |
+| 144,004 | 5,911 | 5,890 | 130 | **182–196** | 1,097 | 51 |
+| 527,649 | | 5,450 | | **169–180** | | |
 
 Several, all texts read at once and then all asked at once, with the block;
 decode while all of them write:
@@ -1658,8 +1661,8 @@ decode while all of them write:
 | 3 | 1,939 | 5,756–6,042 | 112–129 | **358–374** | 1,492–1,549 | 144 |
 | | 7,357 | 5,870–5,901 | 110–136 | **355–376** | 1,647–1,670 | 140 |
 | | 29,845 | 5,940–5,992 | 106–128 | **349–360** | 1,566–1,569 | 130 |
-| | 135,580 | 5,858 | 95–109 | **302** | 1,104 | 97 |
-| | 520,604 | 5,457 | 54–69 | **192** | | |
+| | 135,580 | 5,858 | 100–126 | **334–353** | 1,104 | 97 |
+| | 520,604 | 5,457 | 98–104 | **299–306** | | |
 
 Three write 315–316, 311–312 and 304–305 without the block at the first three
 lengths. llama.cpp is `79513e8` with the settings above (`-sm layer -b 16384 -ub
@@ -3895,6 +3898,63 @@ key had each load of a warp touch 32 cache lines and use half of each; with
 sixteen bytes from each quarter of the key it touches half as many, 11.1 →
 8.0 ms a layer at 262,144.
 
+**A pass of a few rows walks a sequence's keys once, and two cards half of them
+each.** Such a pass still wrote every score and read them back, and it read the
+keys for every row: 256 bytes a position, layer and row, 1.1 GB for one row
+520,000 tokens in. A draft's rows read the keys that the row before them just
+read. Split by tensor, both cards did all of it. Now it has the wide pass's
+method (`few.cuh`): the rows of a sequence are scored together on the tensor
+cores, four for the loads of one, and deep in, each card walks half of the
+positions and lists what reaches a floor that both have made alike, some 2,000
+entries, which go to the other card in the launch that chooses. The picks are
+the best of one total order over scores that do not depend on the kernel, so
+they are the same on one card and on two, and for a row alone. Us a layer,
+made-up keys (`bench_nemo_pick`), `2+2+2` being three sequences with two rows
+each:
+
+| Positions, rows | every score | one walk | half on each of two cards |
+| --- | ---: | ---: | ---: |
+| 8,000, `1` | 37.5 | **26.1** | |
+| 32,768, `1` | 55.1 | 51.4 | |
+| 32,768, `2+2+2` | 114.8 | 78.8 | **77.0** |
+| 520,000, `1` | 286 | 266 | **175** |
+| 520,000, `4` | 1,083 | 270 | **178** |
+| 520,000, `2+2+2` | 1,609 | 725 | **417** |
+
+In the model, `MXFP4_MOE` over two cards by tensor with `q8_0` caches
+(`bench_nemo_mtp`), ms a pass:
+
+| Tokens in | | 1 row | 2 | 3 | 4 | 5 | 6 |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2,044 | before | 6.58 | 7.75 | 8.59 | 9.57 | 9.65 | 10.07 |
+| | after | 6.55 | 7.73 | 8.58 | 9.54 | 9.59 | 10.07 |
+| 262,140 | before | 8.05 | 10.43 | 12.30 | 14.15 | 16.34 | 18.20 |
+| | after | **7.55** | **8.82** | **9.74** | **10.57** | **12.43** | **13.22** |
+| 519,996 | before | 9.09 | 12.57 | 15.43 | 18.46 | 21.57 | 24.43 |
+| | after | **8.02** | **9.34** | **10.26** | **11.00** | **13.49** | **14.31** |
+
+Through the server, three slots of 614,400, drafting, three questions to texts
+that are read, 300 greedy tokens each, one load of either; tok/s in all while
+all of them write:
+
+| Tokens in each | Writing | before | after | |
+| ---: | ---: | ---: | ---: | ---: |
+| 135,572 | 1 | 167–173 | 182–196 | +12% |
+| | 2 | 240–248 | 269–277 | +12% |
+| | 3 | 297–305 | 334–353 | +14% |
+| 520,596 | 1 | 120–126 | 169–180 | +40% |
+| | 2 | 166–169 | 242–246 | +45% |
+| | 3 | 192–197 | 299–306 | +55% |
+
+**A threshold is found from the range that the keys have.** A floor and a choice
+each settled one two bits at a time, sixteen rounds of a block's 512 threads: a
+floor took 23 us. A histogram of 2,048 bins over the range from the least key to the largest
+settles eleven bits, so two or three rounds do, and a floor, which may be a
+little low, takes one. A floor's range begins at the least of its threads'
+largest keys, for most of a sample is far below and much of it equal, which
+would all count into one bin. What has room in a list, up to 8,184 positions,
+needs no floor at all.
+
 ## `nemochonk`: wide dense products are the library's, narrow ones go together
 
 Of a 2,048-row pass 250 ms were dense products on `hgemm`, which unpacks a
@@ -4055,8 +4115,8 @@ pass of one row and 18.54 in one of four sequences. Of the 9.0 between them
 the products of the projections and the head, which read a matrix once but
 unpack it into more sums. Recurrent layers and attention are 0.5. Four rows of
 one text are 17.75, for they pick more of the same experts. At depth it is the
-indexer: a row scores every position of its own cache, so a second sequence
-costs 3.1 ms at 2,048 tokens and 5.5 at 590,000.
+indexer: every position of a sequence's own cache is scored for its rows
+([above](#nemochonk-a-pick-at-depth-keeps-no-scores-either)).
 
 **A row has the bits it has alone**, for the reason a drafted row has them
 (above): its sums are split as its own position says, not the pass's. So a
@@ -4114,9 +4174,7 @@ of other rows adds up in another order.
 
 A draft is weighed by what all of them write, so a text that is seldom guessed
 right pays for the others' rows. Of `MXFP4_MOE` the slowest of the three kept 97%
-of its rate at the least up to 30,000 tokens, and most gained; at 520,604 one
-wrote 54 where each wrote 62 before, and the three 192 for 186, one run. Of
-`Q4_K_M`, whose rows cost more, one kept 84% where the three together wrote 5%
+of its rate at the least up to 30,000 tokens, and most gained. Of `Q4_K_M`, whose rows cost more, one kept 84% where the three together wrote 5%
 more.
 
 ## `nemochonk`: two cards on one token, for what a launch does not cost

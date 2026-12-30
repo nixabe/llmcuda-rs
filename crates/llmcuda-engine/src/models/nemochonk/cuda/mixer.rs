@@ -15,6 +15,7 @@ use llmcuda_cuda::kernels::nemo::{
 use smallvec::SmallVec;
 
 use super::dims::Dims;
+use super::joint::Joint;
 use super::layer::Share;
 use super::model::{Attention, Recurrent};
 use super::scratch::{Layout, Part};
@@ -69,6 +70,8 @@ pub(super) struct MixerPass {
     pub(super) selected: CudaSlice<i32>,
     /// What picking them counts in, zero between picks.
     pick: CudaSlice<u32>,
+    /// What a narrow pass's attention reads, from [`Self::seek`] on.
+    sought: Option<Reads>,
 }
 
 /// [`MixerPass`] before it is allocated.
@@ -109,6 +112,7 @@ impl MixerPlan {
                 index_k: to.part(width * INDEX_DIM),
                 index_q: to.part(width * INDEX_HEADS * INDEX_DIM),
                 index_weight: to.part(width * INDEX_HEADS),
+                // The lists of a narrow pass's rows go there too.
                 scores: to.part(if sparse { SCORES.max(capacity) } else { 1 }),
                 splits: to.part(NemoKernels::attention_workspace(1)),
             };
@@ -140,6 +144,7 @@ impl MixerPlan {
             index_in: self.index_in.make(stream)?,
             selected: Cuda::alloc_zeros::<i32>(stream, self.selected).map_err(err)?,
             pick: Cuda::alloc_zeros::<u32>(stream, self.pick).map_err(err)?,
+            sought: None,
         })
     }
 }
@@ -238,18 +243,32 @@ impl MixerPass {
         p.run_to_sum(&w.out, &self.out, u)
     }
 
-    /// Attention of the pass's rows `x`, which it appends to the caches of
-    /// `shares`.
-    pub(super) fn attention(
+    /// The first part of [`Self::attention`] of a narrow pass: its rows go to
+    /// the caches, and the positions that each reads are picked. Two cards
+    /// that each look through half of them wait for each other in the last
+    /// launch of it.
+    pub(super) fn seek(
         &mut self,
         p: &mut Products<'_>,
         w: &Attention,
         shares: &mut [Share<'_>],
         x: &Input,
-        u: &Part<f32>,
     ) -> Res<()> {
+        let read = self.look(p, w, shares, x)?;
+        self.sought = Some(read);
+        Ok(())
+    }
+
+    /// What the pass's rows `x` read, which go to the caches of `shares`, and
+    /// the queries they read it with.
+    fn look(
+        &mut self,
+        p: &mut Products<'_>,
+        w: &Attention,
+        shares: &mut [Share<'_>],
+        x: &Input,
+    ) -> Res<Reads> {
         let (stream, model, rows) = (p.stream, p.model, p.rows);
-        let kernels = &model.nemo_kernels;
         let to = &self.attention;
         // Two cards that divide a wide pass's rows both write all of them to
         // the caches; a narrow pass both do whole.
@@ -271,13 +290,39 @@ impl MixerPass {
         let at = mine.start * OUT_WIDTH;
         let q16 = p.get(&to.q16.past(at));
         let q16_at = Cuda::address(&*q16, stream).raw();
-        // SAFETY: `q16` holds a pass's queries, and is borrowed to its last
-        // use below.
-        unsafe { kernels.put16(stream, &p.get(&to.q.past(at)), q16_at, p.rows * OUT_WIDTH) }?;
-        let budget = model.budget();
-        if read.listed(budget) {
+        // SAFETY: `q16` holds a pass's queries, which nothing reads before
+        // the attention does.
+        unsafe {
+            (model.nemo_kernels).put16(stream, &p.get(&to.q.past(at)), q16_at, p.rows * OUT_WIDTH)
+        }?;
+        if read.listed(model.budget()) {
             self.select(p, w, x, &read)?;
         }
+        (p.from, p.rows) = (0, rows);
+        Ok(read)
+    }
+
+    /// Attention of the pass's rows `x`, which it appends to the caches of
+    /// `shares`, or of a narrow pass's the rest of it, after [`Self::seek`].
+    pub(super) fn attention(
+        &mut self,
+        p: &mut Products<'_>,
+        w: &Attention,
+        shares: &mut [Share<'_>],
+        x: &Input,
+        u: &Part<f32>,
+    ) -> Res<()> {
+        let (stream, model, rows) = (p.stream, p.model, p.rows);
+        let kernels = &model.nemo_kernels;
+        let read = match self.sought.take().filter(|_| is_narrow(rows)) {
+            Some(read) => read,
+            None => self.look(p, w, shares, x)?,
+        };
+        let mine = p.own_rows();
+        (p.from, p.rows) = (mine.start, mine.len());
+        let at = mine.start * OUT_WIDTH;
+        let q16 = p.get(&self.attention.q16.past(at));
+        let budget = model.budget();
         let scale = 1.0 / (HEAD_DIM as f32).sqrt();
         let mut out = p.get(&self.read.past(at));
         let mut splits = p.get(&self.attention.splits);
@@ -377,7 +422,9 @@ impl MixerPass {
                 }
                 Reads::Each(of) => {
                     let budget = model.budget();
-                    kernels.select_each(stream, &q, &weight, of, scores, pick, sel, budget, scale)
+                    let halves = NemoKernels::worth_halves(of, budget);
+                    let half = p.joint.filter(|_| halves).map(Joint::half_walk);
+                    kernels.select_each(stream, &q, &weight, of, scores, sel, budget, scale, half)
                 }
             }
         }

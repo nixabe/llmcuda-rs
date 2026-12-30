@@ -213,10 +213,10 @@ impl NemoKernels {
     /// `nemochonk::indexer_score`); the rows before keep what `sel` had.
     ///
     /// `q` is `[rows][4][128]`, `w` `[rows][4]`, to be scaled by `scale`.
-    /// More than [`GEMV_MAX_ROWS`] rows are scored on the tensor cores, from
-    /// queries rounded to binary16 in `q16`, as long as `q`; fewer as
-    /// [`Self::select_each`] does, each row's scores the same whatever rows
-    /// are beside it.
+    /// The scores are from queries rounded to binary16, in `q16`, as long as
+    /// `q`, for more than [`GEMV_MAX_ROWS`] rows. Fewer go to
+    /// [`Self::select_each`], with `scores` for its lists: each row has the
+    /// picks it has alone.
     /// The rows go through `scores` as many at a time as fit: it needs room
     /// for one row of every position. `work` is [`Self::pick_workspace`]
     /// words, zero before its first use and otherwise left alone.
@@ -250,10 +250,10 @@ impl NemoKernels {
                     w,
                     &rows[..at.rows],
                     scores,
-                    work,
                     sel,
                     budget,
                     scale,
+                    None,
                 )
             };
         }

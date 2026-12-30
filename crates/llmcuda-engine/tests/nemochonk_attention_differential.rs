@@ -180,9 +180,8 @@ fn the_picked_positions_are_the_reference_s() {
             };
             let (qd, wd) = (up(&stream, &q), up(&stream, &w));
             let mut q16 = Cuda::alloc_zeros::<u16>(&stream, q.len()).unwrap();
-            if rows > GEMV_MAX_ROWS {
-                q = values(&halves(&q));
-            }
+            // As the kernels round them.
+            q = values(&halves(&q));
             // SAFETY: `index` holds `first + rows` rows of 128 halves.
             unsafe {
                 let kv = KeyValue {
@@ -558,14 +557,11 @@ fn rows_of_several_sequences_keep_to_their_own_caches() {
             keys_of.push(values(&got[..(o.at + 1) * INDEX_DIM]));
         }
 
-        // The picks, with room for the scores of two rows at a time.
+        // The picks.
         let index_scale = 1.0 / ((INDEX_HEADS * INDEX_DIM) as f32).sqrt();
         let iq = rng.vec_f32(n * INDEX_HEADS * INDEX_DIM, -1.0, 1.0);
         let w = rng.vec_f32(n * INDEX_HEADS, -0.5, 2.0);
-        let most = case.iter().max().unwrap() + 1;
-        let mut scores = Cuda::alloc_zeros::<f32>(&stream, 2 * most).unwrap();
-        let work = NemoKernels::pick_workspace(4);
-        let mut work = Cuda::alloc_zeros::<u32>(&stream, work).unwrap();
+        let mut lists = Cuda::alloc_zeros::<f32>(&stream, NemoKernels::few_lists(n)).unwrap();
         let mut picks = |rows: &[RowAt], from: usize| {
             let mut sel = up(&stream, &vec![-1i32; rows.len() * BUDGET]);
             let (q, w) = (
@@ -574,18 +570,8 @@ fn rows_of_several_sequences_keep_to_their_own_caches() {
             );
             // SAFETY: the index keys were just written, up to each row's own.
             unsafe {
-                let (scores, work, sel) = (&mut scores, &mut work, &mut sel);
-                k.select_each(
-                    &stream,
-                    &q,
-                    &w,
-                    rows,
-                    scores,
-                    work,
-                    sel,
-                    BUDGET,
-                    index_scale,
-                )
+                let (lists, sel) = (&mut lists, &mut sel);
+                k.select_each(&stream, &q, &w, rows, lists, sel, BUDGET, index_scale, None)
             }
             .unwrap();
             sel
@@ -600,7 +586,9 @@ fn rows_of_several_sequences_keep_to_their_own_caches() {
                 assert!(got.iter().all(|&p| p == -1), "row {r} needs no list");
                 continue;
             }
+            // As the kernel rounds them.
             let q = &iq[r * INDEX_HEADS * INDEX_DIM..][..INDEX_HEADS * INDEX_DIM];
+            let q = &values(&halves(q));
             let w = w[r * INDEX_HEADS..][..INDEX_HEADS].iter();
             let w: Vec<f32> = w.map(|w| w * index_scale).collect();
             let scores = keys.chunks(INDEX_DIM).map(|k| indexer_score(q, k, &w));

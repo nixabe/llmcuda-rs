@@ -12,9 +12,7 @@ use cudarc::driver::DeviceRepr;
 use llmcuda_backend::{Backend, KernelLaunch, PushArg};
 
 use super::super::inkling::{InklingError, cfg, need};
-use super::attention::{
-    Attend, CacheRow, HEAD_DIM, INDEX_DIM, INDEX_HEADS, KeyValue, PICK_WORDS, Q_HEADS, Seen,
-};
+use super::attention::{Attend, CacheRow, HEAD_DIM, INDEX_DIM, KeyValue, Q_HEADS};
 use super::kernels::NemoKernels;
 use super::products::GEMV_MAX_ROWS;
 use crate::dev::{Cuda, CudaSlice, CudaStream};
@@ -44,11 +42,11 @@ pub(super) const NOWHERE: u64 = 0;
 /// `NemoRows` of `attn.cuh`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
-struct RowsArg {
+pub(super) struct RowsArg {
     keys: [u64; GEMV_MAX_ROWS],
     values: [u64; GEMV_MAX_ROWS],
     index: [u64; GEMV_MAX_ROWS],
-    seen: [i32; GEMV_MAX_ROWS],
+    pub(super) seen: [i32; GEMV_MAX_ROWS],
 }
 
 // SAFETY: `repr(C)`, with the field order and sizes of `attn.cuh`'s
@@ -57,7 +55,7 @@ unsafe impl DeviceRepr for RowsArg {}
 
 impl RowsArg {
     /// `rows` as the kernels take them, and how their caches hold a row.
-    fn new(rows: &[RowAt]) -> Result<(Self, CacheRow), InklingError> {
+    pub(super) fn new(rows: &[RowAt]) -> Result<(Self, CacheRow), InklingError> {
         let Some(first) = rows.first().filter(|_| rows.len() <= GEMV_MAX_ROWS) else {
             return Err(InklingError::Shape("one row to a narrow pass's"));
         };
@@ -131,71 +129,6 @@ impl NemoKernels {
         l.arg(x).arg(w).arg(b).arg(&NOWHERE).value(&arg).arg(&eps);
         // SAFETY: as in `append_each`.
         unsafe { l.launch(cfg((rows.len(), 1, 1), 1024, 0)) }?;
-        Ok(())
-    }
-
-    /// [`Self::select`] for `rows`, in fp32: the positions each of them that
-    /// sees more than `budget` reads, into its row of `sel` `[rows][budget]`.
-    /// The others' rows stay as they are.
-    ///
-    /// # Safety
-    ///
-    /// Every row's `kv.index` must be the address of the index keys of its
-    /// own position and all before it, on `stream`'s device.
-    #[allow(clippy::too_many_arguments)]
-    pub unsafe fn select_each(
-        &self,
-        stream: &Arc<CudaStream>,
-        q: &CudaSlice<f32>,
-        w: &CudaSlice<f32>,
-        rows: &[RowAt],
-        scores: &mut CudaSlice<f32>,
-        work: &mut CudaSlice<u32>,
-        sel: &mut CudaSlice<i32>,
-        budget: usize,
-        scale: f32,
-    ) -> Result<(), InklingError> {
-        need("select q", q.len(), rows.len() * INDEX_HEADS * INDEX_DIM)?;
-        need("select w", w.len(), rows.len() * INDEX_HEADS)?;
-        need("select sel", sel.len(), rows.len() * budget)?;
-        let lists = |row: &&RowAt| row.at + 1 > budget;
-        let Some(stride) = rows.iter().filter(lists).map(|row| row.at + 1).max() else {
-            return Ok(());
-        };
-        need("select scores", scores.len(), stride)?;
-        need("select work", work.len(), PICK_WORDS)?;
-        let tile = (scores.len() / stride).min(work.len() / PICK_WORDS);
-        let stride_i = stride as i32;
-        for (i, rows) in rows.chunks(tile).enumerate() {
-            let row = i * tile;
-            let (mut arg, _) = RowsArg::new(rows)?;
-            for (seen, row) in arg.seen.iter_mut().zip(rows) {
-                if !lists(&row) {
-                    *seen = 0;
-                }
-            }
-            let from = (4 * row * INDEX_HEADS) as u64;
-            let qa = Cuda::address(q, stream).raw() + from * INDEX_DIM as u64;
-            let wa = Cuda::address(w, stream).raw() + from;
-            let sa = Cuda::address(&*sel, stream).raw() + (4 * row * budget) as u64;
-            let mut l = Cuda::launch(stream, &self.score);
-            l.arg(&qa).arg(&wa).arg(&NOWHERE).value(&arg);
-            l.arg(&mut *scores);
-            l.arg(&stride_i).arg(&scale);
-            // SAFETY: a row's keys up to its own, which the caller vouches
-            // for, and scores below `stride` of rows of the tile; the queries
-            // and weights hold the rows from `row`, checked above, and are
-            // borrowed to here.
-            unsafe { l.launch(cfg((stride.div_ceil(256), rows.len(), 1), 256, 0)) }?;
-            let seen = Seen {
-                first: 0,
-                own: arg.seen,
-            };
-            // SAFETY: `sel` holds the tile's rows of `budget` at `sa`, and
-            // `scores` and `work` a tile of them, checked above; a row has
-            // more scores than `budget`, or none.
-            unsafe { self.pick(stream, scores, work, sa, rows.len(), seen, stride, budget) }?;
-        }
         Ok(())
     }
 

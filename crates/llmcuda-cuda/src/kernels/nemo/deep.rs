@@ -1,5 +1,5 @@
 //! The picks of a wide pass deep into a sequence, by floors and lists
-//! instead of every score (`deep.cuh`).
+//! instead of every score (`deep.cuh`, `choose.cuh`).
 
 use std::sync::Arc;
 
@@ -11,16 +11,18 @@ use super::kernels::NemoKernels;
 use crate::dev::{Cuda, CudaSlice, CudaStream};
 
 /// Threads of a block that makes a floor or a choice. Mirrors `NP_THREADS`.
-const THREADS: u32 = 512;
+pub(super) const THREADS: u32 = 512;
 /// Positions of a row scored for its floor, at most. Mirrors `NP_SAMPLED`.
-const SAMPLED: usize = 16_384;
+pub(super) const SAMPLED: usize = 16_384;
 /// Positions to one of a sample at least: a floor from more is no better
 /// than its list has room for.
-const LEAST_STEP: usize = 32;
+pub(super) const LEAST_STEP: usize = 32;
+/// Entries a row's list has room for. Mirrors `NP_LIST`.
+pub(super) const LIST: usize = 8_184;
 /// Words of a row's list. Mirrors `NP_LIST_WORDS`.
-const LIST_WORDS: usize = 16_384;
+pub(super) const LIST_WORDS: usize = 16_384;
 /// The most picks a row. Mirrors `NP_BUDGET`.
-const MOST_PICKS: usize = 2_048;
+pub(super) const MOST_PICKS: usize = 2_048;
 /// Warps of a scoring block, and rows of each.
 const WARPS: usize = 4;
 const WARP_ROWS: usize = 8;
@@ -28,7 +30,7 @@ const WARP_ROWS: usize = 8;
 /// The rank in a sample, one position of every `step`, that stands for at
 /// least `budget` of them all: `r - 5 sqrt(r)` of the sample do, five
 /// deviations of a count whose mean is `r`.
-fn floor_rank(budget: usize, step: usize) -> usize {
+pub(super) fn floor_rank(budget: usize, step: usize) -> usize {
     let root = (5.0 + (25.0 + 4.0 * budget as f64 / step as f64).sqrt()) / 2.0;
     (root * root).ceil() as usize
 }
@@ -174,7 +176,7 @@ impl NemoKernels {
         unsafe { l.launch(dims) }?;
         let mut l = Cuda::launch(stream, &self.deep_choose);
         l.arg(&tile.q).arg(&tile.w).arg(&tile.index);
-        l.arg(&mut *lists).arg(&to).arg(&visible).arg(&rows);
+        l.arg(&mut *lists).arg(&to).arg(&visible);
         l.arg(&budget).arg(&tile.scale);
         // SAFETY: a block a row, over the row's own list and picks.
         unsafe { l.launch(cfg((tile.rows, 1, 1), THREADS, 0)) }?;
@@ -193,7 +195,7 @@ mod tests {
             let (rank, need) = (floor_rank(2048, step) as f64, 2048.0 / step as f64);
             assert!(rank - 5.0 * rank.sqrt() >= need, "step {step}");
             let most = (rank + 5.0 * rank.sqrt()) * step as f64;
-            assert!(most < 8184.0, "step {step} lists {most}");
+            assert!(most < LIST as f64, "step {step} lists {most}");
         }
     }
 

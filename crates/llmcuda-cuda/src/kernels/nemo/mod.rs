@@ -15,6 +15,7 @@ mod deep;
 mod delta;
 mod draft;
 mod each;
+mod few;
 mod kernels;
 mod last;
 mod plain;
@@ -31,6 +32,7 @@ pub use delta::{
 };
 pub use draft::{SURE_PART, SurePart, surest};
 pub use each::RowAt;
+pub use few::HalfWalk;
 pub use kernels::NemoKernels;
 pub use last::{LastProduct, Made};
 pub use plain::PLAIN_ROWS;

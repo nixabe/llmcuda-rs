@@ -12,10 +12,11 @@
 //! and has from the other what the next products read of the rest. In a
 //! shorter one both have every sum, to the bit, and need no more of each
 //! other. Of an attention layer, whose caches both have, a wide pass's rows
-//! are divided; a narrow pass's each does whole, for its products are small.
-//! The
-//! head and the MTP block are on the second card, with the rest of their rows
-//! on the first where narrow passes are shared ([`super::share`]).
+//! are divided; a narrow pass's each does whole, for its products are small,
+//! but for the positions they are to read, of which each looks through half
+//! where there are many. The head and the MTP block are on the second card,
+//! with the rest of their rows on the first where narrow passes are shared
+//! ([`super::share`]).
 
 use std::sync::Arc;
 

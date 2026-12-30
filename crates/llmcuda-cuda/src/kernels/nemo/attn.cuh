@@ -7,8 +7,9 @@
 // keys a window. The fragments are `qwen4_rows.cuh`'s, which has them drawn
 // out: `S[key][head] = K[key] . Q[head]` with the keys as the sixteen rows
 // of `mma.m16n8k8`, and `O[dim][head] = V^T P^T`. The two warps stage a
-// window's keys and values in shared memory together, the next window's
-// loads going to registers while this one is worked.
+// window's keys in shared memory together, and its values in their place when
+// the scores are made: either's loads go to registers behind the product with
+// the other.
 //
 // A wide pass's rows are at consecutive positions of one sequence (`NaPass`).
 // Each of the few of a narrow one names its own (`NemoRows`).
@@ -111,19 +112,36 @@ __device__ __forceinline__ void na_q8x4(unsigned q, unsigned s2, unsigned& lo, u
 // A q8_0 cache row: the row's int8, then a binary16 scale for each 32.
 #define NA_Q8_ROW (NA_DIM + NA_DIM / 16)
 
-// Lane `lane`'s eight dimensions of a cache row, in binary16.
+// Lane `lane`'s eight dimensions of a cache row: as the cache has them, and in
+// binary16. A row on its way is kept as the first, or its conversion would
+// wait for it before the work it was to arrive behind.
 template <bool Q8>
-__device__ __forceinline__ uint4 na_row(const void* cache, long long row, int lane) {
-    if (!Q8) return ((const uint4*)((const unsigned short*)cache + row * NA_DIM))[lane];
-    const unsigned char* base = (const unsigned char*)cache + row * NA_Q8_ROW;
-    const uint2 a = ((const uint2*)base)[lane];
-    unsigned s = ((const unsigned short*)(base + NA_DIM))[lane >> 2];
-    s |= s << 16;
-    uint4 r;
-    na_q8x4(a.x, s, r.x, r.y);
-    na_q8x4(a.y, s, r.z, r.w);
-    return r;
-}
+struct NaRow {
+    uint4 of;
+    __device__ __forceinline__ void none() { of = make_uint4(0u, 0u, 0u, 0u); }
+    __device__ __forceinline__ void load(const void* cache, long long row, int lane) {
+        of = ((const uint4*)((const unsigned short*)cache + row * NA_DIM))[lane];
+    }
+    __device__ __forceinline__ uint4 halves() const { return of; }
+};
+template <>
+struct NaRow<true> {
+    uint2 codes;
+    unsigned scale;
+    __device__ __forceinline__ void none() { codes = make_uint2(0u, 0u), scale = 0u; }
+    __device__ __forceinline__ void load(const void* cache, long long row, int lane) {
+        const unsigned char* base = (const unsigned char*)cache + row * NA_Q8_ROW;
+        codes = ((const uint2*)base)[lane];
+        scale = ((const unsigned short*)(base + NA_DIM))[lane >> 2];
+    }
+    __device__ __forceinline__ uint4 halves() const {
+        const unsigned s = scale | scale << 16;
+        uint4 r;
+        na_q8x4(codes.x, s, r.x, r.y);
+        na_q8x4(codes.y, s, r.z, r.w);
+        return r;
+    }
+};
 
 // Block `b` of 32 of a row `x` of fp32 keys or values into the q8_0 cache row
 // `out`: its scale is its largest over 127, and a code the nearest of
@@ -188,8 +206,11 @@ template <bool Q8, class Of>
 __device__ __forceinline__ void na_attn(
     const unsigned short* __restrict__ q, const Of& of, const int* __restrict__ sel,
     float* __restrict__ out, float* __restrict__ part, int budget, float scale) {
-    __shared__ __align__(16) unsigned ks[NA_KEYS * NA_KSTRIDE];
-    __shared__ __align__(16) unsigned vs[NA_VROWS * NA_VSTRIDE];
+    // A window's keys, and then its values: with room for both a processor
+    // had three blocks, which wait for memory together.
+    __shared__ __align__(16) unsigned staged[NA_KEYS * NA_KSTRIDE];
+    static_assert(NA_VROWS * NA_VSTRIDE <= NA_KEYS * NA_KSTRIDE, "one room for both");
+    unsigned *const ks = staged, *const vs = staged;
     __shared__ int pos[NA_KEYS];
     __shared__ unsigned ps[2][8 * NA_PSTRIDE];
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
@@ -217,42 +238,29 @@ __device__ __forceinline__ void na_attn(
     for (int t = 0; t < NA_OT; ++t) o[t][0] = o[t][1] = o[t][2] = o[t][3] = 0.0f;
     float top0 = NA_NEG_INF, top1 = NA_NEG_INF, norm0 = 0.0f, norm1 = 0.0f;
 
-    // A warp stages eight keys of a window: sixteen bytes of a key and of
-    // its value a lane.
-    uint4 kr[8], vr[8];
+    // A warp stages eight keys of a window, and then their values: sixteen
+    // bytes of a row a lane, loaded behind the product before.
+    NaRow<Q8> rows[8];
     int pr[8];
-    auto load = [&](int w) {
+    auto load = [&](const void* __restrict__ cache) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            rows[i].none();
+            if (pr[i] >= 0) rows[i].load(cache, pr[i], lane);
+        }
+    };
+    auto load_keys = [&](int w) {
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const int slot = w * NA_KEYS + warp * 8 + i;
             pr[i] = slot < count ? (listed ? list[slot] : slot) : -1;
         }
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            kr[i] = vr[i] = make_uint4(0u, 0u, 0u, 0u);
-            if (pr[i] >= 0) {
-                kr[i] = na_row<Q8>(kc, pr[i], lane);
-                vr[i] = na_row<Q8>(vc, pr[i], lane);
-            }
-        }
+        load(kc);
     };
-    auto store = [&]() {
+    auto store_keys = [&]() {
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const int slot = warp * 8 + i;
-            *(uint4*)(ks + slot * NA_KSTRIDE + 4 * lane) = kr[i];
-            // Eight dimensions a lane, a binary16 each to its dimension's
-            // row, beside the other key of the pair.
-            unsigned short* vh =
-                (unsigned short*)(vs + ((slot >> 3) * 32 + ((slot >> 1) & 3) * 8) * NA_VSTRIDE +
-                                  lane) + (slot & 1);
-            const unsigned v[4] = {vr[i].x, vr[i].y, vr[i].z, vr[i].w};
-#pragma unroll
-            for (int d = 0; d < 4; ++d) {
-                vh[(2 * d) * 2 * NA_VSTRIDE] = (unsigned short)v[d];
-                vh[(2 * d + 1) * 2 * NA_VSTRIDE] = (unsigned short)(v[d] >> 16);
-            }
-        }
+        for (int i = 0; i < 8; ++i)
+            *(uint4*)(ks + (warp * 8 + i) * NA_KSTRIDE + 4 * lane) = rows[i].halves();
         if (lane < 8) {
             int p = pr[0];
 #pragma unroll
@@ -260,14 +268,32 @@ __device__ __forceinline__ void na_attn(
             pos[warp * 8 + lane] = p;
         }
     };
+    auto store_values = [&]() {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int slot = warp * 8 + i;
+            // Eight dimensions a lane, a binary16 each to its dimension's
+            // row, beside the other key of the pair.
+            unsigned short* vh =
+                (unsigned short*)(vs + ((slot >> 3) * 32 + ((slot >> 1) & 3) * 8) * NA_VSTRIDE +
+                                  lane) + (slot & 1);
+            const uint4 value = rows[i].halves();
+            const unsigned v[4] = {value.x, value.y, value.z, value.w};
+#pragma unroll
+            for (int d = 0; d < 4; ++d) {
+                vh[(2 * d) * 2 * NA_VSTRIDE] = (unsigned short)v[d];
+                vh[(2 * d + 1) * 2 * NA_VSTRIDE] = (unsigned short)(v[d] >> 16);
+            }
+        }
+    };
     if (w0 < w1) {
-        load(w0);
-        store();
+        load_keys(w0);
+        store_keys();
     }
     __syncthreads();
     for (int w = w0; w < w1; ++w) {
         const bool more = w + 1 < w1;
-        if (more) load(w + 1);
+        load(vc);
         float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
         for (int i = 0; i < NA_DIM / 8; ++i)
@@ -287,7 +313,10 @@ __device__ __forceinline__ void na_attn(
         __syncwarp();
         const unsigned p0 = ps[warp][g * NA_PSTRIDE + tg];
         const unsigned p1 = ps[warp][g * NA_PSTRIDE + 4 + tg];
-        __syncwarp();
+        __syncthreads();
+        store_values();
+        __syncthreads();
+        if (more) load_keys(w + 1);
         const unsigned* v0 = vs + (tg * 8 + g) * NA_VSTRIDE;
         const unsigned* v1 = v0 + 32 * NA_VSTRIDE;
 #pragma unroll
@@ -297,7 +326,7 @@ __device__ __forceinline__ void na_attn(
             na_mma(o[t], v1[2 * t], v1[2 * t + 1], p1);
         }
         __syncthreads();
-        if (more) store();
+        if (more) store_keys();
         __syncthreads();
     }
     const int h0 = warp * 8 + 2 * tg;

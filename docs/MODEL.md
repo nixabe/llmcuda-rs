@@ -2129,15 +2129,16 @@ The template, the projector and the MTP block are the ones above.
 | | `MXFP4_MOE` | `Q4_K_M` |
 | --- | ---: | ---: |
 | Tensors, GiB | 49.7 | 55.0 |
-| One writes, with drafts, up to 30,000 tokens | 206 to 224 tok/s | 184 to 214 |
-| Two write, in all | 269 to 294 | 256 to 267 |
-| Three write, in all | 293 to 304 | 279 to 294 |
+| One writes, with drafts, up to 30,000 tokens | 177 to 220 tok/s | 182 to 218 |
+| Two write, in all | 282 to 306 | 256 to 274 |
+| Three write, in all | 349 to 376 | 291 to 321 |
 | Left of each card, three slots of 614,400 in `q8_0`, planned, GiB | 6.96 and 6.57 | 4.21 and 3.92 |
 
-Without the MTP block, one conversation alone writes 134 to 143 tok/s with this
+Without the MTP block, one conversation alone writes 140 to 148 tok/s with this
 file, less than with `Q4_K_M`: a row alone reads 5.5 GB of weights and not 4.0.
-Prompts are read alike, at 5,600 to 5,800 tok/s from 7,000 tokens on. Three slots
-of 520,000 tokens each are read in five minutes, and write 62 tok/s each then
+Prompts are read alike, at 5,800 to 6,100 tok/s from 7,000 to 30,000 tokens.
+Three slots of 520,000 tokens each are read in under five minutes, and write 192
+tok/s in all then
 ([BENCHMARKS.md](BENCHMARKS.md#mxfp4_moe-over-two-cards)).
 
 ## Images (`--mmproj`)

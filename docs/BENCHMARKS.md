@@ -1606,13 +1606,17 @@ prompt of 589,161 tokens and eight passphrases in it asked for one at a time
 **Three and four slots of 600,000**, by tensor, `q8_0`, with the image tower and
 the block, `-c 1843200 -s 3` and `-c 2400256 -s 4`: every slot's text read, all
 asked at once, then a question to each for 300 greedy tokens; tok/s while all
-of them write, one run each.
+of them write. Three up to 29,900 tokens are two loads; the rest is one run each,
+from before three were drafted for and before the cards divided a prompt's rows,
+which reads one 4 to 5% faster
+([below](#nemochonk-two-cards-on-one-token-for-what-a-launch-does-not-cost)). So
+are the tables above.
 
 | Tokens in each | Three: prefill | each, in all | Four: prefill | each, in all |
 | ---: | ---: | ---: | ---: | ---: |
-| 1,900 | 4,995 | 97, **292** | 4,813 | 81, **323** |
-| 7,300 | 5,665 | 97, **290** | 5,647 | 78, **314** |
-| 29,900 | 5,716 | 94, **283** | 5,707 | 75, **302** |
+| 1,900 | 5,997–6,014 | 100–113, **319–321** | 4,813 | 81, **323** |
+| 7,300 | 5,858–5,874 | 84–115, **304–306** | 5,647 | 78, **314** |
+| 29,900 | 5,928–5,947 | 78–117, **291–294** | 5,707 | 75, **302** |
 | 133,000–136,000 | 5,545 | 83, **248** | 5,553 | 66, **265** |
 | 554,000–557,000 | 5,177 | 58, **174** | 5,186 | 45, **181** |
 
@@ -1629,67 +1633,67 @@ Loading takes a minute when the files are in the page cache.
 the same repository) on the same two cards, for three conversations of 600,000
 tokens: split by tensor, `-c 1843200 -s 3 -ctk q8_0 -ctv q8_0 --prefill-chunk
 2048`, with the image tower, and with the publisher's MTP block or without.
-Texts and questions as above, 300 greedy tokens; two rounds, the ranges, and one
-where there is one number. One conversation, tok/s:
+Texts and questions as above, 300 greedy tokens. With the block a length has six
+texts for one conversation and three sets for several, three loads in all; without
+it two rounds of one load; the ranges, and one number where there was one run.
+How much a draft gives is the text's more than the length's. One conversation,
+tok/s:
 
 | Prompt | Prefill | drafting | Decode | drafting | llama.cpp: prefill | decode |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1,824 | 5,426–5,465 | 5,117–5,157 | 143 | **220–224** | 1,398–1,407 | 65 |
-| 6,983 | 5,740–5,791 | 5,671–5,690 | 138 | **206–211** | 1,512–1,513 | 63 |
-| 29,992 | 5,794–5,830 | 5,756–5,772 | 134–135 | **206–210** | 1,622–1,640 | 60 |
-| 144,004 | 5,630–5,659 | 5,597–5,601 | 126–127 | **154–156** | 1,097 | 51 |
-| 527,649 | | 5,231 | | **127** | | |
+| 1,824 | 5,701–5,721 | 5,246–5,736 | 147–148 | **188–220** | 1,398–1,407 | 65 |
+| 6,983 | 6,004–6,016 | 5,836–5,942 | 141–142 | **191–220** | 1,512–1,513 | 63 |
+| 29,992 | 6,078–6,102 | 5,956–6,073 | 140 | **177–218** | 1,622–1,640 | 60 |
+| 144,004 | 5,911 | 5,890 | 130 | **168** | 1,097 | 51 |
+| 527,649 | | 5,450 | | **131** | | |
 
-Several, all texts read at once and then all asked at once, with the block
-loaded; decode while all of them write:
+Several, all texts read at once and then all asked at once, with the block;
+decode while all of them write:
 
 | Sequences | Tokens in each | Prefill | Decode, each | in all | llama.cpp: prefill | decode, in all |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 2 | 1,905 | 5,478–5,836 | 126–167 | **289–294** | | |
-| | 7,234 | 5,749–5,793 | 130–152 | **275–283** | | |
-| | 30,077 | 5,739–5,744 | 129–144 | **269–276** | | |
-| 3 | 1,939 | 5,417–5,734 | 101 | **303–304** | 1,492–1,549 | 144 |
-| | 7,357 | 5,610–5,714 | 100–101 | **300–303** | 1,647–1,670 | 140 |
-| | 29,845 | 5,681–5,684 | 98 | **293–294** | 1,566–1,569 | 130 |
-| | 135,580 | 5,567–5,590 | 87 | **260** | 1,104 | 97 |
-| | 520,604 | 5,237 | 62 | **186** | | |
+| 2 | 1,905 | 6,073–6,135 | 138–166 | **296–306** | | |
+| | 7,234 | 5,962–6,005 | 137–154 | **290–302** | | |
+| | 30,077 | 5,888–5,990 | 135–150 | **282–290** | | |
+| 3 | 1,939 | 5,756–6,042 | 112–129 | **358–374** | 1,492–1,549 | 144 |
+| | 7,357 | 5,870–5,901 | 110–136 | **355–376** | 1,647–1,670 | 140 |
+| | 29,845 | 5,940–5,992 | 106–128 | **349–360** | 1,566–1,569 | 130 |
+| | 135,580 | 5,858 | 95–109 | **302** | 1,104 | 97 |
+| | 520,604 | 5,457 | 54–69 | **192** | | |
 
-Three that write are from before passes had six rows, when they left none for
-drafts: they write 3 to 23% more since
-([below](#nemochonk-sequences-that-decode-together-read-the-weights-once)).
-llama.cpp is `79513e8` with the settings
-above (`-sm layer -b 16384 -ub 4096 -fa on -bs`), which were found on the
-`Q4_K_M` file and not looked for again on this one, its caches in binary16 and
-no drafts, with one slot of 200,000 or three of 153,600.
+Three write 315–316, 311–312 and 304–305 without the block at the first three
+lengths. llama.cpp is `79513e8` with the settings above (`-sm layer -b 16384 -ub
+4096 -fa on -bs`), which were found on the `Q4_K_M` file and not looked for
+again on this one, its caches in binary16 and no drafts, with one slot of
+200,000 or three of 153,600, measured earlier the same day.
 
 A slot used to its end, 589,161 tokens with eight passphrases in them
 (`long_needles.py --tokens 570000 --needles 8`), one run: the first token after
-113.1 s (5,208 tok/s), 8 of 8 passphrases, each later question's first token
-after 1.2–1.9 s, 110–132 tok/s. In use with all of it, 40,956 and 41,336 MiB.
+108.5 s (5,431 tok/s), 8 of 8 passphrases, each later question's first token
+after 1.2–1.6 s, 110–136 tok/s. In use with all of it, 41,054 and 41,354 MiB.
 
-Against `Q4_K_M`, the same build, setting and texts in one sitting, drafting, two
-rounds, decode in all:
+Against `Q4_K_M`, the same build and setting, the same texts, drafting, two
+loads of each, decode in all:
 
 | Writing | Tokens in each | `MXFP4_MOE` | `Q4_K_M` |
 | ---: | ---: | ---: | ---: |
-| 1 | 1,824 | **220–224** | 209–213 |
-| | 6,983 | 206–211 | **213–214** |
-| | 29,992 | **206–210** | 184–185 |
-| 2 | 1,905 | **289–294** | 264–267 |
-| | 7,234 | **275–283** | 260–264 |
-| | 30,077 | **269–276** | 256–259 |
-| 3 | 1,939 | **303–304** | 291–294 |
-| | 7,357 | **300–303** | 288–291 |
-| | 29,845 | **293–294** | 279–281 |
-| | 135,580 | **260** | 248–249 |
+| 1 | 1,818 | 201–213 | 212–214 |
+| | 6,977 | 191–202 | **212–218** |
+| | 29,986 | **206–212** | 182–191 |
+| 2 | 1,899 | **296–297** | 273–274 |
+| | 7,228 | **290–292** | 267–269 |
+| | 30,071 | **287–290** | 256–257 |
+| 3 | 1,933 | **365–374** | 319–321 |
+| | 7,351 | **355–365** | 304–306 |
+| | 29,839 | **357–360** | 291–294 |
 
-Prompts are read alike, within 2% from 7,000 tokens on. One row alone reads
-5.5 GB of this file and 4.0 of the other, for everything outside the experts is
-in twice the bits, and is slower: a pass of one to four rows takes 7.05, 8.13,
-9.13 and 10.29 ms (`bench_nemo_mtp`, 3,231 tokens in), where `Q4_K_M` took 5.85,
-7.72, 9.32 and 11.09 (below). But Q8_0 is read and not unpacked, so a row more
-costs 1.0 to 1.2 ms and not 1.6 to 1.9, and with drafts or company this file is
-ahead. Three sequences are drafted for on either file.
+Prompts are read alike, within 1%. One row alone reads 5.5 GB of this file and
+4.0 of the other, for everything outside the experts is in twice the bits, and
+is slower: a pass of one to six rows takes 6.83, 8.02, 8.98, 9.75, 10.45 and
+11.09 ms (`bench_nemo_mtp`, 3,227 tokens in), and `Q4_K_M` 5.77, 7.65, 9.25,
+11.03, 12.97 and 14.41. But Q8_0 is read and not unpacked, so a row more costs
+0.6 to 1.2 ms and not 1.4 to 1.9, and in company this file is ahead. Alone it
+is the text that says which is.
 
 ### One slot of 614,400, with images and drafts
 
@@ -4102,11 +4106,18 @@ all; the same of `Q4_K_M`, for which a row more costs 1.4 to 1.9 ms:
 | prose, Chinese, prose | 322–324 | 333–335 | +3% | 305–309 | 304–305 | level |
 
 The tokens are what they are without drafts and alone: of either file all twelve
-answers of the last four rows, 500 tokens each, by their hashes, with drafts and
-without, three at once and one at a time. The answers to long prompts are too
+answers of the last four rows, of up to 500 tokens, by their hashes, with drafts
+and without, three at once and one at a time. The answers to long prompts are too
 when each is asked alone. Asked three at once they vary from run to run, without
 drafts as well, for the prompts are cut into other passes then, and a wide pass
 of other rows adds up in another order.
+
+A draft is weighed by what all of them write, so a text that is seldom guessed
+right pays for the others' rows. Of `MXFP4_MOE` the slowest of the three kept 97%
+of its rate at the least up to 30,000 tokens, and most gained; at 520,604 one
+wrote 54 where each wrote 62 before, and the three 192 for 186, one run. Of
+`Q4_K_M`, whose rows cost more, one kept 84% where the three together wrote 5%
+more.
 
 ## `nemochonk`: two cards on one token, for what a launch does not cost
 

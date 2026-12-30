@@ -12,7 +12,6 @@ use llmcuda_model::{ModelConfig, NemoConfig};
 use super::dims::Dims;
 use super::ends::Ends;
 use super::experts::ExpertPlan;
-use super::fp32::Fp32Gemm;
 use super::mixer::MixerPlan;
 use super::model::NemoModel;
 use super::pass::NemoPass;
@@ -59,7 +58,7 @@ impl Plan {
     fn new(dims: &Dims, width: usize, capacity: usize, sms: usize, halves: bool) -> Self {
         let n = dims.hidden;
         // The library's product computes whole tiles of rows.
-        let wide = Fp32Gemm::padded(width);
+        let wide = library::padded(width);
         let split = |(rows, k)| HgemmKernels::workspace_elems_on(sms, width, rows, k);
         let workspace = dims.matrices().map(split).max().unwrap_or(0);
         let widest = dims.dense.max(dims.shared);
@@ -163,7 +162,6 @@ impl NemoPass {
             x: plan.x.make(stream)?,
             routed: plan.routed.make(stream)?,
             last: plan.last.make(stream)?,
-            fp32: Fp32Gemm::new(stream, width, dims.experts.num_experts, dims.hidden)?,
             library,
             embeddings: Vec::with_capacity(width * dims.hidden),
             hidden: dims.hidden,

@@ -17,7 +17,6 @@ use llmcuda_cuda::kernels::nemo::{
 };
 use smallvec::SmallVec;
 
-use super::fp32::Fp32Gemm;
 use super::joint::Joint;
 use super::lent::own;
 use super::model::NemoModel;
@@ -40,9 +39,6 @@ pub(super) enum Format {
     /// bf16, and the power of two that takes it into binary16.
     Bf16(CudaSlice<u8>, i32),
     F32(CudaSlice<f32>),
-    /// F32 in the file, but bf16 in every value, and kept as that: half the
-    /// bytes to read, and the same products.
-    F32As16(CudaSlice<u8>),
 }
 
 /// The elements of a matrix of a block format, as the kernels that contract
@@ -64,7 +60,7 @@ impl Format {
             Self::Q8_0(q, scales) => Blocks::Nemo(NemoWeight::Q8_0 { q, scales }),
             Self::Q4K(bytes) => Blocks::Muse(MuseWeight::Q4K(bytes)),
             Self::Iq4Xs(bytes) => Blocks::Muse(MuseWeight::Iq4Xs(bytes)),
-            Self::Bf16(..) | Self::F32(_) | Self::F32As16(_) => return None,
+            Self::Bf16(..) | Self::F32(_) => return None,
         })
     }
 
@@ -73,7 +69,7 @@ impl Format {
         match self {
             Self::Q4K(bytes) => StackWeight::Q4K(bytes),
             Self::Iq4Xs(bytes) => StackWeight::Iq4Xs(bytes),
-            Self::Bf16(bytes, _) | Self::F32As16(bytes) => StackWeight::Bf16(bytes),
+            Self::Bf16(bytes, _) => StackWeight::Bf16(bytes),
             Self::F32(values) => StackWeight::F32(values),
             Self::LowBit(..) | Self::Q8_0(..) => match self.blocks(model) {
                 Some(Blocks::Nemo(w)) => StackWeight::Nemo(w),
@@ -93,7 +89,7 @@ pub(super) struct Matrix {
 impl Matrix {
     /// Whether a wide pass contracts with it in fp32, not binary16.
     pub(super) fn in_fp32(&self) -> bool {
-        matches!(self.format, Format::F32(_) | Format::F32As16(_))
+        matches!(self.format, Format::F32(_))
     }
 
     /// Whether a narrow pass meets it with activations in their planes, and
@@ -185,7 +181,6 @@ pub(super) struct Products<'a> {
     pub(super) stream: &'a Arc<CudaStream>,
     pub(super) model: &'a NemoModel,
     pub(super) scratch: &'a Scratch,
-    pub(super) fp32: &'a mut Fp32Gemm,
     pub(super) library: &'a mut Option<LibraryGemm>,
     /// The pass's, for what a product works in: the partial sums of one split
     /// along its contraction, and this card's part of one that is summed.
@@ -255,7 +250,6 @@ impl<'a> Products<'a> {
         stream: &'a Arc<CudaStream>,
         model: &'a NemoModel,
         scratch: &'a Scratch,
-        fp32: &'a mut Fp32Gemm,
         library: &'a mut Option<LibraryGemm>,
         parts: &'a Kept,
         rows: usize,
@@ -264,7 +258,6 @@ impl<'a> Products<'a> {
             stream,
             model,
             scratch,
-            fp32,
             library,
             parts,
             rows,
@@ -282,7 +275,6 @@ impl Products<'_> {
     pub(super) fn on<'b>(&'b mut self, stream: &'b Arc<CudaStream>) -> Products<'b> {
         Products {
             stream,
-            fp32: &mut *self.fp32,
             library: &mut *self.library,
             ..*self
         }
@@ -449,7 +441,7 @@ impl Products<'_> {
                 bytes,
                 exponent: *exponent,
             },
-            Format::F32(_) | Format::F32As16(_) => unreachable!("taken by `run`"),
+            Format::F32(_) => unreachable!("taken by `run`"),
         };
         let (r, n, k) = (self.rows, w.rows, w.k);
         let mut workspace = self.get(&self.parts.workspace);
@@ -470,24 +462,13 @@ impl Products<'_> {
             .map_err(err)
     }
 
-    /// An fp32 matrix, on the library where the pass and the matrix are
-    /// wide enough for it to matter.
-    fn float(&mut self, w: &Matrix, x: &CudaSlice<f32>, out: &mut CudaSlice<f32>) -> Res<()> {
-        let (stream, k, rows) = (self.stream, &self.model.nemo_kernels, self.rows);
-        let library = !is_narrow(rows) && self.fp32.takes(w.rows, w.k);
-        let done = match &w.format {
-            Format::F32(values) if library => {
-                return self.fp32.gemm(stream, Some(values), x, out, rows);
-            }
-            Format::F32As16(bytes) if library => {
-                let widened = self.fp32.widened();
-                k.widen(stream, bytes, widened, w.rows * w.k).map_err(err)?;
-                return self.fp32.gemm(stream, None, x, out, rows);
-            }
-            Format::F32(values) => k.gemv_f32(stream, values, x, out, rows, w.rows, w.k),
-            Format::F32As16(bytes) => k.gemv_bf16(stream, bytes, x, out, rows, w.rows, w.k),
-            _ => unreachable!("`run` asked"),
+    /// An fp32 matrix, which is one of a few rows.
+    fn float(&self, w: &Matrix, x: &CudaSlice<f32>, out: &mut CudaSlice<f32>) -> Res<()> {
+        let Format::F32(values) = &w.format else {
+            unreachable!("`run` asked");
         };
-        done.map_err(err)
+        let (k, rows) = (&self.model.nemo_kernels, self.rows);
+        k.gemv_f32(self.stream, values, x, out, rows, w.rows, w.k)
+            .map_err(err)
     }
 }

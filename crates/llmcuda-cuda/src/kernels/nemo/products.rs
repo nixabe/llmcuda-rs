@@ -238,27 +238,6 @@ impl NemoKernels {
         self.float_gemv(stream, &self.gemv_bf16, w, x, y, rows, n_rows, k)
     }
 
-    /// The first `count` values of `w`, bf16, as fp32: a multiple of four.
-    pub fn widen(
-        &self,
-        stream: &Arc<CudaStream>,
-        w: &CudaSlice<u8>,
-        out: &mut CudaSlice<f32>,
-        count: usize,
-    ) -> Result<(), InklingError> {
-        if !count.is_multiple_of(4) {
-            return Err(InklingError::Shape("bf16 values in fours"));
-        }
-        need("widened weights", w.len(), 2 * count)?;
-        need("fp32 weights", out.len(), count)?;
-        let count_i = count as i64;
-        let mut l = Cuda::launch(stream, &self.widen);
-        l.arg(w).arg(out).arg(&count_i);
-        // SAFETY: a thread four values below `count`, which both have.
-        unsafe { l.launch(cfg((count.div_ceil(1024), 1, 1), 256, 0)) }?;
-        Ok(())
-    }
-
     /// [`Self::gemv_bf16`] for an fp32 matrix.
     #[allow(clippy::too_many_arguments)]
     pub fn gemv_f32(

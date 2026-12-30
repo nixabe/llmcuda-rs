@@ -64,6 +64,12 @@ pub(crate) struct LibraryGemm {
     width: usize,
 }
 
+/// Rows a buffer needs for a pass of `rows`: the padded ones are computed
+/// too.
+pub(crate) fn padded(rows: usize) -> usize {
+    rows.next_multiple_of(PAD)
+}
+
 /// Rows of the runs a pass of `n` is cut into, and how many are no fewer
 /// than [`MIN_ROWS`] each but for the last, which may have some less.
 fn run_rows(n: usize) -> usize {

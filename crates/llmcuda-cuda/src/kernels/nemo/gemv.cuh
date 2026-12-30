@@ -287,13 +287,3 @@ extern "C" __global__ void __launch_bounds__(256) nemo_gemv_f32(const void* w, c
                                                                 float* y, int n_rows, int k) {
     nemo_float_gemv<false>(w, x, y, n_rows, k);
 }
-
-// `count` bf16 values, which are fp32's upper halves, as fp32: a multiple of
-// four of them, which a thread takes.
-extern "C" __global__ void nemo_widen(const unsigned short* __restrict__ w,
-                                      float* __restrict__ out, long long count) {
-    const long long i = 4 * ((long long)blockIdx.x * blockDim.x + threadIdx.x);
-    if (i >= count) return;
-    const uint2 v = *(const uint2*)(w + i);
-    *(uint4*)(out + i) = make_uint4(v.x << 16, v.x & 0xffff0000u, v.y << 16, v.y & 0xffff0000u);
-}

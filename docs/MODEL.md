@@ -1959,8 +1959,7 @@ contracts everything else on GEMVs against activations rounded to 22 bits a
 block of 32, and a row's bits do not depend on the rows beside it. A wider
 pass is on the tensor cores in binary16 with fp32 sums (`hgemm`, which reads
 the codebook formats inside its loop; from 512 rows cuBLASLt for the wide
-matrices, each turned into binary16 just before), its router in fp32 through
-cuBLASLt.
+matrices, each turned into binary16 just before), its router with them.
 The embedding table, 1.5 GiB in BF16, 0.80 in Q8_0 and 0.42 in Q4_K, stays in
 host memory.
 

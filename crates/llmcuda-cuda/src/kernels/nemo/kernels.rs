@@ -44,7 +44,6 @@ pub struct NemoKernels {
     pub(super) half: [CudaFunction; 6],
     pub(super) gemv_bf16: CudaFunction,
     pub(super) gemv_f32: CudaFunction,
-    pub(super) widen: CudaFunction,
     /// By rows of activations: of matrices in any format but Q6_K, and in
     /// any but the codebook ones.
     pub(super) stack: [[CudaFunction; GEMV_MAX_ROWS]; 2],
@@ -139,7 +138,6 @@ impl NemoKernels {
             ],
             gemv_bf16: k("nemo_gemv_bf16")?,
             gemv_f32: k("nemo_gemv_f32")?,
-            widen: k("nemo_widen")?,
             stack: [by_rows("nemo_stack")?, by_rows("nemo_stack_q6k")?],
             plain: [
                 k("nemo_plain_r1")?,

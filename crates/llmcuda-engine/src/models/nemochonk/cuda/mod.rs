@@ -29,7 +29,6 @@ mod dims;
 mod embed;
 mod ends;
 mod experts;
-mod fp32;
 mod halves;
 mod joint;
 mod layer;

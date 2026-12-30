@@ -186,8 +186,8 @@ impl NemoPass {
         let reads = [Some((&mtp.token.0, false)), Some((&mtp.trunk.0, false))];
         self.exchange(stream, model, None, reads, rows, None)?;
         let (scratch, parts) = (&self.scratch, &self.parts);
-        let (fp32, library) = (&mut self.fp32, &mut self.library);
-        let mut p = Products::new(stream, model, scratch, fp32, library, parts, rows);
+        let library = &mut self.library;
+        let mut p = Products::new(stream, model, scratch, library, parts, rows);
         p.run(&mtp.token.1, &self.x, &self.parts.out)?;
         p.run(&mtp.trunk.1, &self.routed, &self.parts.out2)?;
         let enter = Some(Wrote {
@@ -199,8 +199,8 @@ impl NemoPass {
             let reads = [Some((&mtp.layer.read, false)), None];
             self.exchange(stream, model, enter, reads, rows, None)?;
             let (scratch, parts) = (&self.scratch, &self.parts);
-            let (fp32, library) = (&mut self.fp32, &mut self.library);
-            let mut p = Products::new(stream, model, scratch, fp32, library, parts, rows);
+            let library = &mut self.library;
+            let mut p = Products::new(stream, model, scratch, library, parts, rows);
             return self.mixer.remember(&mut p, w, &mut shares, &self.x);
         }
         self.step(stream, model, enter, Then::Layer(&mtp.layer), rows, None)?;

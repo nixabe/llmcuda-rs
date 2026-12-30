@@ -255,8 +255,8 @@ impl NemoPass {
         }
         let beside = Arc::clone(&self.beside);
         let (scratch, parts) = (&self.scratch, &self.parts);
-        let (fp32, library) = (&mut self.fp32, &mut self.library);
-        let mut p = Products::new(stream, model, scratch, fp32, library, parts, rows);
+        let library = &mut self.library;
+        let mut p = Products::new(stream, model, scratch, library, parts, rows);
         p.join(self.joint.as_ref());
         match (phase, ffn) {
             (Phase::Seek, _) => match &layer.mixer {
@@ -321,9 +321,9 @@ impl NemoPass {
         let beside = Arc::clone(&self.beside);
         let narrow = is_narrow(rows);
         let (scratch, parts) = (&self.scratch, &self.parts);
-        let (fp32, library) = (&mut self.fp32, &mut self.library);
+        let library = &mut self.library;
         let on = if narrow { &beside.stream } else { stream };
-        let mut p = Products::new(on, model, scratch, fp32, library, parts, rows);
+        let mut p = Products::new(on, model, scratch, library, parts, rows);
         p.join(self.joint.as_ref());
         if !narrow {
             return self.experts.widen(&mut p, e, &self.parts.out2);
@@ -349,8 +349,8 @@ impl NemoPass {
         aid: Option<&mut Aid<'_>>,
     ) -> Res<()> {
         let (scratch, parts) = (&self.scratch, &self.parts);
-        let (fp32, library) = (&mut self.fp32, &mut self.library);
-        let mut p = Products::new(stream, model, scratch, fp32, library, parts, rows);
+        let library = &mut self.library;
+        let mut p = Products::new(stream, model, scratch, library, parts, rows);
         p.join(self.joint.as_ref());
         p.later = aid.is_none().then_some(&self.later);
         let mut aid = aid.filter(|aid| aid.has_rest());

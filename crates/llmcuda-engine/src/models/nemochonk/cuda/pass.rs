@@ -13,7 +13,6 @@ use smallvec::smallvec;
 
 use super::ends::Ends;
 use super::experts::ExpertPass;
-use super::fp32::Fp32Gemm;
 use super::joint::Joint;
 use super::layer::{Run, Share, Turn};
 use super::mixer::MixerPass;
@@ -57,7 +56,6 @@ pub struct NemoPass {
     pub(super) routed: Input,
     /// The head's input.
     pub(super) last: Input,
-    pub(super) fp32: Fp32Gemm,
     /// For passes wide enough for it.
     pub(super) library: Option<LibraryGemm>,
     /// Those of the last pass's tokens, `[rows][hidden]`.
@@ -340,8 +338,8 @@ impl NemoPass {
         };
         self.last.quantize(stream, model, &self.scratch, rows, n)?;
         let (scratch, parts) = (&self.scratch, &self.parts);
-        let (fp32, library) = (&mut self.fp32, &mut self.library);
-        let mut p = Products::new(stream, model, scratch, fp32, library, parts, rows);
+        let library = &mut self.library;
+        let mut p = Products::new(stream, model, scratch, library, parts, rows);
         p.shared = shared;
         p.join(self.joint.as_ref());
         match shared {

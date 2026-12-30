@@ -3,7 +3,7 @@
 use core::ops::Range;
 use std::borrow::Cow;
 use std::slice::from_ref;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use cudarc::driver::{CudaSlice, CudaStream};
 use llmcuda_backend::{Backend, Element};
@@ -309,7 +309,12 @@ impl<'a, P: Place> Loader<'a, P> {
         if let Some(whole) = self.file.tensor_bytes(name) {
             self.file.release_range(whole);
         }
-        Ok(Matrix { format, rows, k })
+        Ok(Matrix {
+            format,
+            kept: OnceLock::new(),
+            rows,
+            k,
+        })
     }
 
     /// Of an fp32 tensor of rows `width` wide, those in `some`.
@@ -349,7 +354,12 @@ impl<'a, P: Place> Loader<'a, P> {
             let q = self.place(&format!("{name}#q{i}"), rows * k, || q8_codes(&part))?;
             let d = self.place(&format!("{name}#d{i}"), rows * k / 32, || q8_scales(&part))?;
             let format = Format::Q8_0(q, d);
-            Ok(Matrix { format, rows, k })
+            Ok(Matrix {
+                format,
+                kept: OnceLock::new(),
+                rows,
+                k,
+            })
         };
         Ok([half(0)?, half(1)?])
     }

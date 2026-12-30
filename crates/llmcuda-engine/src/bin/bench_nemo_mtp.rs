@@ -13,6 +13,8 @@
 //!   for half of every layer on each.
 //! * `LLMCUDA_BENCH_SHARED` (default 1) is whether two cards share narrow
 //!   passes.
+//! * `LLMCUDA_BENCH_KEPT` (default 0) is whether the cards keep their dense
+//!   matrices in binary16 too, as the server does with memory to spare.
 //! * `LLMCUDA_BENCH_WIDTH` (default 2048) is how many rows of a prompt a pass
 //!   takes.
 //! * `LLMCUDA_BENCH_TOKENS` (default 256) are decoded after each prompt, or
@@ -254,6 +256,10 @@ impl Rig {
         };
         if number("LLMCUDA_BENCH_SHARED", 1)? > 0 && cards.share(&file)? {
             info!("two cards share narrow passes");
+        }
+        if number("LLMCUDA_BENCH_KEPT", 0)? > 0 {
+            let taken = cards.keep_halves(&[usize::MAX; 2])?;
+            info!("dense matrices in binary16 too: {taken:?} bytes");
         }
         let mtp = cards.load_mtp(&block)?;
         let state = cards.sequence(capacity, KvCacheTypes::from_env()?.k, true)?;

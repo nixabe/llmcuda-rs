@@ -17,7 +17,7 @@ use llmcuda_backend::Collective;
 use llmcuda_cuda::comm::{Comm, CommError, RUNS_AHEAD};
 use smallvec::SmallVec;
 
-use super::library::{LibraryGemm, runs_of};
+use super::library::{Halves, LibraryGemm, runs_of};
 
 pub(crate) type Rows = SmallVec<[Range<usize>; 4]>;
 
@@ -89,7 +89,7 @@ impl Divided {
 
     /// `x w^T` through the library, a block's last product: this card's part
     /// of all the rows, by way of `parts`, and of its own in `out` the sum
-    /// with the other's. `half` and `(n, k)` are as
+    /// with the other's. `w` and `(n, k)` are as
     /// [`LibraryGemm::project_runs`]'s, which has the matrix planned.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn project(
@@ -97,7 +97,7 @@ impl Divided {
         stream: &Arc<CudaStream>,
         comm: &Comm,
         library: &mut LibraryGemm,
-        half: impl FnOnce(Range<usize>, &mut CudaSlice<u16>) -> Result<(), String>,
+        w: Halves<'_, impl FnOnce(Range<usize>, &mut CudaSlice<u16>) -> Result<(), String>>,
         x: &CudaSlice<u16>,
         parts: &mut CudaSlice<u16>,
         out: &mut CudaSlice<f32>,
@@ -110,7 +110,7 @@ impl Divided {
         let last = taken.iter().filter(|r| !sent.contains(r));
         let each: Rows = sent.iter().chain(last).cloned().collect();
         let text = |e: CommError| e.to_string();
-        library.project_runs(stream, half, x, parts, each, (n, k), |parts, some| {
+        library.project_runs(stream, w, x, parts, each, (n, k), |parts, some| {
             let rows = both(&some, &other);
             match rows.is_empty() {
                 true => Ok(()),

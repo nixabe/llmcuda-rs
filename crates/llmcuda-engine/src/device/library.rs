@@ -53,6 +53,14 @@ struct Shape {
 
 type Plan = <Cuda as Gemm>::GemmPlan;
 
+/// A matrix `[rows][k]` for the library: kept in binary16, or turned into it
+/// for this product by a launch that writes some of its rows, one after
+/// another, from the start of the slice it is given.
+pub(crate) enum Halves<'a, F> {
+    Kept(&'a CudaSlice<u16>),
+    Made(F),
+}
+
 /// The library, its binary16 scratch, and its plans.
 pub(crate) struct LibraryGemm {
     lt: <Cuda as Gemm>::GemmLibrary,
@@ -187,7 +195,7 @@ impl LibraryGemm {
     pub(crate) fn project_runs(
         &mut self,
         stream: &Arc<CudaStream>,
-        half: impl FnOnce(Range<usize>, &mut CudaSlice<u16>) -> Res<()>,
+        w: Halves<'_, impl FnOnce(Range<usize>, &mut CudaSlice<u16>) -> Res<()>>,
         x: &CudaSlice<u16>,
         out: &mut CudaSlice<u16>,
         each: impl IntoIterator<Item = Range<usize>>,
@@ -195,7 +203,14 @@ impl LibraryGemm {
         mut done: impl FnMut(&CudaSlice<u16>, Range<usize>) -> Res<()>,
     ) -> Res<()> {
         let Self { lt, w16, runs, .. } = self;
-        half(0..rows, w16)?;
+        let w = match w {
+            Halves::Kept(w) if w.len() < rows * k => return Err("a part of a matrix".into()),
+            Halves::Kept(w) => w,
+            Halves::Made(half) => {
+                half(0..rows, w16)?;
+                &*w16
+            }
+        };
         for run in each {
             let (from, t) = (run.start, run.len().next_multiple_of(PAD));
             if x.len() < (from + t) * k || out.len() < (from + t) * rows {
@@ -207,7 +222,7 @@ impl LibraryGemm {
             }
             let plan = runs.get(&[rows, k, t]);
             let plan = plan.ok_or_else(|| format!("no plan for {rows} by {k} at {t} rows"))?;
-            let a = Cuda::address(&*w16, stream);
+            let a = Cuda::address(w, stream);
             let b = Cuda::address(x, stream).element::<u16>(from * k);
             let c = Cuda::address(&*out, stream).element::<u16>(from * rows);
             // SAFETY: as `project`'s, of the run's rows, which were checked
@@ -228,16 +243,14 @@ impl LibraryGemm {
     }
 
     /// `out[t][..rows] = x[t] w^T` for a piece of `n` rows (at least
-    /// [`MIN_ROWS`]), `w` `[rows][k]` in `parts` stacks, as planned.
-    /// `half` submits the turning of some of `w`'s rows into binary16, one
-    /// after another from the start of the slice it is given. The rows past
-    /// `n` up to the padded width are computed too, from whatever `x` holds
-    /// there: `x` and `out` must reach them.
+    /// [`MIN_ROWS`]), `w` `[rows][k]` in `parts` stacks, as planned. The rows
+    /// past `n` up to the padded width are computed too, from whatever `x`
+    /// holds there: `x` and `out` must reach them.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn project(
         &mut self,
         stream: &Arc<CudaStream>,
-        mut half: impl FnMut(Range<usize>, &mut CudaSlice<u16>) -> Res<()>,
+        mut w: Halves<'_, impl FnMut(Range<usize>, &mut CudaSlice<u16>) -> Res<()>>,
         parts: usize,
         x: &CudaSlice<u16>,
         out: &mut CudaSlice<f32>,
@@ -263,13 +276,21 @@ impl LibraryGemm {
             .get(&(shape, t))
             .ok_or_else(|| err(format!("no plan for {shape:?} at {t} rows")))?;
         for part in 0..parts {
-            half(part * shape.rows..(part + 1) * shape.rows, w16)?;
-            let a = Cuda::address(&*w16, stream);
+            let some = part * shape.rows..(part + 1) * shape.rows;
+            let a = match &mut w {
+                Halves::Kept(w) if w.len() < rows * k => return Err("a part of a matrix".into()),
+                Halves::Kept(w) => Cuda::address(*w, stream).element::<u16>(some.start * k),
+                Halves::Made(half) => {
+                    half(some, w16)?;
+                    Cuda::address(&*w16, stream)
+                }
+            };
             let b = Cuda::address(x, stream);
             let c = Cuda::address(&*out, stream).element::<f32>(part * shape.rows);
             // SAFETY: `w16` holds `shape.rows * k` binary16 (it was made for
-            // the largest), `x` at least `t * k` and `out` `t * rows` from
-            // its start (checked above), so the part's columns from
+            // the largest), as a kept matrix does from this part on, `x` at
+            // least `t * k` and `out` `t * rows` from its start (checked
+            // above), so the part's columns from
             // `part * shape.rows` stay inside it at row stride `rows`. The
             // plan was made for exactly these three layouts. All three are
             // borrowed until this returns and free only after the stream

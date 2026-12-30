@@ -229,7 +229,16 @@ pub(super) fn project(
                 let done = kernels.half(stream, w.weight(), some.start, to, some.len(), k);
                 done.map_err(|e| e.to_string())
             };
-            let done = lib.project(stream, half, parts, x, out, n, rows, k);
+            let done = lib.project(
+                stream,
+                library::Halves::Made(half),
+                parts,
+                x,
+                out,
+                n,
+                rows,
+                k,
+            );
             done.map_err(err)
         }
         _ => hg

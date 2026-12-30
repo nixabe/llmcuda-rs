@@ -3,7 +3,7 @@
 use core::cell::Cell;
 use core::mem::ManuallyDrop;
 use core::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use cudarc::driver::{CudaSlice, CudaStream};
 use llmcuda_backend::{Backend, Element};
@@ -24,7 +24,7 @@ use super::plan::Kept;
 use super::scratch::{Layout, Part, Scratch};
 use super::{Res, err};
 use crate::device::cuda::divided::Divided;
-use crate::device::cuda::library::{self, LibraryGemm};
+use crate::device::cuda::library::{self, Halves, LibraryGemm};
 
 /// A matrix's elements on the device.
 pub(super) enum Format {
@@ -82,11 +82,25 @@ impl Format {
 /// A matrix `[rows][k]`.
 pub(super) struct Matrix {
     pub(super) format: Format,
+    /// The same in binary16, for the library, where the card has room to keep
+    /// it beside the one that narrow passes read.
+    pub(super) kept: OnceLock<CudaSlice<u16>>,
     pub(super) rows: usize,
     pub(super) k: usize,
 }
 
 impl Matrix {
+    /// It for the library, `made` if it is not kept.
+    pub(super) fn halves<F>(&self, made: F) -> Halves<'_, F>
+    where
+        F: FnMut(Range<usize>, &mut CudaSlice<u16>) -> Result<(), String>,
+    {
+        match self.kept.get() {
+            Some(kept) => Halves::Kept(kept),
+            None => Halves::Made(made),
+        }
+    }
+
     /// Whether a wide pass contracts with it in fp32, not binary16.
     pub(super) fn in_fp32(&self) -> bool {
         matches!(self.format, Format::F32(_))
@@ -420,9 +434,7 @@ impl Products<'_> {
         ) else {
             return Ok(false);
         };
-        let half = |some: Range<usize>, to: &mut CudaSlice<u16>| {
-            to_half(stream, model, blocks, some, to, (n, k))
-        };
+        let half = w.halves(|some, to| to_half(stream, model, blocks, some, to, (n, k)));
         let done = library.project(stream, half, parts, x, out, self.rows, n, k);
         done.map(|()| true).map_err(err)
     }

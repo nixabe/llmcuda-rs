@@ -22,6 +22,7 @@ use super::steps::{Card, Owed};
 use super::weights::HeadWeights;
 use super::{Res, err};
 pub(super) use crate::device::cuda::divided::Divided;
+use crate::device::cuda::library::Halves;
 
 /// Rows at a pass's end whose hidden states every card needs: those with
 /// logits, and those a drafter reads.
@@ -58,7 +59,14 @@ impl Kernels {
         let shape = (run.w.rows, run.w.k);
         divided
             .project(
-                stream, &rank.comm, library, half, &x.half, parts, run.to, shape,
+                stream,
+                &rank.comm,
+                library,
+                Halves::Made(half),
+                &x.half,
+                parts,
+                run.to,
+                shape,
             )
             .map_err(err)
     }

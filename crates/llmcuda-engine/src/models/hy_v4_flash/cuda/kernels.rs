@@ -20,7 +20,7 @@ use super::scratch::{Acts, MAX_OUTPUTS};
 use super::share::Share;
 use super::{Res, err, experts_shape};
 use crate::device::cuda::beside::Beside;
-use crate::device::cuda::library::{self, LibraryGemm};
+use crate::device::cuda::library::{self, Halves, LibraryGemm};
 
 /// Runs of a sum on their way while the next is computed.
 const AHEAD: usize = 2;
@@ -159,7 +159,16 @@ impl Kernels {
                     done.map_err(|e| e.to_string())
                 };
                 library
-                    .project(stream, half, 1, &x.half, run.to, rows, w.rows, k)
+                    .project(
+                        stream,
+                        Halves::Made(half),
+                        1,
+                        &x.half,
+                        run.to,
+                        rows,
+                        w.rows,
+                        k,
+                    )
                     .map_err(err)?;
                 continue;
             }
@@ -239,7 +248,7 @@ impl Kernels {
         library
             .project_runs(
                 stream,
-                half,
+                Halves::Made(half),
                 &x.half,
                 parts,
                 library::runs_of(rows),

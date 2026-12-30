@@ -162,6 +162,11 @@ impl ModelSpec for NemoChonk {
                     false => format!("drafter          {:.2} GiB to take drafts back", gib(kept)),
                 });
             }
+            plan.notes.push(
+                "left over        for the dense weights in binary16 too, which prompts read faster, \
+                 all but 2 GiB"
+                    .to_owned(),
+            );
             let keys = positions * attend * 2 * u64::from(nemo.indexer_head_dim);
             plan.notes.push(format!(
                 "pass scratch     {:.2} GiB, indexer keys {:.2} GiB",

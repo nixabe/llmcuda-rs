@@ -3,7 +3,6 @@
 
 use core::ops::Range;
 
-use cudarc::driver::CudaSlice;
 use llmcuda_backend::{Backend, Collective};
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::comm::RUNS_AHEAD;
@@ -85,14 +84,12 @@ impl Products<'_> {
         let (half, mut parts) = (get(&x.half), get(&self.parts.summed));
         let mut out = self.scratch.get(stream, out);
         let comm = &joint.comm;
-        let to_half = |some: Range<usize>, to: &mut CudaSlice<u16>| {
-            to_half(stream, model, blocks, some, to, (n, w.k))
-        };
+        let halves = w.halves(|some, to| to_half(stream, model, blocks, some, to, (n, w.k)));
         if let Some(divided) = &self.divided {
             let shape = (n, w.k);
             divided
                 .project(
-                    stream, comm, library, to_half, &half, &mut parts, &mut out, shape,
+                    stream, comm, library, halves, &half, &mut parts, &mut out, shape,
                 )
                 .map_err(err)?;
             return Ok(true);
@@ -100,7 +97,7 @@ impl Products<'_> {
         library
             .project_runs(
                 stream,
-                to_half,
+                halves,
                 &half,
                 &mut parts,
                 runs.iter().cloned(),

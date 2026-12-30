@@ -307,7 +307,7 @@ fn a_pass_whose_rows_are_divided_is_the_same_pass() {
         }
     }
     let prompt = tokens(1, PROMPT);
-    let mut ends = |divide: bool| {
+    let ends = |cards: &mut NemoCards, divide: bool| {
         cards.divide_rows(divide);
         let mut sequence = (cards.sequence(CAPACITY, KvCacheType::F16, false)).unwrap();
         let mut ends = Vec::new();
@@ -320,11 +320,25 @@ fn a_pass_whose_rows_are_divided_is_the_same_pass() {
         }
         ends
     };
-    let (want, got) = (ends(false), ends(true));
+    let (want, got) = (ends(&mut cards, false), ends(&mut cards, true));
     for (row, (want, got)) in want.iter().zip(&got).enumerate() {
         let near = cosine(want, got);
         println!("logits {row}: cosine {near:.7}");
         assert!(near > 0.995, "logits {row} at {near}");
+    }
+    // A matrix kept in binary16 is the one a pass makes of it: some of them,
+    // and then all.
+    for room in [1 << 30, usize::MAX] {
+        let taken = cards.keep_halves(&[room; 2]).unwrap();
+        println!("{taken:?} bytes of matrices in binary16");
+        assert!(taken.iter().all(|&taken| 0 < taken && taken <= room));
+        assert!(ends(&mut cards, true) == got, "with matrices kept");
+    }
+    assert_eq!(cards.keep_halves(&[usize::MAX; 2]).unwrap(), [0, 0]);
+    for (cache, drafted) in [(KvCacheType::F16, true), (KvCacheType::Q8_0, false)] {
+        let made = cards.sequence(CAPACITY, cache, drafted).unwrap();
+        let said: usize = cards.sequence_bytes(CAPACITY, cache, drafted).iter().sum();
+        assert_eq!(said, made.bytes(), "a sequence's bytes");
     }
 }
 

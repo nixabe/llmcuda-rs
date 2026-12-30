@@ -73,7 +73,32 @@ pub struct NemoState {
     pub(super) draft: Option<DraftState>,
 }
 
+fn row_of(cache: KvCacheType) -> CacheRow {
+    match cache {
+        KvCacheType::F16 => CacheRow::F16,
+        KvCacheType::Q8_0 => CacheRow::Q8_0,
+    }
+}
+
 impl NemoState {
+    /// The device bytes of [`Self::new`]'s, `drafted` for or not.
+    pub(super) fn bytes_for(
+        model: &NemoModel,
+        capacity: usize,
+        cache: KvCacheType,
+        drafted: bool,
+    ) -> usize {
+        let caches = capacity * 2 * (row_of(cache).bytes() + INDEX_DIM);
+        let recurrent = 4 * model.heads() * (3 * DELTA_RECORD + DELTA_VALUE * DELTA_KEY);
+        let layers = model.layers.len();
+        let attention = (0..layers).filter(|&l| model.attends(l)).count();
+        let draft = match drafted {
+            true => caches + 4 * UNREAD_ROWS * model.hidden(),
+            false => 0,
+        };
+        attention * caches + (layers - attention) * recurrent + draft
+    }
+
     /// A sequence of at most `capacity` positions, at its start, its keys
     /// and values held in `cache`.
     pub fn new(
@@ -82,10 +107,7 @@ impl NemoState {
         capacity: usize,
         cache: KvCacheType,
     ) -> Res<Self> {
-        let row = match cache {
-            KvCacheType::F16 => CacheRow::F16,
-            KvCacheType::Q8_0 => CacheRow::Q8_0,
-        };
+        let row = row_of(cache);
         let full = |n: usize| Cuda::alloc_zeros::<f32>(stream, n).map_err(err);
         let h = model.heads();
         let layers = (0..model.layers.len())

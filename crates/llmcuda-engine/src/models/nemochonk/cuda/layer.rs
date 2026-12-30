@@ -268,6 +268,7 @@ impl NemoPass {
         match (phase, ffn) {
             (Phase::Seek, _) => match &layer.mixer {
                 Mixer::Attention(w) if is_narrow(rows) => {
+                    p.shared = aid.and_then(|aid| aid.products());
                     self.mixer.seek(&mut p, w, &mut run.shares, &self.x)
                 }
                 _ => Ok(()),

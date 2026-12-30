@@ -28,7 +28,7 @@ use llmcuda_gguf::GgufFile;
 use smallvec::{SmallVec, smallvec};
 
 use super::cards::{NemoCards, Rows, one_and_other};
-use super::layer::{Phase, Run, Share, Turn};
+use super::layer::{Phase, Run, Share, Then, Turn};
 use super::model::NemoModel;
 use super::pass::{Given, NemoPass};
 use super::sequence::NemoSequence;
@@ -158,6 +158,12 @@ impl NemoCards {
             rows = pass.enter_from(stream, model, state, l, streams, first)?;
             let state = &mut state.layers[l];
             let run = Run::of(model, smallvec![Share { state, first, rows }], l, None);
+            // No layer comes after it: what the next reads would stay on its
+            // way between the cards.
+            let run = Run {
+                then: Then::Leave,
+                ..run
+            };
             halves.push(Half {
                 stream,
                 model,

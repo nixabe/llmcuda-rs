@@ -1,5 +1,6 @@
 //! The routed experts of a block, from the router to what they add.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use cudarc::driver::CudaStream;
@@ -10,6 +11,7 @@ use super::model::Experts;
 use super::scratch::{Layout, Part};
 use super::weights::{Blocks, Input, InputPlan, Products, is_narrow};
 use super::{Res, err};
+use crate::device::cuda::divided::Divided;
 
 /// Where the routed experts of a pass work.
 pub(super) struct ExpertPass {
@@ -64,37 +66,58 @@ impl ExpertPlan {
     }
 }
 
+/// The rows a card picks experts for and those the other does: of either as
+/// many as whole sixteens of bytes need, which may be one more than there are.
+fn picked(divided: &Divided) -> [Range<usize>; 2] {
+    [divided.own(), divided.other()].map(|rows| rows.start..rows.end.next_multiple_of(2))
+}
+
 impl ExpertPass {
     /// Which experts each of the rows `x` they read is for, and what those
     /// read of it. A narrow pass's rows are in the experts' buffers then. Two
     /// cards that divide a wide pass's experts each do half of its rows here,
-    /// and have the others from each other.
+    /// and have the others from each other: [`Self::send_picks`].
     pub(super) fn pick(
         &mut self,
         p: &mut Products<'_>,
         (e, experts): (&Experts, &LowExperts),
         x: &Input,
     ) -> Res<()> {
-        let (rows, s) = (p.rows, experts.shape());
-        let (Some(joint), Some(divided)) = (p.joint, p.divided) else {
-            return self.pick_some(p, (e, experts), x);
-        };
-        // Of either as many as whole sixteens of bytes need, which may be one
-        // more than there are.
-        let [mine, others] =
-            [divided.own(), divided.other()].map(|rows| rows.start..rows.end.next_multiple_of(2));
-        (p.from, p.rows) = (mine.start, mine.len());
+        let rows = p.rows;
+        if let Some(divided) = &p.divided {
+            let [mine, _] = picked(divided);
+            (p.from, p.rows) = (mine.start, mine.len());
+        }
         self.pick_some(p, (e, experts), x)?;
         (p.from, p.rows) = (0, rows);
-        let (mut latent, mut ids, mut weights) =
-            (p.get(&self.latent), p.get(&self.ids), p.get(&self.weights));
-        let (n, k, comm) = (s.hidden, s.top_k, &joint.comm);
-        comm.send_rows(&latent, mine.start * n, mine.len() * n)?;
-        comm.send_rows(&ids, mine.start * k, mine.len() * k)?;
-        comm.send_rows(&weights, mine.start * k, mine.len() * k)?;
-        comm.take_rows(&mut latent, others.start * n, others.len() * n)?;
-        comm.take_rows(&mut ids, others.start * k, others.len() * k)?;
-        comm.take_rows(&mut weights, others.start * k, others.len() * k)?;
+        Ok(())
+    }
+
+    /// Send the other card what [`Self::pick`] has made of this one's rows, of
+    /// a pass whose rows they divide.
+    pub(super) fn send_picks(&self, p: &Products<'_>, experts: &LowExperts) -> Res<()> {
+        let (Some(joint), Some(divided)) = (p.joint, &p.divided) else {
+            return Ok(());
+        };
+        let ([mine, _], s, comm) = (picked(divided), experts.shape(), &joint.comm);
+        let (n, k) = (s.hidden, s.top_k);
+        comm.send_rows(&p.get(&self.latent), mine.start * n, mine.len() * n)?;
+        comm.send_rows(&p.get(&self.ids), mine.start * k, mine.len() * k)?;
+        comm.send_rows(&p.get(&self.weights), mine.start * k, mine.len() * k)?;
+        Ok(())
+    }
+
+    /// Take what the other card sent. The experts are the first to read it,
+    /// so the mixer's products are over what it takes to cross.
+    pub(super) fn take_picks(&self, p: &Products<'_>, experts: &LowExperts) -> Res<()> {
+        let (Some(joint), Some(divided)) = (p.joint, &p.divided) else {
+            return Ok(());
+        };
+        let ([_, others], s, comm) = (picked(divided), experts.shape(), &joint.comm);
+        let (n, k, from, rows) = (s.hidden, s.top_k, others.start, others.len());
+        comm.take_rows(&mut p.get(&self.latent), from * n, rows * n)?;
+        comm.take_rows(&mut p.get(&self.ids), from * k, rows * k)?;
+        comm.take_rows(&mut p.get(&self.weights), from * k, rows * k)?;
         Ok(())
     }
 

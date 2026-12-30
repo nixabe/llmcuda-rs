@@ -125,6 +125,13 @@ impl<'a> Then<'a> {
         }
     }
 
+    /// Whether a layer begins with a card's own rows of a wide pass that two
+    /// divide: a router's, while the mixer's input is on its way between
+    /// them. [`Phase::Route`] takes it then.
+    pub(super) fn own_first(&self) -> bool {
+        matches!(self, Self::Layer(l) if l.experts().is_some()) && !self.reads_all_fp32()
+    }
+
     /// Whether the first is wanted in fp32 of every row of a wide pass whose
     /// streams two cards divide, and not of a card's own alone.
     pub(super) fn reads_all_fp32(&self) -> bool {
@@ -275,6 +282,7 @@ impl NemoPass {
                 let experts = &mut self.experts;
                 let mut meanwhile = |p: &mut Products<'_>| {
                     let Some(e) = routed else { return Ok(()) };
+                    experts.take_picks(p, run.experts)?;
                     beside.fork(stream)?;
                     let mut p = p.on(&beside.stream);
                     beside.run(|_| experts.run(&mut p, (e, run.experts)))
@@ -295,7 +303,18 @@ impl NemoPass {
             (Phase::Route, Some(f)) => {
                 let Some(e) = &f.experts else { return Ok(()) };
                 if !is_narrow(rows) {
-                    return self.experts.pick(&mut p, (e, run.experts), &self.routed);
+                    self.experts.pick(&mut p, (e, run.experts), &self.routed)?;
+                    if let (Some(joint), Some(divided)) = (p.joint, p.divided) {
+                        if Then::Layer(layer).own_first() {
+                            joint.take_others(
+                                &divided,
+                                &mut p.get(&self.x.half),
+                                model.hidden(),
+                            )?;
+                        }
+                        self.experts.send_picks(&p, run.experts)?;
+                    }
+                    return Ok(());
                 }
                 beside.fork(stream)?;
                 p.stream = &beside.stream;

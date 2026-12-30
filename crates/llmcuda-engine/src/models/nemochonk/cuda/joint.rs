@@ -3,7 +3,7 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
-use cudarc::driver::CudaStream;
+use cudarc::driver::{CudaSlice, CudaStream};
 use llmcuda_backend::Collective;
 use llmcuda_cuda::comm::{Pair, Swaps};
 use llmcuda_cuda::kernels::nemo::{Between, GEMV_MAX_ROWS, HalfWalk, NemoKernels};
@@ -136,6 +136,20 @@ impl Joint {
         let latents = cut * latent * size_of::<f32>() <= self.comm.run_room() * size_of::<u16>();
         let divided = Divided::new(&self.comm, rows, cut, hidden);
         divided.filter(|_| latents)
+    }
+
+    /// Take the other card's rows of `x`, `n` to a row, sent in
+    /// [`Divided::pieces`].
+    pub(super) fn take_others(
+        &self,
+        divided: &Divided,
+        x: &mut CudaSlice<u16>,
+        n: usize,
+    ) -> Res<()> {
+        for some in Divided::pieces(&divided.other(), self.comm.run_room() / n) {
+            (self.comm).take_rows(x, some.start * n, some.len() * n)?;
+        }
+        Ok(())
     }
 
     /// This card's half of the next picks that the two make together. Both

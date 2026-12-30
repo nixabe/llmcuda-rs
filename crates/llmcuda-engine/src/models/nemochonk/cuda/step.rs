@@ -90,7 +90,9 @@ impl NemoPass {
 
     /// [`Self::step`] of a pass whose streams two cards divide: of this
     /// card's rows. What the next block reads of them goes to the other, and
-    /// that one's come here, for the products of either are with every row.
+    /// that one's come here, for the products of either are with every row:
+    /// at once, or when the layer has done what it does with its own
+    /// ([`Then::own_first`]).
     fn step_divided(
         &mut self,
         stream: &Arc<CudaStream>,
@@ -114,10 +116,8 @@ impl NemoPass {
                 comm.send_run(&half, some.start * n, some.len() * n)?;
             }
         }
-        if halves {
-            for some in Divided::pieces(&divided.other(), room) {
-                comm.take_rows(&mut half, some.start * n, some.len() * n)?;
-            }
+        if halves && !then.own_first() {
+            joint.take_others(&divided, &mut half, n)?;
         }
         if !then.reads_all_fp32() {
             return Ok(());

@@ -4134,6 +4134,12 @@ card can read some of them, if what it makes gets back for less than it saves.
   (`nemo_step_narrow`, `nemo_norm_sum`). Before that a step was a sum's launch
   and then its own: 7.21 → 6.88 ms a row, together with the step dealt to
   eight times the blocks.
+- **What is there is asked for before what is not.** That step and that norm
+  read the streams and the weights of the norms once the words they wait for
+  had come. Those reads are on their way meanwhile now. `MXFP4_MOE`, two loads
+  of each in turns, medians, all ranges apart at one to three rows:
+  6.96 → 6.86, 8.16 → 8.04 and 9.14 → 9.03 ms, and 0.03 to 0.06 less at four to
+  six.
 - **The routed experts wait for nobody.** They read the streams as the layer
   finds them, as its mixer does, and nothing the mixer makes. They take their
   weights at some 37% of the bus, too. So they begin with the layer on a second

@@ -89,16 +89,28 @@ extern "C" __global__ void __launch_bounds__(NX_THREADS) nemo_step_narrow(
     const bool writes = u || between.take.turn;
     float* hr = h + 3 * base;
     float a[NEMO_PER], b[NEMO_PER], o[NEMO_PER], sum[2] = {0.0f, 0.0f};
+    // All that is there already is asked for before the other card's part is
+    // waited for.
+    float was[NEMO_PER][3], o2[NEMO_PER], w0[NEMO_PER], w1[NEMO_PER];
+#pragma unroll
+    for (int i = 0; i < NEMO_PER; ++i) {
+        const int e = first + i * NEMO_THREADS;
+#pragma unroll
+        for (int k = 0; k < 3; ++k) was[i][k] = e < n ? hr[k * n + e] : 0.0f;
+        o2[i] = u2 && e < n ? u2[base + e] : 0.0f;
+        w0[i] = r0.norm && e < n ? r0.norm[e] : 0.0f;
+        w1[i] = r1.norm && e < n ? r1.norm[e] : 0.0f;
+    }
     if (writes && !nemo_block_output(u, base, first, n, between, o)) return;
 #pragma unroll
     for (int i = 0; i < NEMO_PER; ++i) {
         const int e = first + i * NEMO_THREADS;
         a[i] = b[i] = 0.0f;
         if (e >= n) continue;
-        float s[3] = {hr[e], hr[n + e], hr[2 * n + e]};
+        float s[3] = {was[i][0], was[i][1], was[i][2]};
         if (writes) {
             float v = o[i];
-            if (u2) v += u2[base + e];
+            if (u2) v += o2[i];
             const float t0 = s[0], t1 = s[1], t2 = s[2];
 #pragma unroll
             for (int k = 0; k < 3; ++k) {
@@ -121,7 +133,7 @@ extern "C" __global__ void __launch_bounds__(NX_THREADS) nemo_step_narrow(
         for (int i = 0; i < NEMO_PER; ++i) {
             const int e = first + i * NEMO_THREADS;
             if (e >= n) continue;
-            const float y = (a[i] * scale) * r0.norm[e];
+            const float y = (a[i] * scale) * w0[i];
             if (between.leave.turn) wire_put(between.leave, base + e, __float_as_uint(y));
             r0.put(base + e, y);
         }
@@ -131,7 +143,7 @@ extern "C" __global__ void __launch_bounds__(NX_THREADS) nemo_step_narrow(
 #pragma unroll
         for (int i = 0; i < NEMO_PER; ++i) {
             const int e = first + i * NEMO_THREADS;
-            if (e < n) r1.put(base + e, (b[i] * scale) * r1.norm[e]);
+            if (e < n) r1.put(base + e, (b[i] * scale) * w1[i]);
         }
     }
 }
@@ -142,7 +154,13 @@ extern "C" __global__ void __launch_bounds__(NEMO_THREADS) nemo_norm_sum(
     MUSE_Q22_PARAMS, int n, float eps, const NemoBetween between) {
     __shared__ float scratch[NEMO_WARPS];
     const long long base = (long long)blockIdx.x * n;
-    float v[NEMO_PER], sq = 0.0f;
+    float v[NEMO_PER], weight[NEMO_PER], sq = 0.0f;
+    // As in the step.
+#pragma unroll
+    for (int i = 0; i < NEMO_PER; ++i) {
+        const int e = threadIdx.x + i * NEMO_THREADS;
+        weight[i] = e < n ? w[e] : 0.0f;
+    }
     if (!nemo_block_output(x, base, threadIdx.x, n, between, v)) return;
 #pragma unroll
     for (int i = 0; i < NEMO_PER; ++i) sq += v[i] * v[i];
@@ -151,7 +169,7 @@ extern "C" __global__ void __launch_bounds__(NEMO_THREADS) nemo_norm_sum(
     for (int i = 0; i < NEMO_PER; ++i) {
         const int e = threadIdx.x + i * NEMO_THREADS;
         if (e >= n) continue;
-        const float y = (v[i] * scale) * w[e];
+        const float y = (v[i] * scale) * weight[i];
         o32[base + e] = y;
         MUSE_Q22_PUT(base + e, y);
     }

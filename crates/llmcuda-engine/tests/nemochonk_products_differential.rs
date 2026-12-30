@@ -431,6 +431,8 @@ fn a_stack_of_matrices_has_each_ones_own_bits() {
             &[9, 7, 8, 6],
             &[8, 6, 7, 0, 9, 3],
             &[4, 6, 6, 4, 6, 6],
+            // All that a file has whose experts alone are in fewer bits.
+            &[5, 8, 5, 9],
             &[2],
         ] {
             let make = |n: usize| Cuda::alloc_zeros::<f32>(&stream, rows * n).unwrap();

@@ -80,49 +80,72 @@ fn blocks(count: usize, bytes: usize, at: usize, rng: &mut Xorshift64Star) -> Ve
     all
 }
 
-/// A matrix `[rows][N]` in one of two formats, as its bytes in the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Q4K,
+    Q6K,
+    Q8_0,
+}
+
+/// A matrix `[rows][N]`, as its bytes in the file.
 struct Host {
-    q6k: bool,
+    kind: Kind,
     rows: usize,
     bytes: Vec<u8>,
 }
 
+/// Rows of it on a card: Q8_0's codes and scales apart.
+enum Placed {
+    Whole(CudaSlice<u8>),
+    Split(CudaSlice<i8>, CudaSlice<u16>),
+}
+
 impl Host {
-    fn new(q6k: bool, rows: usize, rng: &mut Xorshift64Star) -> Self {
-        let (size, at) = if q6k { (210, 208) } else { (144, 2) };
-        let mut bytes = blocks(rows * N / 256, size, at, rng);
-        if !q6k {
-            // Q4_K's second scale is of its minimums.
+    fn new(kind: Kind, rows: usize, rng: &mut Xorshift64Star) -> Self {
+        let (weights, size, at) = match kind {
+            Kind::Q4K => (256, 144, 2),
+            Kind::Q6K => (256, 210, 208),
+            Kind::Q8_0 => (32, 34, 0),
+        };
+        let mut bytes = blocks(rows * N / weights, size, at, rng);
+        if kind == Kind::Q4K {
+            // Its second scale is of its minimums.
             for block in bytes.chunks_mut(size) {
                 let d = half::f16::from_f32(rng.next_f32_range(1e-4, 1e-2));
                 block[..2].copy_from_slice(&d.to_le_bytes());
             }
         }
-        Self { q6k, rows, bytes }
+        Self { kind, rows, bytes }
     }
 
     /// Rows `from ..` on a card.
-    fn on(&self, end: &End, from: usize) -> CudaSlice<u8> {
+    fn on(&self, end: &End, from: usize) -> Placed {
         let row = self.bytes.len() / self.rows;
         let (rows, bytes) = (self.rows - from, &self.bytes[from * row..]);
-        match self.q6k {
-            true => end.up(&LowBit::Q6K.planes(bytes, rows, N)),
-            false => end.up(bytes),
+        match self.kind {
+            Kind::Q4K => Placed::Whole(end.up(bytes)),
+            Kind::Q6K => Placed::Whole(end.up(&LowBit::Q6K.planes(bytes, rows, N))),
+            Kind::Q8_0 => {
+                let blocks = bytes.as_chunks::<34>().0;
+                let codes = blocks.iter().flat_map(|b| b[2..].iter().map(|&c| c as i8));
+                let scales = blocks.iter().map(|b| u16::from_le_bytes([b[0], b[1]]));
+                let (codes, scales): (Vec<_>, Vec<_>) = (codes.collect(), scales.collect());
+                Placed::Split(end.up(&codes), end.up(&scales))
+            }
         }
     }
 
-    fn weight<'a>(
-        &self,
-        bytes: &'a CudaSlice<u8>,
-        codebooks: &'a CudaSlice<u64>,
-    ) -> StackWeight<'a> {
-        match self.q6k {
-            true => StackWeight::Nemo(NemoWeight::LowBit {
-                format: LowBit::Q6K,
-                bytes,
-                codebooks,
-            }),
-            false => StackWeight::Q4K(bytes),
+    fn weight<'a>(&self, on: &'a Placed, codebooks: &'a CudaSlice<u64>) -> StackWeight<'a> {
+        match on {
+            Placed::Split(q, scales) => StackWeight::Nemo(NemoWeight::Q8_0 { q, scales }),
+            Placed::Whole(bytes) if self.kind == Kind::Q6K => {
+                StackWeight::Nemo(NemoWeight::LowBit {
+                    format: LowBit::Q6K,
+                    bytes,
+                    codebooks,
+                })
+            }
+            Placed::Whole(bytes) => StackWeight::Q4K(bytes),
         }
     }
 }
@@ -134,19 +157,30 @@ const PATHS: [CommPath; 2] = [CommPath::Auto, CommPath::Host];
 /// first leaves it.
 #[test]
 fn a_stack_in_two_parts_is_the_whole_ones_bits() {
-    let Some([a, b]) = ends() else {
+    let Some(ends) = ends() else {
         return;
     };
+    // As a Q4_K_M file has them, and one with Q8_0 outside its experts.
+    for kinds in [[Kind::Q4K, Kind::Q6K, Kind::Q4K], [Kind::Q8_0; 3]] {
+        a_stack_in_two_parts(&ends, kinds);
+    }
+}
+
+fn a_stack_in_two_parts([a, b]: &[End; 2], [first, second, third]: [Kind; 3]) {
     let mut rng = Xorshift64Star::new(71);
     // `own` of each is the first card's.
-    let hosts = [(false, 1536, 816), (true, 2304, 1232), (false, 4608, 4608)];
-    let hosts = hosts.map(|(q6k, rows, own)| (Host::new(q6k, rows, &mut rng), own));
+    let hosts = [
+        (first, 1536, 816),
+        (second, 2304, 1232),
+        (third, 4608, 4608),
+    ];
+    let hosts = hosts.map(|(kind, rows, own)| (Host::new(kind, rows, &mut rng), own));
     assert!(hosts.iter().all(|(_, own)| own % STACK_BLOCK == 0));
-    let books = [&a, &b].map(|end| Cuda::alloc_zeros::<u64>(&end.stream, 4096).unwrap());
-    let whole = hosts.each_ref().map(|(host, _)| host.on(&a, 0));
+    let books = [a, b].map(|end| Cuda::alloc_zeros::<u64>(&end.stream, 4096).unwrap());
+    let whole = hosts.each_ref().map(|(host, _)| host.on(a, 0));
     let rests = hosts
         .each_ref()
-        .map(|(host, own)| (host.rows > *own).then(|| host.on(&b, *own)));
+        .map(|(host, own)| (host.rows > *own).then(|| host.on(b, *own)));
     for path in PATHS {
         let wires = Wires::new([&a.stream, &b.stream], [4 * 8448, 4 * N], path).unwrap();
         for rows in 1..=4 {
@@ -221,7 +255,7 @@ fn a_stack_in_two_parts_is_the_whole_ones_bits() {
                     "{path:?}, {rows} rows, matrix {i}"
                 );
             }
-            assert!(same(&a, &planes) == same(&b, &taken), "the planes there");
+            assert!(same(a, &planes) == same(b, &taken), "the planes there");
             wires.check().unwrap();
         }
     }

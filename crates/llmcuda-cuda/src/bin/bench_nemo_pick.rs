@@ -1,15 +1,17 @@
-//! NemoChonk's picks for a narrow pass alone: which positions each row of a
-//! few reads, deep into its sequence.
+//! NemoChonk's picks alone: which positions each row of a pass reads, deep
+//! into its sequence. Of a few rows, or of a prompt's (`wide`).
 //!
 //! ```sh
 //! CUDA_VISIBLE_DEVICES=1,2 cargo run --release -p llmcuda-cuda --bin bench_nemo_pick \
-//!     [at=32768,131072,520000] [rows=1,2,4,1+1+1,2+2+2] [rounds=15]
+//!     [at=32768,131072,520000] [rows=1,2,4,1+1+1,2+2+2] [wide=1024] [rounds=15]
 //! ```
 //!
 //! `rows` are passes, the rows of each of a pass's sequences. Keys and queries
 //! are made up. The time is the host's for eight picks one after another,
 //! the median of the rounds: a walk over all of a sequence's keys on one card,
 //! and half of it on each of two, if there are two. Their picks are compared.
+//! `wide` is a prompt's rows in place of those, on the first card alone, and a
+//! checksum of the picks is printed, for another build's to be held against.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -18,7 +20,7 @@ use cudarc::driver::{CudaSlice, CudaStream};
 use llmcuda_backend::Backend;
 use llmcuda_cuda::comm::Swaps;
 use llmcuda_cuda::kernels::nemo::{
-    CacheRow, HalfWalk, INDEX_DIM, INDEX_HEADS, KeyValue, NemoKernels, RowAt,
+    Attend, CacheRow, HalfWalk, INDEX_DIM, INDEX_HEADS, KeyValue, NemoKernels, RowAt,
 };
 use llmcuda_cuda::{CommPath, Cuda};
 use tracing::{info, warn};
@@ -102,6 +104,55 @@ impl Card {
     }
 }
 
+/// Ms a layer that the picks of a prompt's `rows` at `at` take, and a checksum
+/// of them.
+fn wide(card: &Card, at: usize, rows: usize, rounds: usize) -> Res<(f64, u64)> {
+    let s = &card.stream;
+    s.context().bind_to_thread()?;
+    let q = Cuda::upload(s, &numbers(rows * INDEX_HEADS * INDEX_DIM, 5))?;
+    let w = Cuda::upload(s, &vec![0.7; rows * INDEX_HEADS])?;
+    let mut q16 = Cuda::alloc_zeros(s, rows * INDEX_HEADS * INDEX_DIM)?;
+    let mut lists = Cuda::alloc_zeros(s, NemoKernels::few_lists(rows).max(at + rows))?;
+    let mut work = Cuda::alloc_zeros(s, NemoKernels::pick_workspace(1))?;
+    let mut sel = Cuda::alloc_zeros(s, rows * BUDGET)?;
+    let kv = KeyValue {
+        row: CacheRow::F16,
+        keys: 0,
+        values: 0,
+        index: Cuda::address(&card.keys[0], s).raw(),
+        capacity: at + rows,
+    };
+    let pass = Attend {
+        first: at,
+        rows,
+        budget: BUDGET,
+    };
+    let mut times = Vec::with_capacity(rounds);
+    for round in 0..rounds + 3 {
+        let started = Instant::now();
+        for _ in 0..TOGETHER {
+            // SAFETY: the keys were made for every position of the rows.
+            unsafe {
+                (card.k).select(
+                    s, &q, &mut q16, &w, kv, &mut lists, &mut work, &mut sel, pass, 0.04,
+                )
+            }?;
+        }
+        Cuda::synchronize(s)?;
+        if round >= 3 {
+            times.push(started.elapsed().as_secs_f64() * 1e3 / TOGETHER as f64);
+        }
+    }
+    times.sort_by(f64::total_cmp);
+    let picks = Cuda::download(s, &sel)?;
+    let sum = picks.iter().fold(0u64, |sum, &p| {
+        (sum ^ p as u64)
+            .wrapping_mul(0x0100_0000_01b3)
+            .rotate_left(23)
+    });
+    Ok((times[times.len() / 2], sum))
+}
+
 fn main() -> Res<()> {
     let args = llmcuda_log::init_from_args();
     if !Cuda::available() {
@@ -123,7 +174,8 @@ fn main() -> Res<()> {
     let passes = passes.split(',').map(|pass| numbers(pass, '+'));
     let passes: Vec<Vec<usize>> = passes.collect::<Res<_>>()?;
     let rounds = numbers(&given("rounds", "15"), ',')?[0];
-    let most = depths.iter().max().ok_or("no depth")? + ROWS;
+    let wides = given("wide", "0").parse::<usize>()?;
+    let most = depths.iter().max().ok_or("no depth")? + ROWS.max(wides);
     let sequences = passes.iter().map(Vec::len).max().ok_or("no pass")?;
     let count = Cuda::device_count()?.min(2);
     let cards = (0..count).map(|device| Card::new(device, sequences, most));
@@ -136,6 +188,13 @@ fn main() -> Res<()> {
         )?),
         _ => None,
     };
+    if wides > 0 {
+        for &at in &depths {
+            let (ms, sum) = wide(&cards[0], at, wides, rounds)?;
+            info!("at {at}, {wides} rows of a prompt: {ms:.2} ms a layer, picks {sum:016x}");
+        }
+        return Ok(());
+    }
     for &at in &depths {
         for pass in &passes {
             let count: usize = pass.iter().sum();

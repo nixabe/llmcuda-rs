@@ -26,6 +26,7 @@
 #define NP_LIST_WORDS 16384
 #define NP_BUDGET 2048    // picks a row at most
 #define NP_NONE 0x7fffffff
+#define NP_BLOCK 256      // threads of a block that walks the keys for a wide pass
 
 // The position at a place of a walk: one of every `step`, not at one beat,
 // which a text that repeats itself could keep.
@@ -74,6 +75,16 @@ struct NpKeys {
             for (int i = 0; i < 4; ++i) k[o][i] = p[4 * i];
         }
     }
+    __device__ __forceinline__ uint4 at(int o, int i) const { return k[o][i]; }
+};
+
+// The same out of a block's shared memory, `[place][sixteen bytes]`.
+struct NpStaged {
+    const uint4* of;
+    __device__ __forceinline__ uint4 at(int o, int i) const {
+        const int lane = threadIdx.x & 31;
+        return of[(8 * o + (lane >> 2)) * 16 + 4 * i + (lane & 3)];
+    }
 };
 
 // Queries `[rows][NI_HEADS][NI_DIM]` in binary16, or in fp32 to be rounded to
@@ -99,12 +110,13 @@ struct NpFloats {
 // S sets of four rows' queries as a warp holds them: a set's sixteen heads
 // are the sixteen rows of `mma.m16n8k8`, keys its eight columns.
 //
-// A lane has two heads of a set, and the products of two keys with each. Four
-// lanes have the four heads of the same two rows; their sums are folded so
-// that each ends with one row's score of one key: lane `h` of the four has
-// row `(g >> 2) + 2 * (h >> 1)` of the set and the later key when `h & 1`.
-// The four partial sums meet in the same tree whatever the row's place, so
-// a score has the same bits in every kernel here.
+// A lane has two heads of one row, `np_row` of the set, and their products with
+// two keys. The lane four from it has the row's other two, so what each makes
+// of its heads meets the other's in one exchange, after which the lower has
+// the row's score of the earlier key and the other of the later. The sum is of
+// the same two halves whatever the row's place, so a score has the same bits
+// in every kernel here.
+__device__ __forceinline__ int np_row(int lane) { return lane >> 3; }
 template <int S>
 struct NpQueries {
     unsigned a[S][16], b[S][16];
@@ -116,16 +128,16 @@ struct NpQueries {
     __device__ __forceinline__ void load(int s, const Q& q, const float* w, const int (&row)[4],
                                          int rows, float scale) {
         const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
-        const int ra = row[g >> 2], rb = row[2 + (g >> 2)], head = g & 3;
-        const bool la = ra < rows, lb = rb < rows;
-        const long long ia = la ? ra : 0, ib = lb ? rb : 0;
+        const int own = row[np_row(lane)];
+        const bool there = own < rows;
+        const long long head = (long long)(there ? own : 0) * NI_HEADS + 2 * (g & 1);
         uint4 x[4], y[4];
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            x[i] = q.at(ia * NI_HEADS + head, 4 * i + t);
-            y[i] = q.at(ib * NI_HEADS + head, 4 * i + t);
+            x[i] = q.at(head, 4 * i + t);
+            y[i] = q.at(head + 1, 4 * i + t);
         }
-        const float va = w[ia * NI_HEADS + head], vb = w[ib * NI_HEADS + head];
+        const float va = w[head], vb = w[head + 1];
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             a[s][4 * i] = x[i].x, a[s][4 * i + 1] = x[i].y;
@@ -133,11 +145,12 @@ struct NpQueries {
             b[s][4 * i] = y[i].x, b[s][4 * i + 1] = y[i].y;
             b[s][4 * i + 2] = y[i].z, b[s][4 * i + 3] = y[i].w;
         }
-        wa[s] = la ? va * scale : 0.0f;
-        wb[s] = lb ? vb * scale : 0.0f;
+        wa[s] = there ? va * scale : 0.0f;
+        wb[s] = there ? vb * scale : 0.0f;
     }
 
-    __device__ __forceinline__ void score(const NpKeys& keys, float (&out)[S][2]) const {
+    template <class Keys>
+    __device__ __forceinline__ void score(const Keys& keys, float (&out)[S][2]) const {
         const int lane = threadIdx.x & 31;
         float d[S][2][4];
 #pragma unroll
@@ -145,28 +158,27 @@ struct NpQueries {
 #pragma unroll
             for (int o = 0; o < 2; ++o) d[s][o][0] = d[s][o][1] = d[s][o][2] = d[s][o][3] = 0.0f;
 #pragma unroll
-        for (int i = 0; i < 4; ++i)
+        for (int i = 0; i < 4; ++i) {
+            const uint4 at[2] = {keys.at(0, i), keys.at(1, i)};
 #pragma unroll
             for (int j = 0; j < 4; ++j)
 #pragma unroll
                 for (int o = 0; o < 2; ++o) {
-                    const uint4 k = keys.k[o][i];
+                    const uint4 k = at[o];
                     const unsigned v = j == 0 ? k.x : j == 1 ? k.y : j == 2 ? k.z : k.w;
 #pragma unroll
                     for (int s = 0; s < S; ++s) na_mma(d[s][o], a[s][4 * i + j], b[s][4 * i + j], v);
                 }
-        const bool high = lane & 8, odd = lane & 4;
+        }
+        const bool odd = lane & 4;
 #pragma unroll
         for (int s = 0; s < S; ++s)
 #pragma unroll
             for (int o = 0; o < 2; ++o) {
                 const float* e = d[s][o];
-                const float x0 = fmaxf(e[0], 0.0f) * wa[s], x1 = fmaxf(e[1], 0.0f) * wa[s];
-                const float y0 = fmaxf(e[2], 0.0f) * wb[s], y1 = fmaxf(e[3], 0.0f) * wb[s];
-                float p = high ? y0 : x0, r = high ? y1 : x1;
-                p += __shfl_xor_sync(0xffffffff, high ? x0 : y0, 8);
-                r += __shfl_xor_sync(0xffffffff, high ? x1 : y1, 8);
-                out[s][o] = (odd ? r : p) + __shfl_xor_sync(0xffffffff, odd ? p : r, 4);
+                const float x = fmaxf(e[0], 0.0f) * wa[s] + fmaxf(e[2], 0.0f) * wb[s];
+                const float y = fmaxf(e[1], 0.0f) * wa[s] + fmaxf(e[3], 0.0f) * wb[s];
+                out[s][o] = (odd ? y : x) + __shfl_xor_sync(0xffffffff, odd ? x : y, 4);
             }
     }
 };
@@ -189,6 +201,35 @@ __device__ __forceinline__ void np_walk(const NpQueries<S>& q, const unsigned sh
     }
 }
 
+// The walk of a block whose warps all want the same places, and load each key
+// once for all of them, ahead of its use. `[from, to)` has a place.
+template <int S, class Each>
+__device__ __forceinline__ void np_block_walk(const NpQueries<S>& q, const unsigned short* keys,
+                                              int from, int to, int step, Each each) {
+    __shared__ uint4 staged[2][NP_BLOCK];
+    const int tid = threadIdx.x, lane = tid & 31, own = 2 * (lane & 3) + ((lane >> 2) & 1);
+    uint4 ahead;
+    // Sixteen bytes a thread: of one place sixteen threads.
+    auto load = [&](int place) {
+        const long long at = np_position(min(place + (tid >> 4), to - 1), step);
+        ahead = ((const uint4*)(keys + at * NI_DIM))[tid & 15];
+    };
+    auto hand_over = [&](int buffer) {
+        staged[buffer][tid] = ahead;
+        __syncthreads();
+    };
+    load(from);
+    hand_over(0);
+    int buffer = 0;
+    for (int j = from; j < to; j += 16, buffer ^= 1) {
+        load(j + 16);
+        float s[S][2];
+        q.score(NpStaged{staged[buffer]}, s);
+        each(j + own, s);
+        hand_over(buffer ^ 1);
+    }
+}
+
 // The rows of a block's warps, S sets each, down the chunk of places
 // blockIdx.y names: `each(set, row, visible, place, scores)`, the caller to
 // drop the places a row does not have. Row `r` sees `visible + r` positions.
@@ -198,9 +239,11 @@ __device__ __forceinline__ void np_rows_walk(const unsigned short* q, const floa
                                              int chunk, int step, float scale, Each each) {
     const int lane = threadIdx.x & 31;
     const int row0 = (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)) * 4 * S;
-    if (row0 >= rows) return;
+    // Warps past the last row score with it for nothing, and the block's all go
+    // as far as its last row does: they meet at every step.
+    const int below = blockIdx.x * (blockDim.x >> 5) * 4 * S;
     const int from = blockIdx.y * chunk;
-    const int last = (visible + min(row0 + 4 * S, rows) - 1) / step;
+    const int last = (visible + min(below + (int)(blockDim.x >> 5) * 4 * S, rows) - 1) / step;
     if (from >= last) return;
     NpQueries<S> held;
     int mine[S], seen[S];
@@ -209,10 +252,10 @@ __device__ __forceinline__ void np_rows_walk(const unsigned short* q, const floa
         const int r = row0 + 4 * s;
         const int four[4] = {r, r + 1, r + 2, r + 3};
         held.load(s, NpHalves{q}, w, four, rows, scale);
-        mine[s] = r + (lane >> 4) + 2 * ((lane >> 3) & 1);
+        mine[s] = r + np_row(lane);
         seen[s] = mine[s] < rows ? (visible + mine[s]) / step : 0;
     }
-    np_walk(held, keys, from, min(from + chunk, last), step, [&](int place, const float (&s)[S][2]) {
+    np_block_walk(held, keys, from, min(from + chunk, last), step, [&](int place, const float (&s)[S][2]) {
 #pragma unroll
         for (int i = 0; i < S; ++i) each(i, mine[i], seen[i], place, s[i]);
     });
@@ -221,7 +264,7 @@ __device__ __forceinline__ void np_rows_walk(const unsigned short* q, const floa
 // The sample's scores, a row's where its list goes.
 // grid: (ceil(rows / (4 S warps)), chunks), so that blocks beside each other
 // read the same keys.
-extern "C" __global__ void __launch_bounds__(128, 2) nemo_deep_sample(
+extern "C" __global__ void __launch_bounds__(NP_BLOCK, 2) nemo_deep_sample(
     const unsigned short* __restrict__ q, const float* __restrict__ w,
     const unsigned short* __restrict__ keys, float* __restrict__ lists, int visible, int rows,
     int chunk, int step, float scale) {
@@ -234,7 +277,7 @@ extern "C" __global__ void __launch_bounds__(128, 2) nemo_deep_sample(
 }
 
 // grid: as the sample's, over every position.
-extern "C" __global__ void __launch_bounds__(128, 2) nemo_deep_scan(
+extern "C" __global__ void __launch_bounds__(NP_BLOCK, 2) nemo_deep_scan(
     const unsigned short* __restrict__ q, const float* __restrict__ w,
     const unsigned short* __restrict__ keys, unsigned* __restrict__ lists, int visible, int rows,
     int chunk, float scale) {
@@ -243,7 +286,7 @@ extern "C" __global__ void __launch_bounds__(128, 2) nemo_deep_scan(
     NpFloor floors[2];
 #pragma unroll
     for (int s = 0; s < 2; ++s)
-        floors[s] = NpList(lists, min(row0 + 4 * s + (lane >> 4) + 2 * ((lane >> 3) & 1), rows - 1))
+        floors[s] = NpList(lists, min(row0 + 4 * s + np_row(lane), rows - 1))
                         .floor();
     np_rows_walk<2>(q, w, keys, visible, rows, chunk, 1, scale,
                     [&](int i, int row, int seen, int position, const float (&s)[2]) {

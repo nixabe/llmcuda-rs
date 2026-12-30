@@ -24,7 +24,7 @@ pub(super) const LIST_WORDS: usize = 16_384;
 /// The most picks a row. Mirrors `NP_BUDGET`.
 pub(super) const MOST_PICKS: usize = 2_048;
 /// Warps of a scoring block, and rows of each.
-const WARPS: usize = 4;
+const WARPS: usize = 8;
 const WARP_ROWS: usize = 8;
 
 /// The rank in a sample, one position of every `step`, that stands for at

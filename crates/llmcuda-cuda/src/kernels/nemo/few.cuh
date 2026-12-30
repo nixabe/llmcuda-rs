@@ -33,7 +33,7 @@ __device__ __forceinline__ void np_set_walk(const float* q, const float* w, cons
     const int four[4] = {first, first + 1, first + 2, first + 3};
     NpQueries<1> held;
     held.load(0, NpFloats{q}, w, four, first + rows, scale);
-    const int mine = (lane >> 4) + 2 * ((lane >> 3) & 1);
+    const int mine = np_row(lane);
     const int visible = mine < rows ? (seen + mine) / step : 0;
     const unsigned short* keys = (const unsigned short*)(mem + nemo_of(of.index, set));
     np_walk(held, keys, from, min(from + chunk, last), step,
@@ -67,7 +67,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) nemo_few_scan(
     const float* __restrict__ q, const float* __restrict__ w, const char* __restrict__ mem,
     const NemoSets of, unsigned* __restrict__ lists, int chunk, int all, float scale) {
     const int lane = threadIdx.x & 31, set = blockIdx.y;
-    const int mine = min((lane >> 4) + 2 * ((lane >> 3) & 1), nemo_of(of.rows, set) - 1);
+    const int mine = min(np_row(lane), nemo_of(of.rows, set) - 1);
     const NpFloor floor = NpList(lists, nemo_of(of.first, set) + mine).floor();
     np_set_walk(q, w, mem, of, chunk, 1, scale,
                 [&](int row, int visible, int position, const float (&s)[2]) {

@@ -1639,30 +1639,33 @@ it two rounds of one load; the ranges, and one number where there was one run.
 How much a draft gives is the text's more than the length's. The decode of the
 last two lengths is of a later build, whose attention finds what it reads faster
 there ([below](#nemochonk-a-pick-at-depth-keeps-no-scores-either)), three
-questions to each text; at 30,000 tokens that is 1 to 3% of a pass. One
-conversation, tok/s:
+questions to each text; at 30,000 tokens that is 1 to 3% of a pass. The prefill
+is of a build later still
+([below](#nemochonk-two-cards-on-one-token-for-what-a-launch-does-not-cost)),
+two texts a length up to 30,000 tokens and one from there on, all of them up to
+six tokens apart from what the tables say. One conversation, tok/s:
 
 | Prompt | Prefill | drafting | Decode | drafting | llama.cpp: prefill | decode |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1,824 | 5,701–5,721 | 5,246–5,736 | 147–148 | **188–220** | 1,398–1,407 | 65 |
-| 6,983 | 6,004–6,016 | 5,836–5,942 | 141–142 | **191–220** | 1,512–1,513 | 63 |
-| 29,992 | 6,078–6,102 | 5,956–6,073 | 140 | **177–218** | 1,622–1,640 | 60 |
-| 144,004 | 5,911 | 5,890 | 130 | **182–196** | 1,097 | 51 |
-| 527,649 | | 5,450 | | **169–180** | | |
+| 1,824 | 6,267–6,409 | 5,856–6,062 | 147–148 | **188–220** | 1,398–1,407 | 65 |
+| 6,983 | 6,822–6,878 | 6,650–6,676 | 141–142 | **191–220** | 1,512–1,513 | 63 |
+| 29,992 | 6,947–6,999 | 6,841–6,842 | 140 | **177–218** | 1,622–1,640 | 60 |
+| 144,004 | | 6,672 | 130 | **182–196** | 1,097 | 51 |
+| 527,649 | | 6,206 | | **169–180** | | |
 
 Several, all texts read at once and then all asked at once, with the block;
 decode while all of them write:
 
 | Sequences | Tokens in each | Prefill | Decode, each | in all | llama.cpp: prefill | decode, in all |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 2 | 1,905 | 6,073–6,135 | 138–166 | **296–306** | | |
-| | 7,234 | 5,962–6,005 | 137–154 | **290–302** | | |
-| | 30,077 | 5,888–5,990 | 135–150 | **282–290** | | |
-| 3 | 1,939 | 5,756–6,042 | 112–129 | **358–374** | 1,492–1,549 | 144 |
-| | 7,357 | 5,870–5,901 | 110–136 | **355–376** | 1,647–1,670 | 140 |
-| | 29,845 | 5,940–5,992 | 106–128 | **349–360** | 1,566–1,569 | 130 |
-| | 135,580 | 5,858 | 100–126 | **334–353** | 1,104 | 97 |
-| | 520,604 | 5,457 | 98–104 | **299–306** | | |
+| 2 | 1,905 | 6,722 | 138–166 | **296–306** | | |
+| | 7,234 | 6,706 | 137–154 | **290–302** | | |
+| | 30,077 | 6,762 | 135–150 | **282–290** | | |
+| 3 | 1,939 | 6,754 | 112–129 | **358–374** | 1,492–1,549 | 144 |
+| | 7,357 | 6,764 | 110–136 | **355–376** | 1,647–1,670 | 140 |
+| | 29,845 | 6,764 | 106–128 | **349–360** | 1,566–1,569 | 130 |
+| | 135,580 | 6,671 | 100–126 | **334–353** | 1,104 | 97 |
+| | 520,604 | 6,245 | 98–104 | **299–306** | | |
 
 Three write 315–316, 311–312 and 304–305 without the block at the first three
 lengths. llama.cpp is `79513e8` with the settings above (`-sm layer -b 16384 -ub
@@ -1672,8 +1675,9 @@ again on this one, its caches in binary16 and no drafts, with one slot of
 
 A slot used to its end, 589,161 tokens with eight passphrases in them
 (`long_needles.py --tokens 570000 --needles 8`), one run: the first token after
-108.5 s (5,431 tok/s), 8 of 8 passphrases, each later question's first token
-after 1.2–1.6 s, 110–136 tok/s. In use with all of it, 41,054 and 41,354 MiB.
+94.5 s (6,237 tok/s), 8 of 8 passphrases, each later question's first token
+after 1.2–1.6 s, 163–190 tok/s. In use with three such slots, 44,514 and 44,814
+MiB, of which 3.4 GiB on each card are dense weights in binary16.
 
 Against `Q4_K_M`, the same build and setting, the same texts, drafting, two
 loads of each, decode in all:
@@ -1690,7 +1694,8 @@ loads of each, decode in all:
 | | 7,351 | **355–365** | 304–306 |
 | | 29,839 | **357–360** | 291–294 |
 
-Prompts are read alike, within 1%. One row alone reads 5.5 GB of this file and
+Prompts were read alike, within 1%, by the build that this table is of; since
+then those of `Q4_K_M` have not been measured. One row alone reads 5.5 GB of this file and
 4.0 of the other, for everything outside the experts is in twice the bits, and
 is slower: a pass of one to six rows takes 6.83, 8.02, 8.98, 9.75, 10.45 and
 11.09 ms (`bench_nemo_mtp`, 3,227 tokens in), and `Q4_K_M` 5.77, 7.65, 9.25,
@@ -3946,6 +3951,19 @@ all of them write:
 | | 2 | 166–169 | 242–246 | +45% |
 | | 3 | 192–197 | 299–306 | +55% |
 
+**A lane has two heads of one row, not one head of two.** What the lanes of a
+warp have of a score, the products of its four heads, met in three exchanges,
+and with the products taken out the walk still took 2.5 of its 4.5 ms. With a
+row's heads two to a lane one exchange does. A wide pass's walk also loads its
+keys once a block, into shared memory, and has eight warps in one where the
+registers held the keys of four. A prompt's 1,024 rows, a card's half of a
+pass, ms a layer for the whole pick, made-up keys (`bench_nemo_pick wide=1024`):
+1.25 → 1.10 at 32,768 positions, 4.67 → 4.34 at 262,144 and 8.6–9.0 → 7.9–8.0 at
+520,000, the same picks. A narrow pass's gain 1% by it. Eight lanes load at a
+time, of two places, and wanted the same half of shared memory's 32 banks of
+both; with an odd place's fours exchanged in pairs they do not: 1.09 → 0.98,
+4.36 → 4.06 and 7.92 → 7.42, three interleaved pairs.
+
 **A threshold is found from the range that the keys have.** A floor and a choice
 each settled one two bits at a time, sixteen rounds of a block's 512 threads: a
 floor took 23 us. A histogram of 2,048 bins over the range from the least key to the largest
@@ -3965,6 +3983,16 @@ binary16 just before its product, 0.14 ms for 9,216 × 3,072, in a 57 MB
 scratch that the plan counts; `hgemm` keeps passes under 512 rows, the thin
 bf16 matrices and the experts. In the model at 32,768 tokens, three
 interleaved rounds: 3,001 → 3,542 tok/s.
+
+**A card with memory to spare keeps what comes of that.** The matrices of a pass
+are turned into binary16 again for every 2,048 rows of a prompt, 10.7 ms of
+some 290 on each of two cards, at 86% of what the bus gives. So once a server
+has all it loads, it sets aside what its slots will take and 2 GiB more, and
+what is left goes to the matrices in binary16, one after another
+(`kept.rs`); decoding reads the blocks as before. `MXFP4_MOE` over two cards
+takes 3.4 GiB on each for all of them. A pass of 2,048 rows, 32,768 tokens in,
+two loads of each in mirrored order: 289.3 and 290.5 → **280.2 and 280.5 ms**,
+to the bit the same logits.
 
 A decode step has the opposite trouble. It was 1,078 launches, most of them
 a layer's projections: matrices that read the same row, each too small to
@@ -4307,6 +4335,49 @@ within 3e-4 of the largest value of a stream, one layer on made-up streams
 captures the long prompt is where it was, at 2.0040 and 2.0044 nats for its
 2.0023.
 
+**Nor does a card wait for rows it has no use for yet.** Two of a layer's
+exchanges were waited for where they were sent. The mixer's input was, by a
+router that reads a card's own rows alone; and what the routers had picked was,
+by a mixer that does not read it. Each is taken now by what reads it first, and
+has crossed by then: 181 → 45 us a layer with experts. **And the router is on
+the tensor cores.** It was the last product in fp32, through cuBLASLt, so that
+nothing would round its weights. They are bf16 in the file, which binary16 holds
+exactly at a power of two of its own, and its input is the rounded one that
+every other product of a wide pass reads: 290 → 90 us a layer. With these two
+and the experts' kernels ([below](#moe_low-a-low-bit-expert-is-its-unpacking-so-unpack-into-the-operand))
+a pass of 2,048 rows, 32,768 tokens in, takes 295 ms and not 317.
+
+**What is on its way is kept as it comes, and one room serves twice.** The
+attention over what a row picked asked for a window's keys and values while it
+worked on the one before, and turned them from q8_0 into binary16 where it
+asked, so it stood there until they had come. They are turned where they are
+stored now. And a block had room for a window's keys and for its values, 17.7
+KB, so that a processor had three blocks, six warps that wait for memory
+together. The keys are done with when the values are wanted: one room has them
+in turns, either's loads behind the other's product, and five blocks fit. A
+card's 1,024 rows of a pass, made-up caches and picks, 32,768 and 500,000
+tokens in, ms a layer: 2.98–3.02 and 3.03–3.32 → 2.30–2.36 and 2.35–2.39 →
+**2.10–2.15 and 2.14–2.16**, to the bit the same. With every load a hit it is 3%
+less, without either product 17%, without the softmax 10%: nothing of it is left
+that holds up the rest.
+
+Against llama.cpp's captures the long prompt is at 2.0034 and 2.0042 nats for
+its 2.0023. All of this together, with the pick at depth
+([above](#nemochonk-a-pick-at-depth-keeps-no-scores-either)) and the matrices
+kept in binary16
+([above](#nemochonk-wide-dense-products-are-the-librarys-narrow-ones-go-together)),
+`bench_nemo_mtp`, `MXFP4_MOE` with `q8_0` caches, two loads of each in the order
+old, new, new, old, tok/s:
+
+| Prompt | before | after | |
+| ---: | ---: | ---: | ---: |
+| 8,188 | 6,321–6,340 | **7,173–7,186** | +13.4% |
+| 65,532 | 6,301–6,400 | **7,213–7,262** | +14.0% |
+| 519,996 | 5,683–5,747 | **6,573–6,580** | +15.1% |
+
+A pass of one to six rows takes what it did, 7.20–7.22 ms for 7.24–7.27 with one
+and 12.02–12.05 for 12.07–12.13 with six, 65,532 tokens in.
+
 The rest is the split's: half of the heads take the scan as long as all.
 
 ## `moe_low`: a low-bit expert is its unpacking, so unpack into the operand
@@ -4358,6 +4429,22 @@ found:
   2,048, Nemo 3.73 → 3.45 and 6.78 → 5.62; 16 tokens stay within 1%. A
   four-bit weight costs instructions instead, and lost by it: IQ4_XS 4.50 →
   5.05 ms at 512 (one pair), so those formats keep sixteen warps.
+- **Half a record at a time where there is no codebook.** Four-bit formats
+  keep sixteen warps an SM, so a thread has 128 registers. 32 are its sums,
+  and the whole records of its two rows, the ones in use and the next, were 40
+  to 56 more: both kernels of MXFP4 spilled. A thread loads a sub-block at a
+  time now. With the room it asks for activations two steps at a time, for a
+  step was over before what it had asked for came: `nemochonk`'s router spreads
+  a pass of 2,048 rows over 435 experts and 611 dispatch blocks, 28 of 64 pairs
+  in one. Taking out the unpacking, the weights, the activations or the products
+  had saved 4, 17, 21 and 8% of a layer, and no two of them hid one another, so
+  it was waiting in turns and not for any one of them. Besides that, MXFP4's
+  unpacking is a table look-up now, the table having the scaled weights
+  themselves, and a full block's loads have no condition on them, which the
+  compiler had not seen. A card's half of "Nemo" on that router's own picks,
+  2,048 tokens, two interleaved pairs, ms a layer: MXFP4 3.30–3.41 → 2.95–2.96,
+  Q4_K 3.26–3.35 → 3.02–3.05, IQ4_XS 3.37 → 3.10–3.11, Q6_K 4.01–4.03 →
+  3.61–3.62. IQ3_S, which goes on as it was, stays at 3.12–3.15.
 - **A pass is 2,048 tokens.** 1,024 tokens on 512 experts leave a dispatch
   block of 64 pairs half full at 16 picks, and a weight is decoded once a
   block whatever is in it. A 4,096-token prompt over passes of 1,024 /
@@ -5000,6 +5087,8 @@ Each row gives the decisive measurement and why it lost.
 | `hy_v4_flash` decode scan over int8 codes of the pool keys, kept from pass to pass instead of the binary16 keys | **An estimate, nothing was built.** One row at 262,140 pools over two cards spends 61 us of a 124 us sparse layer in its scan (nsys): 33.5 MB a card, at 550 GB/s. A key's codes and its bound are some 136 bytes for 256, so about 33 us, and some 26 us a layer less once the few pools the bound leaves are scored again: 0.3 ms of a step of 14.2 at a million positions, half that at half the depth. | Some 36 MB a sparse layer and sequence at that depth, 0.4 GiB a card, and more state to keep: a frame fixed for the sequence, codes written as its pools complete, all of them made again after a prefix is restored. `hy4_settle` could not serve it either: it takes a multiprocessor some 80 us a row, so every scanning block would have to score its own candidates. |
 | `hy_v4_flash` decode choice from the listed scores by two histograms, one of the keys for the bin that holds the 511th and one of the picks' pools to put them in order, in place of the threshold's bisection and the sort | The same picks. A sparse layer at 262,140 pools over two cards, four pairs: one row **122.3–123.0 against 124.0–124.5 us**, eight 217.9–218.4 against 221.8–223.2. | `hy4_choose` itself goes from 12.8 to 11.2 us at one row and from 15.8 to 10.6 at eight (nsys); what is left at one row was not taken apart. 0.02 ms of a step is not worth a second way to choose, as the first has to stay for a list that is not whole and for scores that share a bin. Nor were shorter lists for the exchange built: it takes 5.6 us at one row, so one that cost nothing would not save more than that. |
 | `moe_low` codebooks as binary16 in shared memory, eight bytes for four weights, so that a lookup needs no widening | 18% fewer instructions and slower in both designs, three interleaved rounds, IQ3_S at 512 / 2,048 tokens: **3.75 → 4.61 / 6.79 → 7.56 ms** decoding into registers, 4.94 → 5.77 / 7.22 → 8.07 staging. 32 random reads of a word already collide in shared memory's 32 banks; of two words they have sixteen places to go. The lookups are bound by banks, not by what follows them. |
+| `moe_low` wide, a dispatch block of 96 or 128 pairs or of 32 in place of 64; three or four blocks an SM; the products of two or four eights of pairs in turns | A card's half of "Nemo", MXFP4, a router's own picks, 2,048 tokens, one run each, ms a layer against **3.02–3.08**: 3.20 and 3.66; 3.16; three blocks 5.71, and with 32 pairs 3.34 and, four, 5.56; 3.02 and 3.04. A larger block has no room for its sums in 128 registers, nor a third one for anything. That an expert's later blocks unpack it again costs less than it looks: they run beside its first, and the L2 has the lines. |
+| `moe_low` wide, 256 rows of weights a block over the same activations, so that they are loaded half as often | The same, two runs of each: **2.90–2.96** against 2.93–2.98 with activations four steps ahead, 2.93 with two, 3.30 with one | sixteen warps that wait for one another instead of two times eight; the barrier takes what the loads give |
 | `moe_low` barriers to hold a block's eight warps to one step, so that L1 would serve seven of them what the first one loaded | Nothing at any interval: Hy at 2,048 tokens **12.88 ms** without, 12.76 / 12.82 / 12.79 / 12.86 with one every 8 / 4 / 2 / 1 steps (one run each, medians of five). The warps were not apart; L1 did not hold the lines. Loading them once into shared memory is what worked (WHY). |
 | `qwen4exp` screened selection (WHY) with its floor taken from the whole row: each thread keeping the best eight keys of its chunk in registers, the block's 512th best of those the floor, in place of a level guessed from a sample and checked by a count | Slower than the guess at every depth, the same tokens. nsys at 200,000 positions, three sequences, one session each: `q4s_index_pick_settled` **8.26 ms** a launch against 6.09 with the sampled level (35.5 unscreened), `q4s_index_pick_seqs` **142 us** against 87 (282). `bench_qwen4`, 2,048-row passes: 2,445 tok/s against 2,502 from 131,072 to 200,000 positions and 2,332 against 2,405 from there to 259,000; three sequences decoding at 200,000, 157.4 against 162.4. A row's block is one multiprocessor and what it costs is its operations a key: holding the best eight is eight compare-exchanges for each of 50,000 keys before anything is counted, and the sample is 4,096 keys whatever the row's length. The exact floor stages fewer keys, and the selection over 5,632 staged keys was never the cost. |
 | `qwen4exp` masked prefill read with a pass's query rows regrouped into tiles of sixteen that chose alike, in place of sixteen adjacent rows | Counted on the selections of a prefill at 26,624 positions (2,048 rows, 7,168 blocks, layers 3, 19 and 39), blocks read by a tile's rows between them: **2,118, 1,799 and 1,901** adjacent; 3,589, 3,493 and 3,857 in random tiles; 2,619, 2,139 and 2,566 sorted by four min-hashes of a row's blocks; 2,729, 2,509 and 2,758 sorted along the selections' first principal component; **1,799, 1,559 and 1,740** built greedily, each tile taking in turn the row that adds the fewest blocks. Adjacent rows already share most of what any sixteen rows share, and the greedy 13% is a sequential pass over 2,048 rows a layer. The rows' blocks are a property of each row; a warp a row reads only its own (WHY). |
@@ -5207,7 +5296,10 @@ Each row gives the decisive measurement and why it lost.
 | `nemochonk` drafts in the one row that three sequences leave free (WHY has two sequences) | Replayed over the traces of four texts at the measured prices, the likeliest of three drafts verified when it is given 0.7, the best of the fixed bounds: **0.950** of the undrafted pass at 2,048 tokens and **0.975** at 600,000 | the fourth row of a pass is its dearest, 4.1 ms, and drafting for three is paid for by one token. On `MXFP4_MOE`, where it is not, one row brings 1.06 in such a replay and three 1.18: passes have six rows now (WHY) |
 | `nemochonk` drafts of up to four and five tokens for one sequence, in passes of five and six rows | `MXFP4_MOE` over two cards by tensor, eight greedy texts of 300 tokens, two alternating rounds, of plain decoding: **1.226** with three at most, 1.228 with four, 1.234 with five, and no text apart by more than the rounds are | the rule asks for a fourth token in one text of eight, and two more states to go back to are 60 MiB a card that has the whole model |
 | `nemochonk` two tokens drafted for each of two sequences that share a pass of six rows, in place of one | **Replayed, not built**: over the traces of eight texts, every pair of them, at the prices of `MXFP4_MOE`: 1.009 of one token each, from 0.94 to 1.13 | the second token takes a second pass of the block, and its row is worth having only where the first was all but certain |
-| `nemochonk` keys read once for neighbouring rows of a pass; its router on the tensor cores in a wide pass | **Estimates, nothing was built**: about 2% and 1.5% of a pass | too little for two more kernels to keep |
+| `nemochonk` keys read once for neighbouring rows of a pass | **An estimate, nothing was built**: about 2% of a pass | too little for another kernel to keep. Its neighbour in this row, the router on the tensor cores, was put at 1.5% and too little too; it is 1.9%, and took a kernel less (WHY) |
+| `nemochonk` a wide pass's next matrix turned into binary16 on a second stream, beside the product before it | The four products of a recurrent layer alone, a program of their own: 1,531 → 1,457 us. In the model, 32,768 tokens in, two loads of each in mirrored order: 289.7 and 290.6 → **302.7 and 303.6 ms** a pass | not taken apart: what the program had not is the experts and the other card. Kept matrices (WHY) save all of the turning, where there is room |
+| `nemochonk` a wide pass's thin matrices, some 16 blocks of a card's 72 processors each, on a second stream beside the library's products | The same: **289.5 against 289.3 and 290.5**, and 279.5 against 280.2 and 280.5 with matrices kept | a block of either wants most of a processor, and is not placed beside one of the other |
+| `nemochonk` another of the algorithms that cuBLASLt offers for a product than the one it puts first | All of the four to seven it offers for each of eleven shapes of a wide pass, six in a row, medians of nine: the first is the best or within 1% but for two, an attention's output (103 → 92 us) and a dense block's up (981 → 898). With the best of every shape a pass takes **1.25 ms** less of 290, by these numbers | what they add up in another order would have to be found again for every library version |
 | `mma.m16n8k16` | — | NVRTC emits PTX at `compute_75`, `ptxas` rejects it (sm_80+); hand-decompose to `m16n8k8` / `m8n8k16` |
 | `muse-glimmer`'s FFN gate and up at 3.44 bits (Q3_K or IQ3_S) to cut a decode step's bytes | 12% fewer bytes a step; measured in llama.cpp only ([Quantizations](#quantizations-of-the-weights)): decode **30.45** (Q3_K) and **26.31** (IQ3_S) against 33.77 for all Q4_K, KL from Q8_0 0.062 and 0.045 against a requantized Q4_K's 0.023 | on Turing these formats are bound by their unpacking, not their bytes: llama.cpp's kernels, which contract 8-bit activations in one `dp4a` per four weights, are slower than Q4_K's with 12% less to read. The engine's GEMV spends three `dp4a` per four weights on its 22-bit activations, so it has less room, not more. IQ4_XS (5% fewer bytes, KL 0.027) is the format that reads faster here, and in the engine fewer instructions too (WHY, "past one row a decode step is instructions") |
 

@@ -15,6 +15,13 @@ Device figures above are measured, not quoted — run
 
 - Peak bandwidth derives to **exactly 672 GB/s** from a 384-bit bus at 7001 MHz
   effective. Every roofline in [MODEL.md](MODEL.md) is stated against this.
+  A CUDA program does not get it: the driver holds the card in P2, with the
+  memory at 6,500 MHz, 624 GB/s, of which a streaming read measures 606. This
+  card refuses both of `nvidia-smi`'s ways out, `--cuda-clocks=1` and
+  `--lock-memory-clocks` ("not supported").
+- The power limit is **260 W**, the default and the most the card takes. The
+  heaviest kernels meet it at some 1,575 MHz of its 2,100, long before it is
+  warm: a kernel that moves less also runs at a higher clock.
 - Usable memory is **47.3 GiB**. The
   VRAM budget in [MODEL.md](MODEL.md) uses the measured figure.
 

@@ -2131,14 +2131,19 @@ The template, the projector and the MTP block are the ones above.
 | One writes, with drafts, up to 30,000 tokens | 177 to 220 tok/s | 182 to 218 |
 | Two write, in all | 282 to 306 | 256 to 274 |
 | Three write, in all | 349 to 376 | 291 to 321 |
-| Left of each card, three slots of 614,400 in `q8_0`, planned, GiB | 6.96 and 6.57 | 4.21 and 3.92 |
+| Left of each card, three slots of 614,400 in `q8_0`, planned, GiB | 6.96 and 6.55 | 4.21 and 3.92 |
+| Of that, dense weights in binary16 too, all but 2 GiB at most | 3.4 on each | |
 
 Without the MTP block, one conversation alone writes 140 to 148 tok/s with this
 file, less than with `Q4_K_M`: a row alone reads 5.5 GB of weights and not 4.0.
-Prompts are read alike, at 5,800 to 6,100 tok/s from 7,000 to 30,000 tokens.
-Three slots of 520,000 tokens each are read in under five minutes, and write some
+Prompts from 7,000 to 30,000 tokens are read at 6,650 to 6,850 tok/s. Three slots
+of 520,000 tokens each are read in a little over four minutes, and write some
 300 tok/s in all then
 ([BENCHMARKS.md](BENCHMARKS.md#mxfp4_moe-over-two-cards)).
+
+What a server has left once it has loaded, but for what its slots will take and
+2 GiB, it keeps the dense weights in, in binary16 beside their blocks: prompts
+are read 3 to 4% faster for it, and answers are the same.
 
 ## Images (`--mmproj`)
 

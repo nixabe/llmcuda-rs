@@ -1950,7 +1950,9 @@ Those are the `IQ3_S` file's. A file of llama.cpp's own mix, `Q4_K_M`, has Q4_K
 nearly throughout, the embedding with it, and Q6_K for the head and for some of
 the value projections and of the matrices that write back; its stream mixes are
 F16. The four rows of the indexer's weights are Q4_K there and are widened to
-F32 at load, for the products over blocks take eight rows at a time.
+F32 at load, for the products over blocks take eight rows at a time. Another,
+`MXFP4_MOE`, has every layer's routed experts in MXFP4 and every other matrix in
+Q8_0, the head and the embedding with them; its router is F32.
 
 The experts are `moe_low`'s, packed at load. A pass of up to four rows
 contracts everything else on GEMVs against activations rounded to 22 bits a
@@ -1959,7 +1961,8 @@ pass is on the tensor cores in binary16 with fp32 sums (`hgemm`, which reads
 the codebook formats inside its loop; from 512 rows cuBLASLt for the wide
 matrices, each turned into binary16 just before), its router in fp32 through
 cuBLASLt.
-The embedding table, 1.5 GiB in BF16 and 0.42 in Q4_K, stays in host memory.
+The embedding table, 1.5 GiB in BF16, 0.80 in Q8_0 and 0.42 in Q4_K, stays in
+host memory.
 
 ## One long sequence
 
@@ -2102,6 +2105,40 @@ else can use it.
 
 A tensor split is over two cards, no more and no fewer. In a layer split only
 two that reach each other's memory help each other.
+
+### `MXFP4_MOE`, for several conversations at once
+
+The same repository has the same weights as `MXFP4_MOE`, the routed experts in
+MXFP4 and the rest in Q8_0: 49.7 GiB in two files. It runs over the same two
+cards, with images and drafts. Three conversations of 614,400 tokens:
+
+```sh
+hf download AtomicChat/NemoChonk-Nano-95B-A7B-Uncensored-GGUF \
+  --include '*MXFP4_MOE/*.gguf' --local-dir models
+
+CUDA_VISIBLE_DEVICES=1,2 llmcuda \
+  -m models/$M-Uncensored-MXFP4_MOE/$M-Uncensored-MXFP4_MOE-00001-of-00002.gguf \
+  --split-mode tensor --split-cards 2 --chat-template-file mistralai-NemoChonk.jinja \
+  --mmproj models/mmproj-$M-BF16.gguf \
+  --spec-type draft-mtp --spec-draft-model models/mtp-$M-MXFP4.gguf \
+  -c 1843200 -s 3 -ctk q8_0 -ctv q8_0 --prefill-chunk 2048
+```
+
+The template, the projector and the MTP block are the ones above.
+
+| | `MXFP4_MOE` | `Q4_K_M` |
+| --- | ---: | ---: |
+| Tensors, GiB | 49.7 | 55.0 |
+| One writes, with drafts, up to 30,000 tokens | 206 to 224 tok/s | 184 to 214 |
+| Two write, in all | 269 to 294 | 256 to 267 |
+| Three write, in all | 293 to 304 | 279 to 294 |
+| Left of each card, three slots of 614,400 in `q8_0`, planned, GiB | 6.96 and 6.57 | 4.21 and 3.92 |
+
+Without the MTP block, one conversation alone writes 134 to 143 tok/s with this
+file, less than with `Q4_K_M`: a row alone reads 5.5 GB of weights and not 4.0.
+Prompts are read alike, at 5,600 to 5,800 tok/s from 7,000 tokens on. Three slots
+of 520,000 tokens each are read in five minutes, and write 62 tok/s each then
+([BENCHMARKS.md](BENCHMARKS.md#mxfp4_moe-over-two-cards)).
 
 ## Images (`--mmproj`)
 

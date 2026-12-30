@@ -15,7 +15,7 @@ behind it, and two durable lists: **WHY** and **WHY NOT**.
 | Third model | `Inkling-2-Mini-UD-Q4_K_XL.gguf` (`inkling2_loop`) — its own section below |
 | Fourth model | `Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf` (`muse-glimmer`, dense) — 14.60 GiB, its own section below |
 | Fifth model | `Hy4.1-flash-IQ3_S` (`hy_v4_flash`, over two cards) — 67 GiB and a 33 GiB n-gram table, its own section below |
-| Sixth model | `NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf` (`nemochonk`) — 37.2 GiB, measured on another host with one Quadro RTX 8000, its own section below, and a `Q4_K_M` of it over two cards of this one |
+| Sixth model | `NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf` (`nemochonk`) — 37.2 GiB, measured on another host with one Quadro RTX 8000, its own section below, and a `Q4_K_M` and an `MXFP4_MOE` of it over two cards of this one |
 
 llama.cpp at its own best settings, three parallel sequences, one card:
 
@@ -1622,6 +1622,73 @@ and 7 min 7 s with four. In use 43,742 and 44,026 MiB with three, 46,938 and
 47,834 with four.
 
 Loading takes a minute when the files are in the page cache.
+
+### `MXFP4_MOE` over two cards
+
+`NemoChonk-Nano-95B-A7B-Preview-Uncensored-MXFP4_MOE` (49.7 GiB in two files, of
+the same repository) on the same two cards, for three conversations of 600,000
+tokens: split by tensor, `-c 1843200 -s 3 -ctk q8_0 -ctv q8_0 --prefill-chunk
+2048`, with the image tower, and with the publisher's MTP block or without.
+Texts and questions as above, 300 greedy tokens; two rounds, the ranges, and one
+where there is one number. One conversation, tok/s:
+
+| Prompt | Prefill | drafting | Decode | drafting | llama.cpp: prefill | decode |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,824 | 5,426–5,465 | 5,117–5,157 | 143 | **220–224** | 1,398–1,407 | 65 |
+| 6,983 | 5,740–5,791 | 5,671–5,690 | 138 | **206–211** | 1,512–1,513 | 63 |
+| 29,992 | 5,794–5,830 | 5,756–5,772 | 134–135 | **206–210** | 1,622–1,640 | 60 |
+| 144,004 | 5,630–5,659 | 5,597–5,601 | 126–127 | **154–156** | 1,097 | 51 |
+| 527,649 | | 5,231 | | **127** | | |
+
+Several, all texts read at once and then all asked at once, with the block
+loaded; decode while all of them write:
+
+| Sequences | Tokens in each | Prefill | Decode, each | in all | llama.cpp: prefill | decode, in all |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2 | 1,905 | 5,478–5,836 | 126–167 | **289–294** | | |
+| | 7,234 | 5,749–5,793 | 130–152 | **275–283** | | |
+| | 30,077 | 5,739–5,744 | 129–144 | **269–276** | | |
+| 3 | 1,939 | 5,417–5,734 | 101 | **303–304** | 1,492–1,549 | 144 |
+| | 7,357 | 5,610–5,714 | 100–101 | **300–303** | 1,647–1,670 | 140 |
+| | 29,845 | 5,681–5,684 | 98 | **293–294** | 1,566–1,569 | 130 |
+| | 135,580 | 5,567–5,590 | 87 | **260** | 1,104 | 97 |
+| | 520,604 | 5,237 | 62 | **186** | | |
+
+Three that write leave no row for drafts, and without the block they write 306,
+304 and 295 at the first three lengths. llama.cpp is `79513e8` with the settings
+above (`-sm layer -b 16384 -ub 4096 -fa on -bs`), which were found on the
+`Q4_K_M` file and not looked for again on this one, its caches in binary16 and
+no drafts, with one slot of 200,000 or three of 153,600.
+
+A slot used to its end, 589,161 tokens with eight passphrases in them
+(`long_needles.py --tokens 570000 --needles 8`), one run: the first token after
+113.1 s (5,208 tok/s), 8 of 8 passphrases, each later question's first token
+after 1.2–1.9 s, 110–132 tok/s. In use with all of it, 40,956 and 41,336 MiB.
+
+Against `Q4_K_M`, the same build, setting and texts in one sitting, drafting, two
+rounds, decode in all:
+
+| Writing | Tokens in each | `MXFP4_MOE` | `Q4_K_M` |
+| ---: | ---: | ---: | ---: |
+| 1 | 1,824 | **220–224** | 209–213 |
+| | 6,983 | 206–211 | **213–214** |
+| | 29,992 | **206–210** | 184–185 |
+| 2 | 1,905 | **289–294** | 264–267 |
+| | 7,234 | **275–283** | 260–264 |
+| | 30,077 | **269–276** | 256–259 |
+| 3 | 1,939 | **303–304** | 291–294 |
+| | 7,357 | **300–303** | 288–291 |
+| | 29,845 | **293–294** | 279–281 |
+| | 135,580 | **260** | 248–249 |
+
+Prompts are read alike, within 2% from 7,000 tokens on. One row alone reads
+5.5 GB of this file and 4.0 of the other, for everything outside the experts is
+in twice the bits, and is slower: a pass of one to four rows takes 7.05, 8.13,
+9.13 and 10.29 ms (`bench_nemo_mtp`, 3,231 tokens in), where `Q4_K_M` took 5.85,
+7.72, 9.32 and 11.09 (below). But Q8_0 is read and not unpacked, so a row more
+costs 1.0 to 1.2 ms and not 1.6 to 1.9, and with drafts or company this file is
+ahead. The fourth row is not the dear one that drafts for three sequences were
+turned down for (WHY NOT); that has not been tried again here.
 
 ### One slot of 614,400, with images and drafts
 
@@ -4743,6 +4810,7 @@ Each row gives the decisive measurement and why it lost.
 | `nemochonk` narrow passes with the experts' router launched before the mixer's products, which it otherwise waits behind for some 40 us (WHY) | Ms a pass of one to four rows, medians of three, tensor split: **5.84, 7.73, 9.31, 11.08** as it is; the router first and on the mixer's stream 6.06, 7.79, 9.45, 11.50; the experts on the first stream and the mixer on the second 5.94, 7.70, 9.17, 11.16. By layer both lose more (6.79 → 7.24 and 7.02 at one row, 12.5 → 14.2 and 13.6 at three). What the router gains the mixer waits. |
 | `nemochonk` scan of half the heads with four columns a warp and twice the warps, so that more of the card works on it (WHY) | Prompts of 32,768, one run each: 5,862–5,875 tok/s against 5,874–**5,915** with eight. The experts beside it lose the room that it takes. |
 | `nemochonk` single narrow products of two to four rows with four matrix rows a warp, as the stacks have (WHY) | Ms a pass, tensor split: 8.34, 9.95 and 11.90 → **8.24, 9.97 and 11.87**: noise. They are done in one length of tile all the same, for one kernel in place of two. |
+| `nemochonk` stacks of narrow products (WHY) with kernels of their own for a file whose matrices are all Q8_0 (`MXFP4_MOE`), without the other formats, so that a thread has 64 to 80 registers in place of 128 to 168 and a processor twice the blocks at once | `MXFP4_MOE`, ms a pass of one to four rows, tensor split, two loads of each in the order old, new, new, old and three rounds a load, medians: **7.05, 8.13, 9.13, 10.29** as it is, 7.13, 8.25, 9.27, 10.76 with them; the same bits. nsys, a recurrent layer's projections 58.6 → 63.6 us at one row and 63.5 → 79.4 at four, the head 662 → 674 and 678 → 734. The head was at 94 to 96% of the bus already. More blocks at once put no more on it, and most likely crowd each other's activations out of L1, as `h4_gemv`'s do. |
 | `nemochonk`'s MTP block with the head in its own file, Q8_0, in place of the model's Q4_K | The table in WHY: kept as often, within 0.03 of a token of three either way | 0.8 GiB for nothing |
 | `hy_v4_flash` narrow Q8_0 products (WHY) with a kernel compiled for each width of matrix, with the scales of eight rows side by side so that one load has them all, or with warps side by side over a row that walk down the columns | `bench_hy4_trunk`, the products of a step at half of each layer or whole: **12.20 ms** against 12.22 with widths known at run time; **12.11** against 12.20, for a seventeenth more memory; **14.5** against 14.0. The scale loads and the loop's arithmetic are not what a warp waits for. |
 | `hy_v4_flash` turn between two blocks in a wide pass (WHY) with two or three positions a block sharing one read of the gate, 393 KB a position from the second cache; with every load of a position asked for before any is waited on; with the gate in binary16 | `bench_hy4_trunk`, 2,048 positions, one RTX 8000: **650 us** as it is. Two and three positions a block of 256 threads **887** and **1,096**, and spilled at 512; all loads first **635–641**, which is not worth a second kernel; that with the gate in binary16 **709**, for the conversions. The same traffic with no arithmetic in it is 433–460. |

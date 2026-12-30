@@ -686,6 +686,10 @@ LLMCUDA_CAPTURE_SPLIT=layer LLMCUDA_CAPTURE_LOAD=mmap ./capture <model> \
 The second is 4.8 GB as written. The test reads `l_out` of the layers named
 above, `indexer_top_k` and what is of every position, 0.76 GB of it.
 
+Those of the `MXFP4_MOE` file, `nemochonk-mxfp4-golden.bin` and
+`nemochonk-mxfp4-long-golden.bin`, are the same two texts by the same command,
+llama.cpp and cards.
+
 ### Its image tower
 
 `tools/oracle/capture_pixtral.cpp` runs libmtmd on the CPU over five synthetic

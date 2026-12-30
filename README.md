@@ -45,7 +45,7 @@ speaks the OpenAI and Anthropic APIs.
 | [Muse Glimmer 1.5 30B](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF) | `UD-Q4_K_XL`; AMD: `UD-IQ3_M` | ✓ | ✓ |
 | [Inkling 2 Mini](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) | `UD-Q4_K_XL`, `UD-Q8_K_XL`; AMD: [a 2-bit requant](docs/MODEL.md#fitting-256k-positions-in-16-gib) | ✓ | ✓ |
 | [Hy4.1-flash](https://huggingface.co/Xylolabs/Hy4.1-flash-GGUF) (over two cards) | `IQ3_S` | ✓ | |
-| [NemoChonk Nano 95B A7B](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF) | `IQ3_S`; over two cards: [`Q4_K_M`](https://huggingface.co/AtomicChat/NemoChonk-Nano-95B-A7B-Uncensored-GGUF) | ✓ | |
+| [NemoChonk Nano 95B A7B](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF) | `IQ3_S`; over two cards: [`Q4_K_M`, `MXFP4_MOE`](https://huggingface.co/AtomicChat/NemoChonk-Nano-95B-A7B-Uncensored-GGUF) | ✓ | |
 | [Clef-Flash](https://huggingface.co/ggml-org/Clef-Flash-GGUF) (decision model, not chat) | `Q8_0` | ✓ | |
 
 Qwen3.6-35B-A3B is the model the engine is tuned for. Other architectures are
@@ -108,8 +108,8 @@ llmcuda -m NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf \
 without it the table can be pushed out of memory by other programs.
 [docs/MODEL.md](docs/MODEL.md#hy41-flash-hy_v4_flash) says what each option is
 for, how to add Hy4.1-flash's drafter, and how to get its full 1,048,576 tokens.
-NemoChonk's larger `Q4_K_M` runs over two cards, with
-[a command of its own](docs/MODEL.md#q4_k_m-over-two-cards).
+NemoChonk's larger `Q4_K_M` and `MXFP4_MOE` run over two cards, with
+[commands of their own](docs/MODEL.md#q4_k_m-over-two-cards).
 
 There is also a [container](docs/DOCKER.md) for NVIDIA hosts
 (`docker compose up --build`) and the [desktop app](docs/GUI.md)

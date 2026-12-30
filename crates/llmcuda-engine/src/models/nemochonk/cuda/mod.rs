@@ -47,6 +47,7 @@ pub mod serve;
 mod share;
 mod state;
 mod step;
+mod sums;
 mod together;
 mod verify;
 pub mod vision;

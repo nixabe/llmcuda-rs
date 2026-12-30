@@ -87,7 +87,7 @@ impl Card<'_> {
         if owed.is_none() && next.is_none() {
             return Ok(());
         }
-        if let Some(divided) = self.divided.clone() {
+        if let Some(divided) = self.divided {
             return self.turn_divided(&divided, owed, next);
         }
         let joint = self.joint()?;
@@ -126,7 +126,7 @@ impl Card<'_> {
 
     /// The last write, and the head's read.
     pub fn head_turn(&mut self, owed: Owed<'_>, head: &HeadWeights) -> Res<()> {
-        if let Some(divided) = self.divided.clone() {
+        if let Some(divided) = self.divided {
             return self.head_turn_divided(&divided, owed, head);
         }
         let joint = self.joint()?;

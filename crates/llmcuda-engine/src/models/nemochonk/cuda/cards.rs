@@ -107,7 +107,8 @@ impl NemoCards {
         let joints = match &mut cards[..] {
             [first, second] if first.model.half.is_some() => {
                 let ends = [&first.stream, &second.stream];
-                let joints = Joints::new(ends, first.pass.width(), first.model.hidden())?;
+                let of_row = (first.model.hidden(), first.model.nemo.latent as usize);
+                let joints = Joints::new(ends, first.pass.width(), of_row)?;
                 first.pass.joint = Some(joints.end(0));
                 second.pass.joint = Some(joints.end(1));
                 Some(joints)

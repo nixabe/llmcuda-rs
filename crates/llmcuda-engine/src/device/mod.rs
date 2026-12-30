@@ -32,6 +32,7 @@ pub(crate) mod cuda {
     pub(crate) const BACKEND: llmcuda_model::DeviceBackend = llmcuda_model::DeviceBackend::Cuda;
 
     pub(crate) mod beside;
+    pub(crate) mod divided;
     pub(crate) mod library;
     pub(crate) mod viewslice;
 }

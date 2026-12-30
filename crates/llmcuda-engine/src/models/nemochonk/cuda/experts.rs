@@ -75,18 +75,17 @@ impl ExpertPass {
         (e, experts): (&Experts, &LowExperts),
         x: &Input,
     ) -> Res<()> {
-        let rows = p.rows;
-        let s = experts.shape();
-        let room = self.latent.len() / s.hidden;
-        let parts = p.rows_to_send(4 * s.hidden);
-        let parts = parts.filter(|parts| parts.iter().all(|part| part.end <= room));
-        let Some([mine, others]) = parts else {
+        let (rows, s) = (p.rows, experts.shape());
+        let (Some(joint), Some(divided)) = (p.joint, p.divided) else {
             return self.pick_some(p, (e, experts), x);
         };
+        // Of either as many as whole sixteens of bytes need, which may be one
+        // more than there are.
+        let [mine, others] =
+            [divided.own(), divided.other()].map(|rows| rows.start..rows.end.next_multiple_of(2));
         (p.from, p.rows) = (mine.start, mine.len());
         self.pick_some(p, (e, experts), x)?;
         (p.from, p.rows) = (0, rows);
-        let joint = p.joint.ok_or_else(|| err("rows of no other card"))?;
         let (mut latent, mut ids, mut weights) =
             (p.get(&self.latent), p.get(&self.ids), p.get(&self.weights));
         let (n, k, comm) = (s.hidden, s.top_k, &joint.comm);
@@ -186,12 +185,18 @@ impl ExpertPass {
     }
 
     /// The routed experts' part of a block's output, `[rows][hidden]`, from
-    /// the sums [`Self::run`] left.
+    /// the sums [`Self::run`] left. Of a pass whose rows two cards divide a
+    /// card has its own.
     pub(super) fn widen(&mut self, p: &mut Products<'_>, e: &Experts, out: &Part<f32>) -> Res<()> {
+        if let Some(divided) = &p.divided {
+            let own = divided.own();
+            (p.from, p.rows) = (own.start, own.len());
+        }
         let (stream, model, rows) = (p.stream, p.model, p.rows);
-        let (sum, n, eps) = (p.get(&self.sum), e.widen.k, model.nemo.rms_eps());
+        let (n, eps) = (e.widen.k, model.nemo.rms_eps());
         if !is_narrow(rows) {
-            let mut half = p.get(&self.normed.half);
+            let sum = p.get(&self.sum.past(p.from * n));
+            let mut half = p.get(&self.normed.half.past(p.from * n));
             let (k, half) = (&model.muse_kernels, Some(&mut *half));
             k.norm(stream, &sum, &e.norm, half, None, rows, n, eps)?;
         }

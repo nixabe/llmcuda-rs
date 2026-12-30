@@ -10,6 +10,7 @@ use llmcuda_cuda::kernels::nemo::{Between, GEMV_MAX_ROWS};
 use llmcuda_cuda::{Comm, CommConfig, CommPath};
 
 use super::{Res, err};
+use crate::device::cuda::divided::Divided;
 use crate::device::cuda::library;
 
 /// Both ends of it.
@@ -19,21 +20,45 @@ pub(in crate::models::nemochonk) struct Joints {
     /// For narrow ones, whose parts are left and taken by the kernels that
     /// read the sums.
     swaps: Rc<Swaps>,
+    sizes: Sizes,
+}
+
+/// What the messages are for.
+#[derive(Clone, Copy)]
+struct Sizes {
+    /// Rows of the widest pass.
+    width: usize,
+    hidden: usize,
+    /// What the routed experts read of a row.
+    latent: usize,
 }
 
 /// One end, which a card's passes have.
 pub(super) struct Joint {
     pub(super) comm: Comm,
     swaps: Rc<Swaps>,
+    sizes: Sizes,
+    /// Whether the rows of a long pass are divided ([`Self::divided`]).
+    pub(super) divides: bool,
 }
 
 impl Joints {
-    /// For passes of up to `width` rows of `hidden`.
-    pub(super) fn new(ends: [&Arc<CudaStream>; 2], width: usize, hidden: usize) -> Res<Self> {
+    /// For passes of up to `width` rows of `hidden`, whose routed experts
+    /// read `latent` of each.
+    pub(super) fn new(
+        ends: [&Arc<CudaStream>; 2],
+        width: usize,
+        (hidden, latent): (usize, usize),
+    ) -> Res<Self> {
         let words = GEMV_MAX_ROWS * hidden;
         Ok(Self {
             pair: Pair::new(ends, &Self::config(width, hidden)).map_err(err)?,
             swaps: Rc::new(Swaps::new(ends, words, CommPath::Auto).map_err(err)?),
+            sizes: Sizes {
+                width,
+                hidden,
+                latent,
+            },
         })
     }
 
@@ -51,6 +76,8 @@ impl Joints {
         Joint {
             comm: self.pair.end(card).clone(),
             swaps: Rc::clone(&self.swaps),
+            sizes: self.sizes,
+            divides: true,
         }
     }
 
@@ -77,6 +104,28 @@ impl Joints {
 }
 
 impl Joint {
+    /// Which of a pass's `rows` are this card's, of one long enough for the
+    /// two to divide them: whose streams it has, and which it routes and
+    /// attends with.
+    pub(super) fn divided(&self, rows: usize) -> Option<Divided> {
+        /// Fewer are done before what they save is.
+        const FEW: usize = 256;
+        let Sizes {
+            width,
+            hidden,
+            latent,
+        } = self.sizes;
+        // The picks go in whole sixteens of bytes, which may be a row more
+        // than there are.
+        if !self.divides || rows <= FEW || rows.next_multiple_of(2) > width {
+            return None;
+        }
+        let cut = rows.div_ceil(2).next_multiple_of(8);
+        let latents = cut * latent * size_of::<f32>() <= self.comm.run_room() * size_of::<u16>();
+        let divided = Divided::new(&self.comm, rows, cut, hidden);
+        divided.filter(|_| latents)
+    }
+
     /// The next sum of a narrow pass, of `words` words: this card's part to
     /// leave, and the other's to add. Both cards ask in the same order.
     pub(super) fn between(&self, words: usize) -> Between {

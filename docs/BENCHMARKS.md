@@ -4151,8 +4151,28 @@ a layer split as well:
   other, what the experts read of a row and which ten they are: 3 MiB each way,
   0.76 → 0.51 ms a layer.
 
-The rest is the split's: half of the heads take the scan as long as all, and
-the streams' step (30 ms a pass) is work that both cards do whole.
+**A wide pass's rows are divided too.** What is of one row at a time has no
+heads or inner widths to divide: the streams' step, 30 ms of a pass of 2,048
+rows, and the experts' way back from the latent space. Both cards did it
+whole. Now each has the streams of half the rows, as `hy_v4_flash`'s cards do
+([below](#hy_v4_flash-both-cards-of-a-tensor-split-had-every-rows-streams);
+the two share `device/divided.rs`): it adds up the outputs of its own rows
+alone and sends the other what the next products read of them, as many bytes
+each way as before. `bench_nemo_mtp`, `MXFP4_MOE`, 16,384 tokens in passes of
+2,048, one load, tok/s:
+
+| both all | each half | |
+| ---: | ---: | ---: |
+| 6,017, 6,041, 6,094 | 6,439, 6,519, 6,550 | **+7.4%** |
+
+A layer without experts keeps its bits; one with them does not, for the
+library adds a product of 1,024 rows up in another order than one of 2,048:
+within 3e-4 of the largest value of a stream, one layer on made-up streams
+(`a_pass_whose_rows_are_divided_is_the_same_pass`). Against llama.cpp's
+captures the long prompt is where it was, at 2.0040 and 2.0044 nats for its
+2.0023.
+
+The rest is the split's: half of the heads take the scan as long as all.
 
 ## `moe_low`: a low-bit expert is its unpacking, so unpack into the operand
 

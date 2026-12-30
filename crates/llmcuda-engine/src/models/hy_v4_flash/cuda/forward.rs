@@ -8,7 +8,7 @@
 //! bits on each, so the streams, and with them the cache rows, the routing
 //! and the indexer's picks, are the same on each. Two cards divide the
 //! streams of a wide pass by its rows and exchange the blocks' inputs too
-//! ([`Divided`]).
+//! ([`in_halves`]).
 
 use std::sync::Arc;
 
@@ -25,7 +25,7 @@ use llmcuda_model::{Hy4Config, Hy4VisionConfig, ModelConfig};
 use smallvec::SmallVec;
 
 use super::dfly::{Drafter, Job, Target};
-use super::divided::Divided;
+use super::divided::in_halves;
 use super::engram::Hashing;
 use super::found::Found;
 use super::host::{Input, Placed};
@@ -224,7 +224,9 @@ impl Part {
             && !up.x.always_full
             && rows >= library::RUNS_FROM
             && up.products.by_runs().is_some();
-        let divided = divided.then(|| Divided::new(&rank.comm, rows)).flatten();
+        let divided = divided
+            .then(|| in_halves(&rank.comm, rows, hidden))
+            .flatten();
         let mut card = Card {
             rank,
             hy: &self.hy,

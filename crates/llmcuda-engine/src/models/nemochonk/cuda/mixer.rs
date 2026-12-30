@@ -305,7 +305,8 @@ impl MixerPass {
         }
         p.run(&w.out, &self.out, u)?;
         (p.from, p.rows) = (0, rows);
-        match p.joint.filter(|_| mine.len() < rows) {
+        // Where the cards divide the pass's streams too, that is all they need.
+        match p.joint.filter(|_| mine.len() < rows && p.divided.is_none()) {
             Some(joint) => {
                 // As many rows of each card's; the second may have one fewer.
                 let each = rows.div_ceil(2) * model.hidden();

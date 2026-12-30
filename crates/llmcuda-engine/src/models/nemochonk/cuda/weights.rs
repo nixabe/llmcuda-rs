@@ -5,9 +5,9 @@ use core::ops::Range;
 use std::sync::Arc;
 
 use cudarc::driver::{CudaSlice, CudaStream};
-use llmcuda_backend::{Backend, Collective, Element};
+use llmcuda_backend::{Backend, Element};
 use llmcuda_cuda::Cuda;
-use llmcuda_cuda::comm::{RUNS_AHEAD, WireIn, WireOut};
+use llmcuda_cuda::comm::{WireIn, WireOut};
 use llmcuda_cuda::kernels::hgemm::{HalfWeight, LowBit};
 use llmcuda_cuda::kernels::muse::{Act22, MuseWeight};
 use llmcuda_cuda::kernels::nemo::{
@@ -22,6 +22,7 @@ use super::model::NemoModel;
 use super::plan::Kept;
 use super::scratch::{Layout, Part, Scratch};
 use super::{Res, err};
+use crate::device::cuda::divided::Divided;
 use crate::device::cuda::library::{self, LibraryGemm};
 
 /// A matrix's elements on the device.
@@ -45,13 +46,13 @@ pub(super) enum Format {
 /// The elements of a matrix of a block format, as the kernels that contract
 /// with it alone take them.
 #[derive(Clone, Copy)]
-enum Blocks<'a> {
+pub(super) enum Blocks<'a> {
     Nemo(NemoWeight<'a>),
     Muse(MuseWeight<'a>),
 }
 
 impl Format {
-    fn blocks<'a>(&'a self, model: &'a NemoModel) -> Option<Blocks<'a>> {
+    pub(super) fn blocks<'a>(&'a self, model: &'a NemoModel) -> Option<Blocks<'a>> {
         Some(match self {
             Self::LowBit(format, bytes) => Blocks::Nemo(NemoWeight::LowBit {
                 format: *format,
@@ -193,6 +194,8 @@ pub(super) struct Products<'a> {
     pub(super) shared: Option<WireIn>,
     /// The other card, where two have half of every layer each.
     pub(super) joint: Option<&'a Joint>,
+    /// How the two divide the rows of a long pass.
+    pub(super) divided: Option<Divided>,
     /// Of a wide pass's rows the first to contract with, of which there are
     /// `rows` then.
     pub(super) from: usize,
@@ -218,7 +221,7 @@ pub(super) fn narrow(
 }
 
 /// Rows `some` of a matrix of `n` by `k` in binary16, for the library.
-fn to_half(
+pub(super) fn to_half(
     stream: &Arc<CudaStream>,
     model: &NemoModel,
     blocks: Blocks<'_>,
@@ -262,6 +265,7 @@ impl<'a> Products<'a> {
             rows,
             shared: None,
             joint: None,
+            divided: None,
             from: 0,
         }
     }
@@ -299,112 +303,6 @@ impl Products<'_> {
             }
             self.wide(w, &half, &mut out)
         }
-    }
-
-    /// [`Self::run`] for the last product of a block, with [`Self::sum`]. A
-    /// long pass is summed on the way, a run of rows at a time: one goes to
-    /// the other card while the next is computed.
-    pub(super) fn run_to_sum(&mut self, w: &Matrix, x: &Input, out: &Part<f32>) -> Res<()> {
-        if !self.sum_by_runs(w, x, out)? {
-            self.run(w, x, out)?;
-            self.sum(out, w.rows)?;
-        }
-        Ok(())
-    }
-
-    /// Whether the pass and the matrix are for it, and it is done.
-    ///
-    /// No more runs than may be sent ahead: this card takes the first when
-    /// the last is sent, and is given nothing more before the other has sent
-    /// its own.
-    fn sum_by_runs(&mut self, w: &Matrix, x: &Input, out: &Part<f32>) -> Res<bool> {
-        let rows = self.rows;
-        let runs: SmallVec<[Range<usize>; 8]> = library::runs_of(rows).collect();
-        let few = rows >= library::RUNS_FROM && runs.len() <= RUNS_AHEAD as usize;
-        let Some(joint) = self.joint.filter(|_| few) else {
-            return Ok(false);
-        };
-        let shape = by_library((w.rows, w.k)).filter(|&(.., parts)| parts == 1);
-        let (model, stream, n) = (self.model, self.stream, w.rows);
-        let (Some(library), Some(blocks), Some(_)) =
-            (&mut *self.library, w.format.blocks(model), shape)
-        else {
-            return Ok(false);
-        };
-        let get = |part| self.scratch.get(stream, part);
-        let (half, mut parts) = (get(&x.half), get(&self.parts.summed));
-        let mut out = self.scratch.get(stream, out);
-        let comm = &joint.comm;
-        library
-            .project_runs(
-                stream,
-                |some, to| to_half(stream, model, blocks, some, to, (n, w.k)),
-                &half,
-                &mut parts,
-                runs.iter().cloned(),
-                (n, w.k),
-                |parts, some| {
-                    let done = comm.send_run(parts, some.start * n, some.len() * n);
-                    done.map_err(|e| e.to_string())
-                },
-            )
-            .map_err(err)?;
-        for some in runs {
-            let at = some.start * n;
-            comm.take_run(&parts, at, &mut out, at, some.len() * n)
-                .map_err(err)?;
-        }
-        Ok(true)
-    }
-
-    /// Add to a wide pass's rows `out` `[rows][n]` what the other card has
-    /// made of its half of the layer, if there is one: both have the sum
-    /// then, to the bit. A narrow pass's are added up by what reads them.
-    pub(super) fn sum(&self, out: &Part<f32>, n: usize) -> Res<()> {
-        match self.joint.filter(|_| !is_narrow(self.rows)) {
-            // The products come of binary16 activations and weights.
-            Some(joint) => {
-                let (mut out, len) = (self.get(out), self.rows * n);
-                joint.comm.all_reduce_sum_half(&mut out, 0, len)
-            }
-            None => Ok(()),
-        }
-        .map_err(err)
-    }
-
-    /// The rows of a wide pass that are this card's to attend with, where
-    /// another has the caches too: half of them, the second card's the
-    /// second. Of a few rows both do all.
-    pub(super) fn own_rows(&self) -> Range<usize> {
-        const FEW: usize = 64;
-        let half = self.rows.div_ceil(2);
-        match self.joint {
-            Some(joint) if self.rows > FEW => match joint.comm.rank() {
-                0 => 0..half,
-                _ => half..self.rows,
-            },
-            _ => 0..self.rows,
-        }
-    }
-
-    /// The rows of a wide pass that are this card's to do for both, and those
-    /// it has from the other, where another works on the pass and as many
-    /// rows of `bytes` each can be sent at once. Of either as many as whole
-    /// sixteens of bytes need, which may be one more than there are.
-    pub(super) fn rows_to_send(&self, bytes: usize) -> Option<[Range<usize>; 2]> {
-        const FEW: usize = 256;
-        let rows = self.rows;
-        let joint = self.joint.filter(|_| rows > FEW)?;
-        let half = rows.div_ceil(2).next_multiple_of(8);
-        let parts = [0..half, half..rows.next_multiple_of(2)];
-        let room = size_of::<u16>() * joint.comm.run_room();
-        (half * bytes <= room).then(|| {
-            let [first, second] = parts;
-            match joint.comm.rank() {
-                0 => [first, second],
-                _ => [second, first],
-            }
-        })
     }
 
     /// [`Self::run`] for every matrix that reads `x`, at most

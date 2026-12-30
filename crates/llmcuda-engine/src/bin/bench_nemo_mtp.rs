@@ -26,6 +26,9 @@
 //! * `LLMCUDA_BENCH_DEPTHS`: prompt lengths, by commas. In place of the texts'
 //!   timing it reads the first prompt over and over up to each length, and
 //!   tells how fast, and what passes and drafts take there.
+//! * `LLMCUDA_BENCH_DIVIDED`: for each of those lengths, over and over, `1`
+//!   or `0`: whether two cards of a tensor split divide the prompt's rows as
+//!   they do (`1`, the default), or both do what knows no halves whole.
 //! * `LLMCUDA_BENCH_TRACE` is a file to write in place of all timing: a line
 //!   a token of each plain text, with the text's name, how many of the three
 //!   tokens drafted there are the text's, and the confidence of each. The
@@ -175,7 +178,11 @@ fn run(prompts: &[String]) -> Result<()> {
         return rig.profile(&texts[0].1, rows);
     }
     if !depths.is_empty() {
-        for depth in depths {
+        let divided = std::env::var("LLMCUDA_BENCH_DIVIDED").unwrap_or("1".to_owned());
+        let divided = divided.split(',').map(|on| on != "0").cycle();
+        for (depth, divided) in depths.into_iter().zip(divided) {
+            rig.cards.divide_rows(divided);
+            info!("a prompt's rows divided between two cards: {divided}");
             let prompt = texts[0].1.iter().copied().cycle();
             rig.prices(&prompt.take(depth).collect::<Vec<_>>())?;
         }

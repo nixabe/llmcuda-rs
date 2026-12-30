@@ -61,13 +61,17 @@ impl Mixer {
     /// Whether something reads the mixer's input in fp32: a matrix, or the
     /// norm before the indexer's queries.
     pub(super) fn reads_fp32(&self) -> bool {
-        match self {
-            Self::Recurrent(w) => {
-                let all = [&w.q, &w.k, &w.v, &w.gate, &w.alpha, &w.beta];
-                all.iter().any(|m| m.in_fp32())
-            }
-            Self::Attention(_) => true,
-        }
+        matches!(self, Self::Attention(_)) || self.reads_all_fp32()
+    }
+
+    /// Whether a card that has half of the layer reads every row of a wide
+    /// pass in fp32, and not its own alone.
+    pub(super) fn reads_all_fp32(&self) -> bool {
+        let of_all = match self {
+            Self::Recurrent(w) => &[&w.q, &w.k, &w.v, &w.gate, &w.alpha, &w.beta][..],
+            Self::Attention(w) => &[&w.k, &w.v, &w.index_k],
+        };
+        of_all.iter().any(|m| m.in_fp32())
     }
 }
 
@@ -134,6 +138,9 @@ pub struct NemoModel {
     pub(super) layers: Vec<Layer>,
     /// With the last of them.
     pub(super) head: Option<Head>,
+    /// What the head reads, on a card that has half of the layers and not the
+    /// head: of a wide pass each has the streams of some rows.
+    pub(super) last: Option<Read>,
     /// Which half of every layer is here, of two cards that divide them.
     pub(super) half: Option<usize>,
 }

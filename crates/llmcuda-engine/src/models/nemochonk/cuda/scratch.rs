@@ -30,11 +30,6 @@ pub(super) struct Part<T> {
 }
 
 impl<T> Part<T> {
-    /// Elements of it.
-    pub(super) fn len(&self) -> usize {
-        self.len
-    }
-
     /// It from its element `n` on.
     pub(super) fn past(&self, n: usize) -> Self {
         debug_assert!(n <= self.len);

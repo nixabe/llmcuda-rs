@@ -1,6 +1,7 @@
 //! From one block of a layer to the next: its output into the residual
 //! streams, and what is read of them.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use cudarc::driver::{CudaSlice, CudaStream};
@@ -11,9 +12,11 @@ use llmcuda_cuda::kernels::nemo::{Between, StreamRead, StreamWrite};
 use super::layer::{Reads, Then};
 use super::model::{NemoModel, Read};
 use super::pass::NemoPass;
+use super::scratch::Part;
 use super::share::Aid;
 use super::weights::{Input, is_narrow};
 use super::{Res, err};
+use crate::device::cuda::divided::Divided;
 
 /// A block's output, on its way into the streams.
 #[derive(Clone, Copy)]
@@ -59,6 +62,9 @@ impl NemoPass {
         aid: Option<&mut Aid<'_>>,
     ) -> Res<()> {
         let Some(aid) = aid else {
+            if let Some(divided) = self.divided(rows) {
+                return self.step_divided(stream, model, divided, wrote, then);
+            }
             return self.exchange(stream, model, wrote, then.reads(), rows, None);
         };
         let (there, here) = aid.reads(&then);
@@ -74,6 +80,95 @@ impl NemoPass {
             Some(sent) => aid.begin(&then, sent.take),
             None => Ok(()),
         }
+    }
+
+    /// How this card and another divide the streams of a pass of `rows`, if
+    /// they do.
+    pub(super) fn divided(&self, rows: usize) -> Option<Divided> {
+        self.joint.as_ref().and_then(|joint| joint.divided(rows))
+    }
+
+    /// [`Self::step`] of a pass whose streams two cards divide: of this
+    /// card's rows. What the next block reads of them goes to the other, and
+    /// that one's come here, for the products of either are with every row.
+    fn step_divided(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        model: &NemoModel,
+        divided: Divided,
+        wrote: Option<Wrote<'_>>,
+        then: Then<'_>,
+    ) -> Res<()> {
+        let n = model.hidden();
+        let joint = self.joint.as_ref().ok_or_else(|| err("no other card"))?;
+        let (comm, room) = (&joint.comm, joint.comm.run_room() / n);
+        let (mut half, mut full) = (
+            self.scratch.get(stream, &self.x.half),
+            self.scratch.get(stream, &self.x.full),
+        );
+        // The head's input is read in fp32 alone.
+        let halves = matches!(then, Then::Layer(_) | Then::Block(_));
+        for some in Divided::pieces(&divided.own(), room) {
+            self.step_some(stream, model, wrote, then.reads(), some.clone())?;
+            if halves {
+                comm.send_run(&half, some.start * n, some.len() * n)?;
+            }
+        }
+        if halves {
+            for some in Divided::pieces(&divided.other(), room) {
+                comm.take_rows(&mut half, some.start * n, some.len() * n)?;
+            }
+        }
+        if !then.reads_all_fp32() {
+            return Ok(());
+        }
+        // Twice as long, so in twice as many pieces: as many of either card's.
+        let each = |of: Range<usize>| {
+            let len = of.len().div_ceil(4);
+            let at = move |i| of.end.min(of.start + i * len);
+            (0..4).map(move |i| at(i)..at(i + 1))
+        };
+        for some in each(divided.own()) {
+            comm.send_rows(&full, some.start * n, some.len() * n)?;
+        }
+        for some in each(divided.other()) {
+            comm.take_rows(&mut full, some.start * n, some.len() * n)?;
+        }
+        Ok(())
+    }
+
+    /// The step of rows `some` of a wide pass.
+    fn step_some(
+        &self,
+        stream: &Arc<CudaStream>,
+        model: &NemoModel,
+        wrote: Option<Wrote<'_>>,
+        [first, second]: Reads<'_>,
+        some: Range<usize>,
+    ) -> Res<()> {
+        let n = model.hidden();
+        let rows = |part: &Part<f32>, each: usize| {
+            let part = part.past(some.start * each);
+            self.scratch.get(stream, &part)
+        };
+        let (mut h, out, out2) = (
+            rows(&self.parts.h, 3 * n),
+            rows(&self.parts.out, n),
+            rows(&self.parts.out2, n),
+        );
+        let floats = |x: &Input| {
+            let half = x.half.past(some.start * n);
+            (self.scratch.get(stream, &half), rows(&x.full, n))
+        };
+        let (mut x, mut routed) = (floats(&self.x), floats(&self.routed));
+        let reads = [
+            first.map(|r| read_wide(r, &mut x.0, &mut x.1)),
+            second.map(|r| read_wide(r, &mut routed.0, &mut routed.1)),
+        ];
+        let write = wrote.map(|w| (w.write, &*out, w.experts.then_some(&*out2)));
+        let (eps, k) = (model.nemo.rms_eps(), &model.nemo_kernels);
+        k.step(stream, &mut h, write, reads, some.len(), n, eps)
+            .map_err(err)
     }
 
     /// [`Self::step`], with what is read next.
@@ -134,6 +229,21 @@ impl NemoPass {
         // pass's rows.
         unsafe { k.step_between(stream, &mut h, write, reads, rows, n, eps, wired.between) }
             .map_err(err)
+    }
+}
+
+/// What a wide pass reads: in fp32 too only where it is asked for.
+fn read_wide<'a>(
+    (read, fp32): (&'a Read, bool),
+    half: &'a mut CudaSlice<u16>,
+    full: &'a mut CudaSlice<f32>,
+) -> StreamRead<'a> {
+    StreamRead {
+        weight: read.weight,
+        norm: &read.norm,
+        out16: Some(half),
+        out32: fp32.then_some(full),
+        planes: None,
     }
 }
 

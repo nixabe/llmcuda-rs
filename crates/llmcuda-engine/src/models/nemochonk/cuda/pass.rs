@@ -335,7 +335,7 @@ impl NemoPass {
         let (fp32, library) = (&mut self.fp32, &mut self.library);
         let mut p = Products::new(stream, model, scratch, fp32, library, parts, rows);
         p.shared = shared;
-        p.joint = self.joint.as_ref();
+        p.join(self.joint.as_ref());
         match shared {
             Some(_) => p.run_all(&self.last, &[(&head.output, &self.parts.logits)]),
             None => p.run(&head.output, &self.last, &self.parts.logits),

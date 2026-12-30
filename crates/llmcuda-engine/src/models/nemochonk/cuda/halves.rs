@@ -5,10 +5,15 @@
 //! streams, the router, the norms and all that attention keeps are on both.
 //! So what a card makes of its half is a part of a sum, which the two add up
 //! three times a layer: the mixer's output, the routed experts' and the
-//! MLP's. Both hold the same bits then, and need no more of each other.
+//! MLP's.
 //!
-//! Of an attention layer, whose caches both have, a wide pass's rows are
-//! divided; a narrow pass's each does whole, for its products are small. The
+//! The rows of a long pass are divided as well ([`Divided`]): a card has the
+//! streams of its own, for which it adds up those sums, routes and attends,
+//! and has from the other what the next products read of the rest. In a
+//! shorter one both have every sum, to the bit, and need no more of each
+//! other. Of an attention layer, whose caches both have, a wide pass's rows
+//! are divided; a narrow pass's each does whole, for its products are small.
+//! The
 //! head and the MTP block are on the second card, with the rest of their rows
 //! on the first where narrow passes are shared ([`super::share`]).
 
@@ -73,6 +78,17 @@ impl NemoCards {
         Self::new(cards.collect::<Res<_>>()?)
     }
 
+    /// Whether two cards that have half of every layer each divide the rows of
+    /// a long pass between them too, as they do unless told not to: for what
+    /// compares the two.
+    pub fn divide_rows(&mut self, divide: bool) {
+        for card in &mut self.cards {
+            if let Some(joint) = &mut card.pass.joint {
+                joint.divides = divide;
+            }
+        }
+    }
+
     /// A pass over the two cards.
     pub(super) fn advance_halves(
         &mut self,
@@ -124,7 +140,8 @@ impl NemoCards {
         Ok(())
     }
 
-    /// [`Self::layer_from`]. Both cards have to end with the same streams.
+    /// [`Self::layer_from`]. Both cards have to end with the same streams, or
+    /// each with its own rows'.
     pub(super) fn halves_from(
         &mut self,
         sequence: &mut NemoSequence,
@@ -155,6 +172,13 @@ impl NemoCards {
             Ok(after)
         });
         let mut after = after.collect::<Res<Vec<_>>>()?;
+        if let Some(divided) = halves[0].pass.divided(rows) {
+            let own = divided.own().len() * (streams.len() / rows);
+            let rest = after.pop().ok_or_else(|| err("no second card"))?;
+            let mut all = after.pop().ok_or_else(|| err("no first card"))?;
+            all[own..].copy_from_slice(&rest[own..]);
+            return Ok(all);
+        }
         match after.pop() {
             Some(second) if after.iter().all(|first| *first == second) => Ok(second),
             _ => Err(err(format!("after layer {l} the cards' streams differ"))),
@@ -165,7 +189,8 @@ impl NemoCards {
     /// its own.
     pub(super) fn halves_selected(&self, rows: usize) -> Res<Vec<i32>> {
         let mut all = Vec::new();
-        let first = rows.div_ceil(2);
+        let divided = self.first().pass.divided(rows);
+        let first = divided.map_or(rows.div_ceil(2), |divided| divided.own().len());
         for (card, own) in self.cards.iter().zip([first, rows - first]) {
             let selected = card.pass.selected();
             let from = all.len();

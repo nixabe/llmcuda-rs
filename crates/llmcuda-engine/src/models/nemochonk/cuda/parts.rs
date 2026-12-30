@@ -176,6 +176,10 @@ impl NemoModel {
             }),
             false => None,
         };
+        let last = match (&head, half) {
+            (None, Some(_)) => Some(loader.read("hc_head_read.weight", "output_norm.weight", n)?),
+            _ => None,
+        };
         let first = layers.start;
         let layers = layers
             .map(|l| {
@@ -207,6 +211,7 @@ impl NemoModel {
             first,
             layers,
             head,
+            last,
             half,
         })
     }

@@ -120,6 +120,18 @@ impl<'a> Then<'a> {
             Self::Leave => [None, None],
         }
     }
+
+    /// Whether the first is wanted in fp32 of every row of a wide pass whose
+    /// streams two cards divide, and not of a card's own alone.
+    pub(super) fn reads_all_fp32(&self) -> bool {
+        match self {
+            Self::Layer(l) => l.mixer.reads_all_fp32(),
+            Self::Block(f) => f.up.in_fp32(),
+            // For whoever has the head, or an MTP block.
+            Self::Head(_) => true,
+            Self::Leave => false,
+        }
+    }
 }
 
 impl<'a> Run<'a> {
@@ -130,14 +142,16 @@ impl<'a> Run<'a> {
         l: usize,
         kept: Option<usize>,
     ) -> Self {
+        let wide = !is_narrow(shares.iter().map(|share| share.rows).sum());
+        let last = model.last.as_ref().filter(|_| wide);
         Self {
             layer: &model.layers[l],
             experts: &model.experts,
             shares,
             then: match model.layers.get(l + 1) {
                 Some(next) => Then::Layer(next),
-                None => match &model.head {
-                    Some(head) => Then::Head(&head.read),
+                None => match model.head.as_ref().map(|head| &head.read).or(last) {
+                    Some(read) => Then::Head(read),
                     None => Then::Leave,
                 },
             },
@@ -239,7 +253,7 @@ impl NemoPass {
         let (scratch, parts) = (&self.scratch, &self.parts);
         let (fp32, library) = (&mut self.fp32, &mut self.library);
         let mut p = Products::new(stream, model, scratch, fp32, library, parts, rows);
-        p.joint = self.joint.as_ref();
+        p.join(self.joint.as_ref());
         match (phase, ffn) {
             (Phase::Mix, _) => {
                 p.shared = aid.and_then(|aid| aid.products());
@@ -299,7 +313,7 @@ impl NemoPass {
         let (fp32, library) = (&mut self.fp32, &mut self.library);
         let on = if narrow { &beside.stream } else { stream };
         let mut p = Products::new(on, model, scratch, fp32, library, parts, rows);
-        p.joint = self.joint.as_ref();
+        p.join(self.joint.as_ref());
         if !narrow {
             return self.experts.widen(&mut p, e, &self.parts.out2);
         }
@@ -320,7 +334,7 @@ impl NemoPass {
         let (scratch, parts) = (&self.scratch, &self.parts);
         let (fp32, library) = (&mut self.fp32, &mut self.library);
         let mut p = Products::new(stream, model, scratch, fp32, library, parts, rows);
-        p.joint = self.joint.as_ref();
+        p.join(self.joint.as_ref());
         let mut aid = aid.filter(|aid| aid.has_rest());
         let up = &self.parts.up;
         match &mut aid {

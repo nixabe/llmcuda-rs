@@ -236,6 +236,63 @@ fn halves_of_the_layers_are_one_model_whoever_makes_the_head() {
     }
 }
 
+/// Two cards that divide a long pass's rows too do the same with them: a
+/// layer of each kind over the same streams, and the logits of a prompt and of
+/// the rows after it, which read what its passes left in the states.
+///
+/// What a card then contracts for its own rows alone, the experts' way back
+/// from the latent space, the library sums in another order, so the bits are
+/// not the same.
+#[test]
+fn a_pass_whose_rows_are_divided_is_the_same_pass() {
+    const WIDE: usize = 2048;
+    let Some((file, streams)) = there() else {
+        return;
+    };
+    let cards = NemoCards::load_halves(&streams, &file, WIDE, CAPACITY, true);
+    let mut cards = cards.expect("the halves load");
+    let hidden = cards.config().hidden_size as usize;
+    let noise = |i: usize| ((i * 7919 + i / 977) % 2003) as f32 / 1001.0 - 1.0;
+    for rows in [2048, 1100, 1025, 777, 301] {
+        let input: Vec<f32> = (0..3 * rows * hidden).map(noise).collect();
+        // A dense block, routed experts behind either mixer, a mixer alone.
+        for l in 0..LAYERS {
+            let mut after = |divide: bool| {
+                cards.divide_rows(divide);
+                let made = cards.sequence(CAPACITY, KvCacheType::F16, false);
+                (cards.layer_from(&mut made.unwrap(), l, &input, 5, None)).unwrap()
+            };
+            let (want, got) = (after(false), after(true));
+            let most = want.iter().fold(0f32, |most, v| most.max(v.abs()));
+            let off = want.iter().zip(&got).map(|(a, b)| (a - b).abs());
+            let off = off.fold(0.0, f32::max) / most;
+            let near = cosine(&want, &got);
+            println!("{rows} rows, layer {l}: {off:.2e} of the largest, cosine {near:.8}");
+            assert!(off < 1e-3 && near > 0.999_999, "layer {l} of {rows} rows");
+        }
+    }
+    let prompt = tokens(1, PROMPT);
+    let mut ends = |divide: bool| {
+        cards.divide_rows(divide);
+        let mut sequence = (cards.sequence(CAPACITY, KvCacheType::F16, false)).unwrap();
+        let mut ends = Vec::new();
+        let (long, short) = prompt.split_at(PROMPT - 3);
+        for piece in long.chunks(WIDE).chain(short.chunks(1)) {
+            cards.run(&mut sequence, piece, 1, None).unwrap();
+            let mut logits = vec![0.0; cards.vocab()];
+            cards.logits(0, &mut logits).unwrap();
+            ends.push(logits);
+        }
+        ends
+    };
+    let (want, got) = (ends(false), ends(true));
+    for (row, (want, got)) in want.iter().zip(&got).enumerate() {
+        let near = cosine(want, got);
+        println!("logits {row}: cosine {near:.7}");
+        assert!(near > 0.995, "logits {row} at {near}");
+    }
+}
+
 #[test]
 fn where_the_layers_are_divided_changes_no_bit() {
     let Some((file, streams)) = there() else {

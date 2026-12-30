@@ -98,6 +98,38 @@ __device__ __forceinline__ void ml_rec(
     }
 }
 
+// Half `i` of a record without a codebook, a sub-block: its codes to
+// `w.c[0..4]`, and Q6_K's high bits to `w.h.x` and `w.h.y`. What is of both
+// halves comes with the first: the scales and the row's header, which of
+// MXFP4 are the two bytes in `scales`.
+template<int F>
+__device__ __forceinline__ void ml_half_rec(
+    const unsigned char* __restrict__ tile, int sb, int q, int row, int i, MlRec& w
+) {
+    static_assert(!ml_coded(F), "indices of a codebook cross the middle");
+    constexpr int PLANE = 4 * ML_TILE, PAST = 2 * PLANE * 16;
+    const unsigned char* x = tile + sb * (ML_TILE * ml_superblock(F));
+    const int at = q * ML_TILE + row;
+    const uint4 v = kq_ldg16(x + (i * PLANE + at) * 16);
+    w.c[0] = v.x; w.c[1] = v.y; w.c[2] = v.z; w.c[3] = v.w;
+    if constexpr (F == ML_Q6K) {
+        const uint2 h = kq_ldg8_a8(x + PAST + at * 16 + i * 8);
+        w.h = make_uint4(h.x, h.y, 0, 0);
+    }
+    if (i > 0) return;
+    if constexpr (F == ML_Q4K) {
+        w.h = kq_ldg16(x + PAST + row * 16);
+    } else if constexpr (F == ML_MXFP4) {
+        w.scales = kq_ldg2((const unsigned short*)(x + PAST + row * 8 + 2 * q));
+    } else if constexpr (F == ML_IQ4XS) {
+        const uint2 h = kq_ldg8_a8(x + PAST + row * 8);
+        w.h = make_uint4(h.x, h.y, 0, 0);
+    } else {
+        w.scales = *(const unsigned*)(x + PAST + PLANE * 16 + at * 4);
+        w.half = kq_ldg2((const unsigned short*)(x + PAST + PLANE * 20 + row * 2));
+    }
+}
+
 // What of a record is not as it was loaded. Apart from the loading, because
 // a record is loaded a step before its use and the first instruction to read
 // it waits for it.
@@ -202,10 +234,33 @@ __host__ __device__ constexpr int ml_book(int f) {
     return 4 * (f == ML_IQ2XXS ? 0 : f == ML_IQ2S ? 512 : f == ML_IQ3XXS ? 2560 : 2816);
 }
 
+// Eight codes of a format without a codebook as two words of a byte each:
+// the signed table values of IQ4_XS and MXFP4, Q4_K's codes, or Q6_K's less
+// 32 times four, signed: six bits of two's complement in the top of their
+// byte. `c` has their nibbles, and `h` the high bits of Q6_K's, whose eight
+// is the `m`-th of its sub-block.
+template<int F>
+__device__ __forceinline__ void ml_codes(unsigned c, unsigned h, int m, unsigned g[2]) {
+    #pragma unroll
+    for (int n = 0; n < 2; ++n) {
+        if constexpr (F == ML_Q6K) {
+            const int up = 6 - 2 * (2 * (m & 1) + n);
+            g[n] = ((n == 0 ? c << 2 : c >> 2) & 0x3C3C3C3Cu) | ((h << up) & 0xC0C0C0C0u);
+        } else if constexpr (F == ML_Q4K) {
+            g[n] = (c >> (4 * n)) & 0x0F0F0F0Fu;
+        } else {
+            constexpr bool MX = F == ML_MXFP4;
+            const unsigned T0 = MX ? 0x03020100u : 0xBFAD9881u, T1 = MX ? 0x0C080604u : 0xF6EADDCFu;
+            const unsigned T2 = MX ? 0xFDFEFF00u : 0x26190D01u, T3 = MX ? 0xF4F8FAFCu : 0x71594535u;
+            const unsigned x = (c >> (16 * n)) & 0xFFFFu;
+            g[n] = __byte_perm(__byte_perm(T0, T1, x & 0x7777u), __byte_perm(T2, T3, x & 0x7777u),
+                               0x3210u | ((x & 0x8888u) >> 1));
+        }
+    }
+}
+
 // Words `2 m` and `2 m + 1` of sub-block `i`, eight weights before their
-// signs, a byte each: codebook magnitudes, the signed table values of IQ4_XS
-// and MXFP4, Q4_K's codes, or Q6_K's less 32 times four, signed: six bits of
-// two's complement in the top of their byte. `book` is the format's codebook.
+// signs, a byte each: codebook magnitudes out of `book`, or as `ml_codes`.
 template<int F>
 __device__ __forceinline__ void ml_values(
     const MlRec& w, int i, int m, const unsigned char* book, unsigned g[2]
@@ -217,29 +272,9 @@ __device__ __forceinline__ void ml_values(
     } else if constexpr (ml_coded(F)) {
         g[0] = *(const unsigned*)(book + ml_code<F>(w, 8 * i + 2 * m));
         g[1] = *(const unsigned*)(book + ml_code<F>(w, 8 * i + 2 * m + 1));
-    } else if constexpr (F == ML_Q6K) {
-        const unsigned c = w.c[4 * i + m];
-        const unsigned h = i == 0 ? (m < 2 ? w.h.x : w.h.y) : (m < 2 ? w.h.z : w.h.w);
-        #pragma unroll
-        for (int n = 0; n < 2; ++n) {
-            const int up = 6 - 2 * (2 * (m & 1) + n);
-            g[n] = ((n == 0 ? c << 2 : c >> 2) & 0x3C3C3C3Cu) | ((h << up) & 0xC0C0C0C0u);
-        }
     } else {
-        const unsigned c = w.c[4 * i + m];
-        #pragma unroll
-        for (int n = 0; n < 2; ++n) {
-            if constexpr (F != ML_Q4K) {
-                constexpr bool MX = F == ML_MXFP4;
-                const unsigned T0 = MX ? 0x03020100u : 0xBFAD9881u, T1 = MX ? 0x0C080604u : 0xF6EADDCFu;
-                const unsigned T2 = MX ? 0xFDFEFF00u : 0x26190D01u, T3 = MX ? 0xF4F8FAFCu : 0x71594535u;
-                const unsigned x = (c >> (16 * n)) & 0xFFFFu;
-                g[n] = __byte_perm(__byte_perm(T0, T1, x & 0x7777u), __byte_perm(T2, T3, x & 0x7777u),
-                                   0x3210u | ((x & 0x8888u) >> 1));
-            } else {
-                g[n] = (c >> (4 * n)) & 0x0F0F0F0Fu;
-            }
-        }
+        const unsigned h = i == 0 ? (m < 2 ? w.h.x : w.h.y) : (m < 2 ? w.h.z : w.h.w);
+        ml_codes<F>(w.c[4 * i + m], h, m, g);
     }
 }
 

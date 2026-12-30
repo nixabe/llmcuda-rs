@@ -16,6 +16,12 @@
 // multiply while the other waits at its barrier. A four-bit weight costs
 // instructions instead, and does better with sixteen warps of 16 rows.
 //
+// Without a codebook a record is 32 bytes of codes and more, and two for each
+// of a thread's rows, one in use and one on its way, do not fit the registers
+// of sixteen warps. So a thread has half records of those. With the room it
+// loads activations two steps at a time: most blocks are a third full, and a
+// step of theirs is over before what it asked for is there.
+//
 // Binary16 loses a weight under 6e-5 to subnormals, and squared activations
 // can pass its top, so weights are taken times 64 and `relu(up)^2` is kept
 // over 256; the sums, which are fp32, are scaled back.
@@ -34,9 +40,15 @@
 // 256 threads over it. `wide_threads`, `source.rs`.
 __host__ __device__ constexpr int ml_sets(int fa, int fb) { return ml_coded(fa) && ml_coded(fb) ? 2 : 1; }
 
-// A block's activations for one step, in sixteen-byte pieces, a thread as
-// many as its warp has sets of rows; in two buffers it takes in turns.
-typedef uint4 MlStaged[2][256];
+// Whether a block goes through its weights by half records, and the steps
+// whose activations it loads at once.
+__host__ __device__ constexpr bool ml_by_halves(int fa, int fb) { return !ml_coded(fa) && !ml_coded(fb); }
+__host__ __device__ constexpr int ml_span(int fa, int fb) { return ml_by_halves(fa, fb) ? 2 : 1; }
+
+// A block's activations for `SPAN` steps, each 256 sixteen-byte pieces, a
+// thread as many as its warp has sets of rows; in two buffers it takes in
+// turns.
+template<int SPAN> using MlStaged = uint4[2][SPAN * 256];
 
 // The products of a warp's rows with the first `NT` eights of a dispatch
 // block's pairs. `ta[w]` and `tb[w]` are the tiles of this lane's rows
@@ -52,65 +64,78 @@ template<int FA, int FB, int KD, int NT, int SETS>
 __device__ __forceinline__ void ml_products(
     const unsigned char* const ta[SETS], const unsigned char* const tb[SETS],
     const int ra[SETS], const int rb[SETS], const char* __restrict__ act,
-    const unsigned at[8], const unsigned own[SETS], MlStaged staged, const unsigned char* book_a,
-    const unsigned char* book_b, unsigned k, float acc[SETS][8][4]
+    const unsigned at[8], const unsigned own[SETS * ml_span(FA, FB)], MlStaged<ml_span(FA, FB)>& staged,
+    const unsigned char* book_a, const unsigned char* book_b, unsigned k, float acc[SETS][8][4]
 ) {
-    constexpr bool STAGED = NT >= ML_STAGE_NT;
-    constexpr int SBS = KD / 256, LOADS = STAGED ? SETS : NT;
+    constexpr bool STAGED = NT >= ML_STAGE_NT, HALVES = ml_by_halves(FA, FB);
+    constexpr int SBS = KD / 256, SPAN = STAGED ? ml_span(FA, FB) : 1;
+    constexpr int EACH = STAGED ? SETS : NT, LOADS = EACH * SPAN;
     const int tid = threadIdx.x, lane = tid & 31, q = tid & 3;
     uint4 ahead[LOADS];
-    // Whether piece `i` of this thread's is of a pair there is.
-    auto wanted = [&](int i) { return tid + i * (256 / SETS) < NT * 32; };
+    // Whether piece `i` of this thread's is of a pair there is. It is one of
+    // 256, which the compiler learns from the remainder: a full block then
+    // has no condition on a load.
+    auto wanted = [&](int i) { return (tid + i * (256 / SETS)) % 256 < NT * 32; };
     auto load = [&](const char* step) {
         #pragma unroll
         for (int i = 0; i < LOADS; ++i)
-            if (!STAGED || wanted(i))
-                ahead[i] = kq_ldg16(step + (unsigned long long)(STAGED ? own[STAGED ? i : 0] : at[i]));
+            if (!STAGED || wanted(i % EACH))
+                ahead[i] = kq_ldg16(step + (unsigned long long)(STAGED ? own[STAGED ? i : 0] : at[STAGED ? 0 : i]));
     };
     auto hand_over = [&](int buffer) {
         #pragma unroll
-        for (int i = 0; i < SETS; ++i)
-            if (wanted(i)) staged[buffer][tid + i * (256 / SETS)] = ahead[STAGED ? i : 0];
+        for (int i = 0; i < SETS * SPAN; ++i)
+            if (wanted(i % SETS))
+                staged[buffer][i / SETS * 256 + tid + i % SETS * (256 / SETS)] = ahead[STAGED ? i : 0];
         __syncthreads();
     };
 
     MlSide a[SETS], b[SETS];
     MlRec next_a[SETS], next_b[SETS];
-    auto load_weights = [&](int sb) {
+    // The records of superblock `sb`, or half `i` of them.
+    auto load_weights = [&](int sb, int i) {
         #pragma unroll
         for (int w = 0; w < SETS; ++w) {
-            ml_rec<FA>(ta[w], sb, q, ra[w] & 31, next_a[w]);
-            ml_rec<FB>(tb[w], sb, q, rb[w] & 31, next_b[w]);
+            if constexpr (HALVES) {
+                ml_half_rec<FA>(ta[w], sb, q, ra[w] & 31, i, next_a[w]);
+                ml_half_rec<FB>(tb[w], sb, q, rb[w] & 31, i, next_b[w]);
+            } else {
+                ml_rec<FA>(ta[w], sb, q, ra[w] & 31, next_a[w]);
+                ml_rec<FB>(tb[w], sb, q, rb[w] & 31, next_b[w]);
+            }
         }
     };
-    load_weights(0);
+    load_weights(0, 0);
     load(act);
     if (STAGED) hand_over(0);
     for (int sb = 0; sb < SBS; ++sb) {
         const bool last = sb + 1 == SBS;
         #pragma unroll
-        for (int w = 0; w < SETS; ++w) {
-            ml_enter<FA>(a[w], next_a[w]);
-            ml_enter<FB>(b[w], next_b[w]);
-        }
-        if (!last) load_weights(sb + 1);
-        #pragma unroll
         for (int c = 0; c < 8; ++c) {
+            if (c % (HALVES ? 4 : 8) == 0) {
+                #pragma unroll
+                for (int w = 0; w < SETS; ++w) {
+                    ml_enter<FA>(a[w], next_a[w]);
+                    ml_enter<FB>(b[w], next_b[w]);
+                }
+                if (HALVES && c == 0) load_weights(sb, 1);
+                else if (!last) load_weights(sb + 1, 0);
+            }
             uint4 x[LOADS];
             if (!STAGED) {
                 #pragma unroll
                 for (int i = 0; i < LOADS; ++i) x[i] = ahead[i];
             }
-            if (c < 7 || !last) load(act + sb * 512 + c * 64 + 64);
+            if (c % SPAN == 0 && (c < 8 - SPAN || !last)) load(act + sb * 512 + (c + SPAN) * 64);
             unsigned ha[SETS][4], hb[SETS][4];
             #pragma unroll
             for (int w = 0; w < SETS; ++w) {
-                ml_stage<FA>(a[w], q, c, book_a, k, ha[w]);
-                ml_stage<FB>(b[w], q, c, book_b, k, hb[w]);
+                ml_stage<FA, HALVES>(a[w], q, c, book_a, k, ha[w]);
+                ml_stage<FB, HALVES>(b[w], q, c, book_b, k, hb[w]);
             }
             #pragma unroll
             for (int nt = 0; nt < NT; ++nt) {
-                const uint4 v = STAGED ? staged[c & 1][nt * 32 + lane] : x[STAGED ? 0 : nt];
+                const uint4 v = STAGED ? staged[c / SPAN & 1][c % SPAN * 256 + nt * 32 + lane] : x[STAGED ? 0 : nt];
                 #pragma unroll
                 for (int w = 0; w < SETS; ++w) {
                     kq_mma_f16(acc[w][nt], ha[w][0], hb[w][0], v.x);
@@ -119,7 +144,7 @@ __device__ __forceinline__ void ml_products(
                     kq_mma_f16(acc[w][nt], ha[w][3], hb[w][3], v.w);
                 }
             }
-            if (STAGED) hand_over(~c & 1);
+            if (STAGED && c % SPAN == SPAN - 1) hand_over(~(c / SPAN) & 1);
         }
     }
 }
@@ -133,7 +158,7 @@ __device__ __forceinline__ void ml_contract_wide(
     const unsigned char* __restrict__ wa, const unsigned char* __restrict__ wb,
     int e, const int ra[SETS], const int rb[SETS], const unsigned short* __restrict__ act,
     const int* __restrict__ slots, const unsigned char* __restrict__ cb, unsigned char* book,
-    MlStaged staged, float acc[SETS][8][4]
+    MlStaged<ml_span(FA, FB)>& staged, float acc[SETS][8][4]
 ) {
     const int tid = threadIdx.x, lane = tid & 31;
     // A block has one row of threads, which ptxas cannot know: a constant
@@ -156,9 +181,10 @@ __device__ __forceinline__ void ml_contract_wide(
         full += slots[nt * 8] >= 0;
         at[nt] = start(nt * 8 + (lane >> 2));
     }
-    unsigned own[SETS];
+    unsigned own[SETS * ml_span(FA, FB)];
     #pragma unroll
-    for (int i = 0; i < SETS; ++i) own[i] = start((tid + i * (256 / SETS)) >> 2);
+    for (int i = 0; i < SETS * ml_span(FA, FB); ++i)
+        own[i] = start((tid + i % SETS * (256 / SETS)) >> 2) + i / SETS * 64;
     const unsigned char *ta[SETS], *tb[SETS];
     #pragma unroll
     for (int w = 0; w < SETS; ++w) {
@@ -169,11 +195,15 @@ __device__ __forceinline__ void ml_contract_wide(
     }
 #define ML_PRODUCTS(NT) \
     ml_products<FA, FB, KD, NT, SETS>(ta, tb, ra, rb, (const char*)act, at, own, staged, book, book_b, k, acc)
+    // MXFP4 costs the least besides its products, so none is of an empty eight.
+    constexpr bool EVERY = FA == ML_MXFP4 && FB == ML_MXFP4;
     if (full <= 1) ML_PRODUCTS(1);
     else if (full == 2) ML_PRODUCTS(2);
     else if (full == 3) ML_PRODUCTS(3);
     else if (full <= 4) ML_PRODUCTS(4);
+    else if (EVERY && full == 5) ML_PRODUCTS(5);
     else if (full <= 6) ML_PRODUCTS(6);
+    else if (EVERY && full == 7) ML_PRODUCTS(7);
     else ML_PRODUCTS(8);
 #undef ML_PRODUCTS
 }
@@ -196,7 +226,7 @@ __device__ __forceinline__ void ml_ffn_wide_impl(
     const int* __restrict__ expert_of, const unsigned char* __restrict__ cb,
     unsigned short* __restrict__ ih
 ) {
-    __shared__ MlStaged staged;
+    __shared__ MlStaged<ml_span(FG, FU)> staged;
     __shared__ __align__(16) unsigned char book[ml_shared_book(FG, FU, false)];
     const int e = expert_of[blockIdx.y];
     if (e < 0) return;
@@ -244,7 +274,7 @@ __device__ __forceinline__ void ml_down_wide_impl(
     const int* __restrict__ expert_of, const unsigned char* __restrict__ cb,
     float* __restrict__ partial
 ) {
-    __shared__ MlStaged staged;
+    __shared__ MlStaged<ml_span(F, F)> staged;
     __shared__ __align__(16) unsigned char book[ml_shared_book(F, F, false)];
     const int e = expert_of[blockIdx.y];
     if (e < 0) return;

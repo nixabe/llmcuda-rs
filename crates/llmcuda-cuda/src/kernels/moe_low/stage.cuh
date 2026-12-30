@@ -45,7 +45,7 @@ struct MlSide {
     unsigned signs, s2, c2;
 };
 
-// The next superblock's.
+// The next superblock's, or half of one.
 template<int F>
 __device__ __forceinline__ void ml_enter(MlSide& t, MlRec w) {
     ml_settle<F>(w);
@@ -71,16 +71,42 @@ __device__ __forceinline__ unsigned ml_sign2(unsigned signs, int m, int n) {
     }
 }
 
+// `ml_stage` for MXFP4. Its magnitudes have no more bits than binary16 keeps
+// in its upper byte, and its scales are powers of two: so the table that
+// `prmt` looks a nibble up in has the scaled weights themselves, and is made
+// once a sub-block. One whose weights are all under 6e-6 is taken for zeros.
+__device__ __forceinline__ void ml_stage_mx(MlSide& t, int i, int m, unsigned b[4]) {
+    if (m == 0) {
+        // As in `ml_steps`; ML_WSCALE is 2^6.
+        const int e = (t.w.scales >> (8 * i)) & 255;
+        const unsigned up = (unsigned)(e - 121);
+        t.s2 = e < 108 ? 0u : 0x3E3C3800u + up * 0x04040400u;
+        t.c2 = e < 108 ? 0u : 0x46444240u + up * 0x04040404u;
+    }
+    const unsigned odd = t.w.c[m], even = odd << 4, x = odd & 0x77777777u;
+    const unsigned g[2] = {__byte_perm(t.s2, t.c2, x), __byte_perm(t.s2, t.c2, x >> 16)};
+    // Two bytes to the tops of two halves, and the signs of their nibbles,
+    // which are the tops of bytes in one of the words.
+    #pragma unroll
+    for (int n = 0; n < 2; ++n) {
+        const unsigned at = n == 0 ? 0x1404u : 0x3424u;
+        b[2 * n] = __byte_perm(g[n], 0, 0x2404u) | (__byte_perm(even, 0, at) & 0x80008000u);
+        b[2 * n + 1] = __byte_perm(g[n], 0, 0x3414u) | (__byte_perm(odd, 0, at) & 0x80008000u);
+    }
+}
+
 // Eight `c` of quarter `q`, times ML_WSCALE, a register a step of `mma`.
 // Every product is rounded once: a byte under 0x64 is `1024 + byte`, and
-// -1024 steps are exact.
-template<int F>
+// -1024 steps are exact. By `HALVES` `t` has the eight's sub-block alone.
+template<int F, bool HALVES>
 __device__ __forceinline__ void ml_stage(
     MlSide& t, int q, int c, const unsigned char* book, unsigned k, unsigned b[4]
 ) {
     const int i = c >> 2, m = c & 3;
+    if constexpr (HALVES && F == ML_MXFP4) return ml_stage_mx(t, i, m, b);
     unsigned g[2];
-    ml_values<F>(t.w, i, m, book, g);
+    if constexpr (HALVES) ml_codes<F>(t.w.c[m], m < 2 ? t.w.h.x : t.w.h.y, m, g);
+    else ml_values<F>(t.w, i, m, book, g);
     if constexpr (ml_coded(F)) {
         if (m == 0) t.signs = ml_signs<F>(t.w, i);
         if (m == 0 || (F == ML_IQ2S && m == 2)) {

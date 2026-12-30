@@ -1,14 +1,14 @@
 //! Times a layer of routed experts in low-bit formats (`moe_low`) at the
-//! two shapes it was written for, and a card's half of the first, against
-//! the time the card takes to stream the same weight bytes.
+//! two shapes it was written for, and a card's half of either, against the
+//! time the card takes to stream the same weight bytes.
 //!
 //! ```sh
 //! CUDA_VISIBLE_DEVICES=2 cargo run --release -p llmcuda-cuda --bin bench_moe_low
 //! ```
 //!
 //! `LLMCUDA_BENCH_TOKENS=1,3` picks widths, `LLMCUDA_BENCH_SHAPE=hy`, `hy2`
-//! (half of each expert's width, as one of two cards holds) or `nemo` a
-//! shape, `LLMCUDA_BENCH_FORMATS=IQ2_S,IQ3_XXS,IQ3_S` one layer's formats
+//! (half of each expert's width, as one of two cards holds), `nemo` or
+//! `nemo2` a shape, `LLMCUDA_BENCH_FORMATS=IQ2_S,IQ3_XXS,IQ3_S` one layer's formats
 //! (gate, up, down; the squared ReLU has no use for the first).
 //!
 //! Rows pick their experts apart from one another, so that they share few.
@@ -149,21 +149,23 @@ fn cases() -> Result<Vec<Case>, Error> {
             layer(Some(Iq4Xs), Iq4Xs, Iq4Xs),
         ],
     };
+    let nemo = |name, intermediate| Case {
+        name,
+        shape: LowShape {
+            hidden: 768,
+            intermediate,
+            output: 768,
+            num_experts: 512,
+            top_k: 10,
+        },
+        activation: LowActivation::ReluSquared,
+        layers: vec![layer(None, Iq2Xxs, Iq3S), layer(None, Iq3S, Iq3S)],
+    };
     let mut cases = vec![
         hy("hy", 1536),
         hy("hy2", 768),
-        Case {
-            name: "nemo",
-            shape: LowShape {
-                hidden: 768,
-                intermediate: 4096,
-                output: 768,
-                num_experts: 512,
-                top_k: 10,
-            },
-            activation: LowActivation::ReluSquared,
-            layers: vec![layer(None, Iq2Xxs, Iq3S), layer(None, Iq3S, Iq3S)],
-        },
+        nemo("nemo", 4096),
+        nemo("nemo2", 2048),
     ];
     if let Ok(name) = std::env::var("LLMCUDA_BENCH_SHAPE") {
         cases.retain(|c| c.name == name);

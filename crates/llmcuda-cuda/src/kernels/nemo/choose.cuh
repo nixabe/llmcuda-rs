@@ -248,6 +248,7 @@ __device__ __forceinline__ void np_choose(const Q& q, const float* __restrict__ 
         // Theirs go behind this card's own, as far as there is room.
         const int all = min(count + min(other, NP_LIST), NP_LIST);
         u32 word[NP_HELD];
+        bool whole = true;
 #pragma unroll
         for (int part = 0; part < 2; ++part) {
             const long long from = words + 1 + part * NP_LIST - count;
@@ -264,14 +265,16 @@ __device__ __forceinline__ void np_choose(const Q& q, const float* __restrict__ 
                 if (at < count) continue;
                 if (at >= all) break;
                 word[i] = (u32)got[i];
-                if ((u32)(got[i] >> 32) != take.turn &&
-                    !take_tagged(inbox + at, take.turn, take.from, take.halt, take.late,
-                                 take.patience, word + i))
-                    return;
+                if ((u32)(got[i] >> 32) != take.turn)
+                    whole = whole && take_tagged(inbox + at, take.turn, take.from, take.halt,
+                                                 take.late, take.patience, word + i);
                 if (part == 0) keys[i] = word[i];
                 else positions[i] = (int)word[i];
             }
         }
+        // All of the block or none: a choice from what only some of it has
+        // may have no end.
+        if (!__syncthreads_and(whole)) return;
         count += other;
     }
     for (;;) {

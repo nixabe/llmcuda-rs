@@ -78,12 +78,16 @@ struct NpKeys {
     __device__ __forceinline__ uint4 at(int o, int i) const { return k[o][i]; }
 };
 
-// The same out of a block's shared memory, `[place][sixteen bytes]`.
+// The same out of a block's shared memory, `[place][sixteen bytes]`, with an
+// odd place's fours of those exchanged in pairs: eight lanes load of two places
+// at a time, and would want the same half of the banks of both.
 struct NpStaged {
     const uint4* of;
+    static __device__ __forceinline__ int swapped(int at) { return at ^ ((at & 16) >> 2); }
     __device__ __forceinline__ uint4 at(int o, int i) const {
-        const int lane = threadIdx.x & 31;
-        return of[(8 * o + (lane >> 2)) * 16 + 4 * i + (lane & 3)];
+        const int lane = threadIdx.x & 31, odd = lane & 4;
+        const uint4* place = of + (8 * o + (lane >> 2)) * 16 + (lane & 3);
+        return (i & 1 ? place - odd : place + odd)[4 * i];
     }
 };
 
@@ -215,7 +219,7 @@ __device__ __forceinline__ void np_block_walk(const NpQueries<S>& q, const unsig
         ahead = ((const uint4*)(keys + at * NI_DIM))[tid & 15];
     };
     auto hand_over = [&](int buffer) {
-        staged[buffer][tid] = ahead;
+        staged[buffer][NpStaged::swapped(tid)] = ahead;
         __syncthreads();
     };
     load(from);

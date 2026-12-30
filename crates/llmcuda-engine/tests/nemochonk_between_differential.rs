@@ -13,8 +13,8 @@ use llmcuda_cuda::device::driver_available;
 use llmcuda_cuda::kernels::hgemm::LowBit;
 use llmcuda_cuda::kernels::muse::Act22;
 use llmcuda_cuda::kernels::nemo::{
-    Between, GEMV_MAX_ROWS, NemoKernels, NemoWeight, STACK_BLOCK, StackRun, StackWeight,
-    StreamRead, StreamWrite, TakenRun, WiredRun,
+    Between, GEMV_MAX_ROWS, LastProduct, Made, NemoKernels, NemoWeight, STACK_BLOCK, StackRun,
+    StackWeight, StreamRead, StreamWrite, TakenRun, WiredRun,
 };
 use llmcuda_cuda::{CommPath, Cuda};
 use llmcuda_kernels::rng::Xorshift64Star;
@@ -280,6 +280,23 @@ struct Step<'a> {
 
 impl Step<'_> {
     fn on(&self, end: &End, u: Option<&[f32]>, between: Between) -> Stepped {
+        let (u, u2) = (u.map(|u| end.up(u)), self.u2.as_ref().map(|u| end.up(u)));
+        self.launched(end, |h, reads| {
+            let write = Some((&self.write, u.as_ref(), u2.as_ref()));
+            // SAFETY: the messages are the caller's, of `rows` rows.
+            unsafe {
+                (end.k).step_between(&end.stream, h, write, reads, self.rows, N, 1e-5, between)
+            }
+            .unwrap();
+        })
+    }
+
+    /// What a launch over the streams, with these reads, leaves.
+    fn launched(
+        &self,
+        end: &End,
+        launch: impl FnOnce(&mut CudaSlice<f32>, [Option<StreamRead<'_>>; 2]),
+    ) -> Stepped {
         let rows = self.rows;
         let mut to = Stepped {
             h: end.up(self.h),
@@ -287,7 +304,6 @@ impl Step<'_> {
             planes: [end.planes(rows, N), end.planes(rows, N)],
         };
         let norms = self.norms.each_ref().map(|norm| end.up(norm));
-        let (u, u2) = (u.map(|u| end.up(u)), self.u2.as_ref().map(|u| end.up(u)));
         let [first, second] = &mut to.full;
         let [first_planes, second_planes] = &mut to.planes;
         let read = |i: usize, out32, planes| {
@@ -300,12 +316,7 @@ impl Step<'_> {
             })
         };
         let reads = [read(0, first, first_planes), read(1, second, second_planes)];
-        let write = Some((&self.write, u.as_ref(), u2.as_ref()));
-        // SAFETY: the messages are the caller's, of `rows` rows.
-        unsafe {
-            (end.k).step_between(&end.stream, &mut to.h, write, reads, rows, N, 1e-5, between)
-        }
-        .unwrap();
+        launch(&mut to.h, reads);
         to
     }
 }
@@ -399,6 +410,146 @@ fn a_step_between_two_cards_is_the_step_of_one() {
             );
             wires.check().unwrap();
         }
+    }
+}
+
+/// A matrix `[N][k]` in Q8_0, and a few rows of activations.
+struct Factor {
+    q: CudaSlice<i8>,
+    scales: CudaSlice<u16>,
+    planes: Act22,
+    k: usize,
+}
+
+impl Factor {
+    fn new(end: &End, rows: usize, k: usize, rng: &mut Xorshift64Star) -> Self {
+        let q: Vec<i8> = (0..N * k).map(|_| rng.next_u64() as i8).collect();
+        let step = |_| half::f16::from_f32(rng.next_f32_range(1e-5, 1e-3)).to_bits();
+        let scales: Vec<u16> = (0..N * k / 32).map(step).collect();
+        let mut planes = end.planes(rows, k);
+        let x = end.up(&rng.vec_f32(rows * k, -3.0, 3.0));
+        (end.k.quantize(&end.stream, &x, &mut planes, rows, k)).unwrap();
+        let (q, scales) = (end.up(&q), end.up(&scales));
+        Self {
+            q,
+            scales,
+            planes,
+            k,
+        }
+    }
+
+    fn weight(&self) -> NemoWeight<'_> {
+        let (q, scales) = (&self.q, &self.scales);
+        NemoWeight::Q8_0 { q, scales }
+    }
+
+    /// Their product by itself.
+    fn product(&self, end: &End, rows: usize) -> Vec<f32> {
+        let mut y = end.zeros(rows * N);
+        let (s, w, x) = (&end.stream, self.weight(), &self.planes);
+        end.k.gemv(s, w, x, &mut y, rows, N, self.k).unwrap();
+        Cuda::download(&end.stream, &y).unwrap()
+    }
+}
+
+/// A block's last product and the step that takes it in one launch are the
+/// two one after the other, to the bit: with the routed experts' part made
+/// meanwhile on another stream, there before or not at all, by one card and
+/// by two that each make a part of the sum.
+#[test]
+fn a_product_with_its_step_is_one_after_the_other() {
+    let Some([a, b]) = ends() else {
+        return;
+    };
+    let mut rng = Xorshift64Star::new(74);
+    let words = GEMV_MAX_ROWS * N;
+    let swaps = Swaps::new([&a.stream, &b.stream], words, CommPath::Auto).unwrap();
+    let beside = [&a, &b].map(|end| Cuda::new_stream(end.stream.context()).unwrap());
+    for (k, rows) in [768, 2048, 6144]
+        .into_iter()
+        .flat_map(|k| (1..=GEMV_MAX_ROWS).map(move |rows| (k, rows)))
+    {
+        let factors = [&a, &b].map(|end| Factor::new(end, rows, k, &mut rng));
+        // Both cards have all of the experts' part.
+        let seed = rng.next_u64();
+        let widened =
+            [&a, &b].map(|end| Factor::new(end, rows, 768, &mut Xorshift64Star::new(seed)));
+        let parts = [(&a, &factors[0]), (&b, &factors[1])].map(|(end, f)| f.product(end, rows));
+        let sum: Vec<f32> = parts[0].iter().zip(&parts[1]).map(|(a, b)| a + b).collect();
+        let h = rng.vec_f32(3 * rows * N, -2.0, 2.0);
+        let mut step = Step {
+            h: &h,
+            write: StreamWrite {
+                mix: rng.vec_f32(9, -1.0, 1.0).try_into().unwrap(),
+                weight: rng.vec_f32(3, -1.0, 1.0).try_into().unwrap(),
+            },
+            norms: [rng.vec_f32(N, 0.0, 2.0), rng.vec_f32(N, 0.0, 2.0)],
+            weights: [0, 1].map(|_| rng.vec_f32(3, -1.0, 1.0).try_into().unwrap()),
+            u2: None,
+            rows,
+        };
+        let second = widened[0].product(&a, rows);
+        // Not there, there before, and made meanwhile.
+        for way in 0..3 {
+            step.u2 = (way > 0).then(|| second.clone());
+            for two in [false, true] {
+                let u = if two { &sum } else { &parts[0] };
+                let (want, whole) = all_of(&a, &step.on(&a, Some(u), Between::NONE), rows);
+                assert!(whole, "the planes of a read");
+                let cards = [&a, &b].into_iter().enumerate();
+                let made: Vec<_> = cards
+                    .take(if two { 2 } else { 1 })
+                    .map(|(card, end)| {
+                        let (f, e) = (&factors[card], &widened[card]);
+                        let between = match two {
+                            true => {
+                                let (take, part) = swaps.next(card, rows * N);
+                                let leave = WireOut::NONE;
+                                Between { take, part, leave }
+                            }
+                            false => Between::NONE,
+                        };
+                        let there = end.up(&second);
+                        let (s, w, x) = (&end.stream, f.weight(), &f.planes);
+                        let product = LastProduct::new(s, w, x, rows, N, k).unwrap();
+                        let experts = match way {
+                            0 => None,
+                            1 => Some(Made::before(s, &there)),
+                            _ => {
+                                let (w, x) = (e.weight(), &e.planes);
+                                Some(end.k.made(&beside[card], w, x, rows, N, 768).unwrap())
+                            }
+                        };
+                        step.launched(end, |h, reads| {
+                            // SAFETY: the factors are borrowed past the
+                            // launch, and the messages are of `rows` rows.
+                            unsafe {
+                                end.k.last(
+                                    s,
+                                    product.expect("a kernel for it"),
+                                    h,
+                                    &step.write,
+                                    experts,
+                                    reads,
+                                    rows,
+                                    N,
+                                    1e-5,
+                                    between,
+                                )
+                            }
+                            .unwrap();
+                        })
+                    })
+                    .collect();
+                for (card, (end, made)) in [&a, &b].into_iter().zip(&made).enumerate() {
+                    let (got, whole) = all_of(end, made, rows);
+                    let which = format!("{rows} rows of {k}, way {way}, of two {two}");
+                    assert!(got == want, "{which}: card {card}");
+                    assert!(whole, "{which}: the planes of a read");
+                }
+            }
+        }
+        swaps.check().unwrap();
     }
 }
 

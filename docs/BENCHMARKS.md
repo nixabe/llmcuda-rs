@@ -4140,6 +4140,16 @@ card can read some of them, if what it makes gets back for less than it saves.
   of each in turns, medians, all ranges apart at one to three rows:
   6.96 → 6.86, 8.16 → 8.04 and 9.14 → 9.03 ms, and 0.03 to 0.06 less at four to
   six.
+- **The step begins before its product has ended.** With an exchange in it the
+  step of one row takes 9 to 11 us, and by itself 5.8. Its blocks are the last
+  of the product's launch now (`nemo_last`), for a product in Q8_0: they are on
+  the card when the last values come, and take each as its word, the routed
+  experts' part too, which another stream makes meanwhile. No block of the
+  product is held up by them, for all of those have their place first. One row
+  gains next to nothing, for the launch is as long as its two were; the more
+  rows a pass has, the more of the step is over when the product is. The same
+  file and order, two loads of each, ms at one to six rows: 6.86 → 6.83,
+  8.05 → 8.02, 9.03 → 8.98, 9.96 → 9.75, 10.86 → 10.45 and 11.54 → 11.09.
 - **The routed experts wait for nobody.** They read the streams as the layer
   finds them, as its mixer does, and nothing the mixer makes. They take their
   weights at some 37% of the bus, too. So they begin with the layer on a second
@@ -4890,6 +4900,8 @@ Each row gives the decisive measurement and why it lost.
 | `nemochonk` kernels for Q8_0 alone (WHY) with two and with three rows too | The launches by themselves gain: a recurrent layer's projections 56.8 → 55.0 us at two rows, a dense block's up projection 43.1 → 38.2 at three. The pass does not, two loads of each, medians of six: **8.12 and 9.12 ms** without, 8.14 and 9.15 with them. Of three rows the stack of many matrices is slower even alone, 55.7 → 57.0. |
 | `nemochonk` narrow Q8_0 products as `hy_v4_flash` has them (`h4_gemv`): warps that take the next rows when they are through with theirs, from activations in fp32 | All products of a pass of half of every layer, `bench_nemo_gemv`, one RTX 8000, ms at one, two and four rows: **4.31, 4.35, 4.77** as they were, 4.87, 5.32, 6.69. `h4_gemv` itself on four of these shapes at one row: 55.8, 38.7, 38.5 and 18.7 us for 56.9, 37.5, 37.4 and 15.1. What it saves there is blocks that begin and end around large matrices, and these are small. |
 | `nemochonk` kernels for Q8_0 alone (WHY) with the weights a trip ahead at more than one row, with the activations of several rows staged in shared memory, or with the blocks that do not fit on the card at first given to the ones that do | The largest stack at two and four rows 59–65 and 69–76 us with the weights ahead, for 56.6 and 59.4: the activations push them out of L1 again. Staged, a pass's products take 4.47, 4.77 and 5.08 ms at two to four rows for 4.35, 4.44 and 4.78. The last blocks given to others: nothing for the largest stack, and an attention layer's 30.1 → 33.0 us. |
+| `nemochonk` dense block's activation in the launch of the product that makes its input, as the streams' step is in its product's (WHY) | `MXFP4_MOE` over two cards by tensor, the two in turns on one load, four rounds, the same bits, ms at one to six rows: 6.88, 8.07, 9.06, 9.96, 10.88 and 11.57 without, 6.90, 8.05, 9.08, 9.92, 10.86 and 11.60 with it; with the step's merge as well, 6.86, 8.03, 8.98, 9.76, 10.36 and 11.04, and 6.90, 8.01, 8.99, 9.68, 10.32 and 11.09. The routed experts read their weights beside it: a gap between two launches of the first stream is none on the bus. |
+| `nemochonk` words between kernels and between cards written with plain stores in place of volatile ones, which are strong ones to the system in the SASS | One load of each, two rounds: 6.86, 7.97, 8.94, 9.62, 10.28 and 11.06 ms with strong stores, 6.86, 7.97, 8.95, 9.65, 10.28 and 11.05 with weak ones. |
 | `nemochonk`'s MTP block with the head in its own file, Q8_0, in place of the model's Q4_K | The table in WHY: kept as often, within 0.03 of a token of three either way | 0.8 GiB for nothing |
 | `hy_v4_flash` narrow Q8_0 products (WHY) with a kernel compiled for each width of matrix, with the scales of eight rows side by side so that one load has them all, or with warps side by side over a row that walk down the columns | `bench_hy4_trunk`, the products of a step at half of each layer or whole: **12.20 ms** against 12.22 with widths known at run time; **12.11** against 12.20, for a seventeenth more memory; **14.5** against 14.0. The scale loads and the loop's arithmetic are not what a warp waits for. |
 | `hy_v4_flash` turn between two blocks in a wide pass (WHY) with two or three positions a block sharing one read of the gate, 393 KB a position from the second cache; with every load of a position asked for before any is waited on; with the gate in binary16 | `bench_hy4_trunk`, 2,048 positions, one RTX 8000: **650 us** as it is. Two and three positions a block of 256 threads **887** and **1,096**, and spilled at 512; all loads first **635–641**, which is not worth a second kernel; that with the gate in binary16 **709**, for the conversions. The same traffic with no arithmetic in it is 433–460. |

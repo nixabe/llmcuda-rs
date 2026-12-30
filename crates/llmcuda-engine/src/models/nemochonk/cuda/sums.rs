@@ -7,11 +7,12 @@ use cudarc::driver::CudaSlice;
 use llmcuda_backend::{Backend, Collective};
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::comm::RUNS_AHEAD;
+use llmcuda_cuda::kernels::nemo::LastProduct;
 use smallvec::SmallVec;
 
 use super::joint::Joint;
 use super::scratch::Part;
-use super::weights::{Input, Matrix, Products, by_library, is_narrow, to_half};
+use super::weights::{Blocks, Input, Matrix, Products, by_library, is_narrow, to_half};
 use super::{Res, err};
 use crate::device::cuda::divided::Divided;
 use crate::device::cuda::library;
@@ -31,11 +32,31 @@ impl Products<'_> {
     /// the other card while the next is computed. Of a pass whose rows the
     /// cards divide a card has the sums of its own.
     pub(super) fn run_to_sum(&mut self, w: &Matrix, x: &Input, out: &Part<f32>) -> Res<()> {
-        if !self.sum_by_runs(w, x, out)? {
+        if !self.is_later(w, x)? && !self.sum_by_runs(w, x, out)? {
             self.run(w, x, out)?;
             self.sum(out, w.rows)?;
         }
         Ok(())
+    }
+
+    /// Whether the last product of a block is one that the step which takes it
+    /// is to launch: it is left for that then ([`Self::later`]).
+    pub(super) fn is_later(&self, w: &Matrix, x: &Input) -> Res<bool> {
+        let Some(later) = self.later.filter(|_| is_narrow(self.rows)) else {
+            return Ok(false);
+        };
+        let Some(Blocks::Nemo(q)) = w.format.blocks(self.model) else {
+            return Ok(false);
+        };
+        later.set(LastProduct::new(
+            self.stream,
+            q,
+            &x.planes,
+            self.rows,
+            w.rows,
+            w.k,
+        )?);
+        Ok(later.get().is_some())
     }
 
     /// Whether the pass and the matrix are for it, and it is done.

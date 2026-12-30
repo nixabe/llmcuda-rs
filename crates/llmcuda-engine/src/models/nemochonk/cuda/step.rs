@@ -7,7 +7,7 @@ use std::sync::Arc;
 use cudarc::driver::{CudaSlice, CudaStream};
 use llmcuda_cuda::comm::{WireIn, WireOut};
 use llmcuda_cuda::kernels::muse::Act22;
-use llmcuda_cuda::kernels::nemo::{Between, StreamRead, StreamWrite};
+use llmcuda_cuda::kernels::nemo::{Between, Made, StreamRead, StreamWrite};
 
 use super::layer::{Reads, Then};
 use super::model::{NemoModel, Read};
@@ -215,6 +215,21 @@ impl NemoPass {
             second.map(|r| read_into(r, &mut routed.0, &mut routed.1, routed_planes, narrow)),
         ];
         let (eps, k) = (model.nemo.rms_eps(), &model.nemo_kernels);
+        if let Some(product) = self.later.take() {
+            let wrote = wrote.ok_or_else(|| err("a product that no step takes"))?;
+            let between = wired.map_or(Between::NONE, |wired| wired.between);
+            let experts = || self.made.take().unwrap_or(Made::before(stream, &out2));
+            let made = wrote.experts.then(experts);
+            let write = wrote.write;
+            // SAFETY: the product's matrix is the model's and its rows the
+            // pass's, which nothing wrote since; the messages as below.
+            let done = unsafe {
+                k.last(
+                    stream, product, &mut h, write, made, reads, rows, n, eps, between,
+                )
+            };
+            return done.map_err(err);
+        }
         let Some(wired) = wired else {
             let write = write.map(|(w, u, u2)| (w, u.expect("no other card has it"), u2));
             return k

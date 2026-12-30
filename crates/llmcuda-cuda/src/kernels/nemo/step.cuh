@@ -22,8 +22,8 @@ __device__ __forceinline__ float nemo_met(const volatile u64* at, u32 turn) {
 
 // The sums over a row of `v[0]` and, of `N`, `v[1]`, by way of `meet`
 // `[2][NEMO_WARPS]`.
-__device__ __forceinline__ void nemo_row_sums(float (&v)[2], int N, volatile u64* meet, u32 turn,
-                                              float (*scratch)[32]) {
+__device__ __forceinline__ void nemo_row_sums(float (&v)[2], int N, int piece, volatile u64* meet,
+                                              u32 turn, float (*scratch)[32]) {
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
@@ -31,7 +31,7 @@ __device__ __forceinline__ void nemo_row_sums(float (&v)[2], int N, volatile u64
         v[1] += __shfl_xor_sync(0xffffffff, v[1], o);
     }
     if (lane < N)
-        meet[lane * NEMO_WARPS + blockIdx.x * NX_WARPS + warp] =
+        meet[lane * NEMO_WARPS + piece * NX_WARPS + warp] =
             (u64)turn << 32 | __float_as_uint(lane ? v[1] : v[0]);
     if (warp < N) scratch[warp][lane] = nemo_met(meet + warp * NEMO_WARPS + lane, turn);
     __syncthreads();
@@ -50,15 +50,39 @@ struct NemoBetween {
     WireOut leave;  // the first reader's rows
 };
 
+// A block's output `[rows][n]`: at `at`, or, with a `turn`, the words that the
+// product which makes it leaves there meanwhile.
+struct NemoMade {
+    const void* at;
+    u32 turn;
+    // Values `e`, `e + NEMO_THREADS` and so on of the row at `base`.
+    __device__ __forceinline__ void read(long long base, int e, int n, float (&o)[NEMO_PER]) const {
+        if (!turn) {
+#pragma unroll
+            for (int i = 0; i < NEMO_PER; ++i)
+                o[i] = at && e + i * NEMO_THREADS < n
+                           ? ((const float*)at)[base + e + i * NEMO_THREADS]
+                           : 0.0f;
+            return;
+        }
+        const volatile u64* words = (const volatile u64*)at + base + e;
+        u64 got[NEMO_PER];
+#pragma unroll
+        for (int i = 0; i < NEMO_PER; ++i)
+            got[i] = e + i * NEMO_THREADS < n ? words[i * NEMO_THREADS] : (u64)turn << 32;
+#pragma unroll
+        for (int i = 0; i < NEMO_PER; ++i)
+            o[i] = (u32)(got[i] >> 32) == turn ? __uint_as_float((u32)got[i])
+                                               : nemo_met(words + i * NEMO_THREADS, turn);
+    }
+};
+
 // Values `e`, `e + NEMO_THREADS` and so on of the block's output: `u`'s, the
 // other card's, or the sum of both, which either card takes in its own order
 // and to the same bits.
-__device__ __forceinline__ bool nemo_block_output(const float* __restrict__ u, long long base,
-                                                  int e, int n, const NemoBetween& of,
-                                                  float (&o)[NEMO_PER]) {
-#pragma unroll
-    for (int i = 0; i < NEMO_PER; ++i)
-        o[i] = u && e + i * NEMO_THREADS < n ? u[base + e + i * NEMO_THREADS] : 0.0f;
+__device__ __forceinline__ bool nemo_block_output(const NemoMade& u, long long base, int e, int n,
+                                                  const NemoBetween& of, float (&o)[NEMO_PER]) {
+    u.read(base, e, n, o);
     if (of.part.turn) {
 #pragma unroll
         for (int i = 0; i < NEMO_PER; ++i)
@@ -72,36 +96,36 @@ __device__ __forceinline__ bool nemo_block_output(const float* __restrict__ u, l
     for (int i = 0; i < NEMO_PER; ++i) {
         if (e + i * NEMO_THREADS >= n) break;
         const float v = __uint_as_float(sent[i]);
-        o[i] = u ? o[i] + v : v;
+        o[i] = u.at ? o[i] + v : v;
     }
     return true;
 }
 
-// `nemo_step` of a few rows. grid: (NEMO_WARPS / NX_WARPS, rows). `meet` is
-// `[rows][2][NEMO_WARPS]`, and `turn` this launch's alone.
-extern "C" __global__ void __launch_bounds__(NX_THREADS) nemo_step_narrow(
-    float* __restrict__ h, const float* __restrict__ u, const float* __restrict__ u2,
-    const NemoWrite wr, const NemoRead r0, const NemoRead r1, int n, float eps,
-    volatile u64* meet, u32 turn, const NemoBetween between) {
-    __shared__ float scratch[2][32];
-    const long long row = blockIdx.y, base = row * n;
-    const int first = blockIdx.x * NX_THREADS + threadIdx.x;
-    const bool writes = u || between.take.turn;
+// A block's `piece` of `row` of `nemo_step`. `meet` is `[rows][2][NEMO_WARPS]`,
+// and `turn` the launch's alone.
+__device__ __forceinline__ void nemo_step_piece(
+    int piece, long long row, float* __restrict__ h, const NemoMade& u, const NemoMade& u2,
+    const NemoWrite& wr, const NemoRead& r0, const NemoRead& r1, int n, float eps,
+    volatile u64* meet, u32 turn, const NemoBetween& between, float (*scratch)[32]) {
+    const long long base = row * n;
+    const int first = piece * NX_THREADS + threadIdx.x;
+    const bool writes = u.at || between.take.turn;
     float* hr = h + 3 * base;
-    float a[NEMO_PER], b[NEMO_PER], o[NEMO_PER], sum[2] = {0.0f, 0.0f};
-    // All that is there already is asked for before the other card's part is
-    // waited for.
-    float was[NEMO_PER][3], o2[NEMO_PER], w0[NEMO_PER], w1[NEMO_PER];
+    float a[NEMO_PER], b[NEMO_PER], o[NEMO_PER], o2[NEMO_PER], sum[2] = {0.0f, 0.0f};
+    // All that is there already is asked for before the output is waited for:
+    // the product that makes it, the other card's part, or both.
+    float was[NEMO_PER][3], w0[NEMO_PER], w1[NEMO_PER];
 #pragma unroll
     for (int i = 0; i < NEMO_PER; ++i) {
         const int e = first + i * NEMO_THREADS;
 #pragma unroll
         for (int k = 0; k < 3; ++k) was[i][k] = e < n ? hr[k * n + e] : 0.0f;
-        o2[i] = u2 && e < n ? u2[base + e] : 0.0f;
         w0[i] = r0.norm && e < n ? r0.norm[e] : 0.0f;
         w1[i] = r1.norm && e < n ? r1.norm[e] : 0.0f;
     }
+    if (!u2.turn) u2.read(base, first, n, o2);
     if (writes && !nemo_block_output(u, base, first, n, between, o)) return;
+    if (u2.turn) u2.read(base, first, n, o2);
 #pragma unroll
     for (int i = 0; i < NEMO_PER; ++i) {
         const int e = first + i * NEMO_THREADS;
@@ -110,7 +134,7 @@ extern "C" __global__ void __launch_bounds__(NX_THREADS) nemo_step_narrow(
         float s[3] = {was[i][0], was[i][1], was[i][2]};
         if (writes) {
             float v = o[i];
-            if (u2) v += o2[i];
+            if (u2.at) v += o2[i];
             const float t0 = s[0], t1 = s[1], t2 = s[2];
 #pragma unroll
             for (int k = 0; k < 3; ++k) {
@@ -126,7 +150,7 @@ extern "C" __global__ void __launch_bounds__(NX_THREADS) nemo_step_narrow(
     }
     const int reads = r1.norm ? 2 : r0.norm ? 1 : 0;
     if (!reads) return;
-    nemo_row_sums(sum, reads, meet + row * 2 * NEMO_WARPS, turn, scratch);
+    nemo_row_sums(sum, reads, piece, meet + row * 2 * NEMO_WARPS, turn, scratch);
     if (r0.norm) {
         const float scale = rsqrtf(sum[0] / (float)n + eps);
 #pragma unroll
@@ -148,6 +172,16 @@ extern "C" __global__ void __launch_bounds__(NX_THREADS) nemo_step_narrow(
     }
 }
 
+// `nemo_step` of a few rows. grid: (NEMO_WARPS / NX_WARPS, rows).
+extern "C" __global__ void __launch_bounds__(NX_THREADS) nemo_step_narrow(
+    float* __restrict__ h, const float* __restrict__ u, const float* __restrict__ u2,
+    const NemoWrite wr, const NemoRead r0, const NemoRead r1, int n, float eps,
+    volatile u64* meet, u32 turn, const NemoBetween between) {
+    __shared__ float scratch[2][32];
+    nemo_step_piece(blockIdx.x, blockIdx.y, h, {u, 0}, {u2, 0}, wr, r0, r1, n, eps, meet, turn,
+                    between, scratch);
+}
+
 // `nemo_norm` of the sum of `x` and what the other card has. A block a row.
 extern "C" __global__ void __launch_bounds__(NEMO_THREADS) nemo_norm_sum(
     const float* __restrict__ x, const float* __restrict__ w, float* __restrict__ o32,
@@ -155,13 +189,13 @@ extern "C" __global__ void __launch_bounds__(NEMO_THREADS) nemo_norm_sum(
     __shared__ float scratch[NEMO_WARPS];
     const long long base = (long long)blockIdx.x * n;
     float v[NEMO_PER], weight[NEMO_PER], sq = 0.0f;
-    // As in the step.
+    // Asked for before the other card's part is waited for.
 #pragma unroll
     for (int i = 0; i < NEMO_PER; ++i) {
         const int e = threadIdx.x + i * NEMO_THREADS;
         weight[i] = e < n ? w[e] : 0.0f;
     }
-    if (!nemo_block_output(x, base, threadIdx.x, n, between, v)) return;
+    if (!nemo_block_output({x, 0}, base, threadIdx.x, n, between, v)) return;
 #pragma unroll
     for (int i = 0; i < NEMO_PER; ++i) sq += v[i] * v[i];
     const float scale = rsqrtf(nemo_block_sum(sq, scratch) / (float)n + eps);

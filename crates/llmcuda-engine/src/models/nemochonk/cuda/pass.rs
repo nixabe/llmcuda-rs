@@ -1,13 +1,14 @@
 //! A pass over consecutive positions of one sequence, or a narrow one over a
 //! few of each of several.
 
+use core::cell::Cell;
 use core::ops::Deref;
 use std::sync::Arc;
 
 use cudarc::driver::{CudaSlice, CudaStream};
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
-use llmcuda_cuda::kernels::nemo::GEMV_MAX_ROWS;
+use llmcuda_cuda::kernels::nemo::{GEMV_MAX_ROWS, LastProduct, Made};
 use smallvec::smallvec;
 
 use super::ends::Ends;
@@ -70,6 +71,10 @@ pub struct NemoPass {
     pub(super) beside: Arc<Beside>,
     /// For a pass that drafts and verifies.
     pub(super) drafts: Option<DraftParts>,
+    /// A narrow pass's last product of a block, which the step that takes it
+    /// launches, and what the routed experts make meanwhile.
+    pub(super) later: Cell<Option<LastProduct>>,
+    pub(super) made: Option<Made>,
 }
 
 impl NemoPass {

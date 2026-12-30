@@ -23,6 +23,7 @@ const SRC: &str = concat!(
     include_str!("wired.cuh"),
     include_str!("rows.cuh"),
     include_str!("step.cuh"),
+    include_str!("last.cuh"),
     include_str!("delta.cuh"),
     include_str!("turn.cuh"),
     include_str!("attn.cuh"),
@@ -51,6 +52,8 @@ pub struct NemoKernels {
     pub(super) step: CudaFunction,
     /// The same of a narrow pass, a row over several blocks, which meet.
     pub(super) step_narrow: CudaFunction,
+    /// The same behind the product whose output it takes.
+    pub(super) last: [CudaFunction; GEMV_MAX_ROWS],
     pub(super) meet: Meet,
     pub(super) leave: CudaFunction,
     pub(super) take_planes: CudaFunction,
@@ -141,6 +144,7 @@ impl NemoKernels {
             fan_out: k("nemo_fan_out")?,
             step: k("nemo_step")?,
             step_narrow: k("nemo_step_narrow")?,
+            last: by_rows("nemo_last")?,
             meet: Meet::new(ctx)?,
             leave: k("nemo_leave")?,
             take_planes: k("nemo_take_planes")?,

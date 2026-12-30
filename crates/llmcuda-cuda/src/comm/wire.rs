@@ -69,6 +69,11 @@ impl WireOut {
         pad: 0,
     };
 
+    /// Words at `at` that a kernel of this card's takes, those of `turn`.
+    pub(crate) fn here(at: u64, turn: u32) -> Self {
+        Self { at, turn, pad: 0 }
+    }
+
     /// The message from its word `words` on.
     pub fn past(self, words: usize) -> Self {
         Self {

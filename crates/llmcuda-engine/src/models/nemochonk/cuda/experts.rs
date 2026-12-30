@@ -4,11 +4,11 @@ use std::sync::Arc;
 
 use cudarc::driver::CudaStream;
 use llmcuda_cuda::kernels::moe_low::{LowBuffers, LowExperts, LowShape, LowStacks};
-use llmcuda_cuda::kernels::nemo::GEMV_MAX_ROWS;
+use llmcuda_cuda::kernels::nemo::{GEMV_MAX_ROWS, Made};
 
 use super::model::Experts;
 use super::scratch::{Layout, Part};
-use super::weights::{Input, InputPlan, Products, is_narrow};
+use super::weights::{Blocks, Input, InputPlan, Products, is_narrow};
 use super::{Res, err};
 
 /// Where the routed experts of a pass work.
@@ -182,6 +182,16 @@ impl ExpertPass {
     /// expert.
     pub(super) fn add_up(&self, p: &Products<'_>, experts: &LowExperts) -> Res<()> {
         p.sum(&self.sum, experts.shape().output)
+    }
+
+    /// [`Self::widen`] in a narrow pass, for the step on another stream to
+    /// take as it is made: if there is a kernel for it.
+    pub(super) fn widen_as_made(&self, p: &Products<'_>, e: &Experts) -> Res<Option<Made>> {
+        let (w, x, k) = (&e.widen, &self.normed.planes, &p.model.nemo_kernels);
+        let Some(Blocks::Nemo(q)) = w.format.blocks(p.model) else {
+            return Ok(None);
+        };
+        Ok(Some(k.made(p.stream, q, x, p.rows, w.rows, w.k)?))
     }
 
     /// The routed experts' part of a block's output, `[rows][hidden]`, from

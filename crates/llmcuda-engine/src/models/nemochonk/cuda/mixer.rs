@@ -303,7 +303,9 @@ impl MixerPass {
             // uses it until the product below.
             unsafe { kernels.put16(stream, &out, to, p.rows * OUT_WIDTH) }?;
         }
-        p.run(&w.out, &self.out, u)?;
+        if !p.is_later(&w.out, &self.out)? {
+            p.run(&w.out, &self.out, u)?;
+        }
         (p.from, p.rows) = (0, rows);
         // Where the cards divide the pass's streams too, that is all they need.
         match p.joint.filter(|_| mine.len() < rows && p.divided.is_none()) {

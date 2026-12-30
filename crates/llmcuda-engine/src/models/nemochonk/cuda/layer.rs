@@ -256,6 +256,7 @@ impl NemoPass {
         p.join(self.joint.as_ref());
         match (phase, ffn) {
             (Phase::Mix, _) => {
+                p.later = aid.is_none().then_some(&self.later);
                 p.shared = aid.and_then(|aid| aid.products());
                 let (x, out, shares) = (&self.x, &self.parts.out, &mut run.shares);
                 // A wide pass's experts begin with the recurrence, which would
@@ -317,6 +318,12 @@ impl NemoPass {
         if !narrow {
             return self.experts.widen(&mut p, e, &self.parts.out2);
         }
+        if self.later.get().is_some() {
+            self.made = self.experts.widen_as_made(&p, e)?;
+            if self.made.is_some() {
+                return Ok(());
+            }
+        }
         beside.run(|_| self.experts.widen(&mut p, e, &self.parts.out2))?;
         Ok(beside.join(stream)?)
     }
@@ -335,6 +342,7 @@ impl NemoPass {
         let (fp32, library) = (&mut self.fp32, &mut self.library);
         let mut p = Products::new(stream, model, scratch, fp32, library, parts, rows);
         p.join(self.joint.as_ref());
+        p.later = aid.is_none().then_some(&self.later);
         let mut aid = aid.filter(|aid| aid.has_rest());
         let up = &self.parts.up;
         match &mut aid {

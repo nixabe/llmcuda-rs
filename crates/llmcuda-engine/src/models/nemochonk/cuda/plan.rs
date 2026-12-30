@@ -1,5 +1,6 @@
 //! Where a pass's memory lies, laid out before there is a device.
 
+use core::cell::Cell;
 use std::sync::Arc;
 
 use cudarc::driver::CudaStream;
@@ -168,6 +169,8 @@ impl NemoPass {
             hidden: dims.hidden,
             ends: Ends::default(),
             drafts: None,
+            later: Cell::new(None),
+            made: None,
             joint: None,
             beside: Arc::new(Beside::new(stream.context())?),
         })

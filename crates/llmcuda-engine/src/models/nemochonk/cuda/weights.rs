@@ -1,5 +1,6 @@
 //! A matrix in the format its products read, and the products.
 
+use core::cell::Cell;
 use core::mem::ManuallyDrop;
 use core::ops::Range;
 use std::sync::Arc;
@@ -11,7 +12,8 @@ use llmcuda_cuda::comm::{WireIn, WireOut};
 use llmcuda_cuda::kernels::hgemm::{HalfWeight, LowBit};
 use llmcuda_cuda::kernels::muse::{Act22, MuseWeight};
 use llmcuda_cuda::kernels::nemo::{
-    GEMV_MAX_ROWS, NemoWeight, STACK_RUNS, StackRun, StackWeight, TAKEN_RUNS, TakenRun, WiredRun,
+    GEMV_MAX_ROWS, LastProduct, NemoWeight, STACK_RUNS, StackRun, StackWeight, TAKEN_RUNS,
+    TakenRun, WiredRun,
 };
 use smallvec::SmallVec;
 
@@ -199,6 +201,9 @@ pub(super) struct Products<'a> {
     /// Of a wide pass's rows the first to contract with, of which there are
     /// `rows` then.
     pub(super) from: usize,
+    /// Where a narrow pass's last product of a block is left for the step
+    /// that takes it to launch.
+    pub(super) later: Option<&'a Cell<Option<LastProduct>>>,
 }
 
 /// `out[r] = x[r] w^T` for `rows` rows of a narrow pass, in planes, and a
@@ -267,6 +272,7 @@ impl<'a> Products<'a> {
             joint: None,
             divided: None,
             from: 0,
+            later: None,
         }
     }
 }

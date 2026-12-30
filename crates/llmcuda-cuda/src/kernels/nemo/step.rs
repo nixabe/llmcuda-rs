@@ -17,8 +17,8 @@ use crate::dev::{Cuda, CudaContext, CudaSlice, CudaStream};
 
 /// Threads of a block, and blocks of a row. Mirror `NX_THREADS`, and
 /// `NEMO_WARPS / NX_WARPS`.
-const THREADS: u32 = 128;
-const BLOCKS: usize = 8;
+pub(super) const THREADS: u32 = 128;
+pub(super) const BLOCKS: usize = 8;
 /// Words a row's blocks have for each other: two sums of 32 warps.
 const MEET: usize = 2 * 32;
 /// Launches that have words of their own, whatever streams they are on.
@@ -28,22 +28,34 @@ const LAUNCHES: usize = 4;
 pub(super) struct Meet {
     words: CudaSlice<u64>,
     turn: AtomicU32,
+    /// Where the products of a pass's streams, two, leave what a step behind
+    /// them takes, `[2][rows][n]`.
+    made: CudaSlice<u64>,
 }
 
 impl Meet {
     pub(super) fn new(ctx: &Arc<CudaContext>) -> Result<Self, InklingError> {
         let stream = Cuda::default_stream(ctx);
         let words = Cuda::alloc_zeros(&stream, LAUNCHES * GEMV_MAX_ROWS * MEET)?;
+        let made = Cuda::alloc_zeros(&stream, 2 * GEMV_MAX_ROWS * MAX_ROW)?;
         // Of any stream's launches from here on.
         Cuda::synchronize(&stream)?;
         Ok(Self {
             words,
             turn: AtomicU32::new(0),
+            made,
         })
     }
 
+    /// Where a product of the pass's first stream leaves its output, or one of
+    /// its second.
+    pub(super) fn made(&self, stream: &Arc<CudaStream>, second: bool) -> u64 {
+        let at = usize::from(second) * GEMV_MAX_ROWS * MAX_ROW;
+        Cuda::address(&self.made, stream).element::<u64>(at).raw()
+    }
+
     /// The next launch's words, and its number.
-    fn next(&self, stream: &Arc<CudaStream>) -> (u64, u32) {
+    pub(super) fn next(&self, stream: &Arc<CudaStream>) -> (u64, u32) {
         // Zero is what the words start with.
         let turn = self.turn.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
         let turn = turn.max(1);

@@ -9,6 +9,7 @@ use super::super::hgemm::LowBit;
 use super::super::inkling::{InklingError, cfg, need};
 use super::super::muse::Act22;
 use super::kernels::NemoKernels;
+use super::plain::is_plain_for;
 use super::products::{GEMV_MAX_ROWS, NemoWeight, TILE, WARPS};
 use super::rows::address;
 use crate::comm::{WireIn, WireOut};
@@ -19,7 +20,7 @@ use crate::dev::{Cuda, CudaFunction, CudaSlice, CudaStream};
 pub const STACK_RUNS: usize = 6;
 pub const TAKEN_RUNS: usize = 4;
 /// `NK_RUNS`, `NK_TAKE` and `NK_WORDS`.
-const RUNS: usize = STACK_RUNS + TAKEN_RUNS;
+pub(super) const RUNS: usize = STACK_RUNS + TAKEN_RUNS;
 const TAKE: i32 = 10;
 const TAKEN_WORDS: usize = 4;
 /// `NK_FLOAT_ROWS`.
@@ -45,6 +46,11 @@ impl StackWeight<'_> {
     /// Whether it meets the activations in their planes, and not in fp32.
     fn is_blocks(self) -> bool {
         !matches!(self, Self::Bf16(_) | Self::F32(_))
+    }
+
+    /// Whether it is contracted as it is read: Q8_0 and the floats.
+    fn is_plain(self) -> bool {
+        !self.is_blocks() || matches!(self, Self::Nemo(NemoWeight::Q8_0 { .. }))
     }
 
     fn is_low_bit(self, q6k: bool) -> bool {
@@ -125,7 +131,7 @@ pub const STACK_BLOCK: usize = WARPS * TILE;
 /// `NemoStack` of `stack.cuh`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
-struct StackArg {
+pub(super) struct StackArg {
     w: [u64; RUNS],
     aux: [u64; RUNS],
     out: [u64; RUNS],
@@ -134,7 +140,7 @@ struct StackArg {
     rows: [i32; RUNS],
     apart: [i32; RUNS],
     sent: [i32; RUNS],
-    end: [i32; RUNS],
+    pub(super) end: [i32; RUNS],
     from: WireIn,
     turn: u32,
     pad: u32,
@@ -238,6 +244,31 @@ impl NemoKernels {
         if runs.clone().any(|r| !r.w.is_blocks()) {
             need("stack x", x.map_or(0, |x| x.len()), positions * k)?;
         }
+        let plain = runs.clone().all(|r| r.w.is_plain());
+        if plain && is_plain_for(runs.len(), positions, k) {
+            // SAFETY: the caller's contract, and the lengths checked above.
+            return unsafe { self.plain(stream, planes, x, runs, taken, positions, k) };
+        }
+        // SAFETY: as above.
+        unsafe { self.stack_formats(stream, planes, x, runs, taken, positions, k) }
+    }
+
+    /// [`Self::stack_wired`] on the kernels that have every format: for a
+    /// bench to time beside [`Self::plain`].
+    ///
+    /// # Safety
+    /// As [`Self::stack_wired`]'s, and the planes and `x` hold the rows.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn stack_formats<'a>(
+        &self,
+        stream: &Arc<CudaStream>,
+        planes: &Act22,
+        x: Option<&CudaSlice<f32>>,
+        runs: impl Iterator<Item = WiredRun<'a>> + Clone,
+        taken: &[TakenRun],
+        positions: usize,
+        k: usize,
+    ) -> Result<(), InklingError> {
         // No kernel has Q6_K and the codebook formats, so a stack with both
         // is two launches. What is taken goes with the last.
         let q6k = runs.clone().any(|r| r.w.is_low_bit(true));
@@ -253,7 +284,7 @@ impl NemoKernels {
 
 impl StackArg {
     /// `runs`, in formats one kernel has, and then `taken`.
-    fn new<'a>(
+    pub(super) fn new<'a>(
         stream: &Arc<CudaStream>,
         runs: impl Iterator<Item = WiredRun<'a>>,
         taken: &[TakenRun],

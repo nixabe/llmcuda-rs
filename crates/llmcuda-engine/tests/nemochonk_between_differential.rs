@@ -13,8 +13,8 @@ use llmcuda_cuda::device::driver_available;
 use llmcuda_cuda::kernels::hgemm::LowBit;
 use llmcuda_cuda::kernels::muse::Act22;
 use llmcuda_cuda::kernels::nemo::{
-    Between, NemoKernels, NemoWeight, STACK_BLOCK, StackRun, StackWeight, StreamRead, StreamWrite,
-    TakenRun, WiredRun,
+    Between, GEMV_MAX_ROWS, NemoKernels, NemoWeight, STACK_BLOCK, StackRun, StackWeight,
+    StreamRead, StreamWrite, TakenRun, WiredRun,
 };
 use llmcuda_cuda::{CommPath, Cuda};
 use llmcuda_kernels::rng::Xorshift64Star;
@@ -182,8 +182,9 @@ fn a_stack_in_two_parts([a, b]: &[End; 2], [first, second, third]: [Kind; 3]) {
         .each_ref()
         .map(|(host, own)| (host.rows > *own).then(|| host.on(b, *own)));
     for path in PATHS {
-        let wires = Wires::new([&a.stream, &b.stream], [4 * 8448, 4 * N], path).unwrap();
-        for rows in 1..=4 {
+        let words = [GEMV_MAX_ROWS * 8448, GEMV_MAX_ROWS * N];
+        let wires = Wires::new([&a.stream, &b.stream], words, path).unwrap();
+        for rows in 1..=GEMV_MAX_ROWS {
             let x = a.up(&rng.vec_f32(rows * N, -3.0, 3.0));
             let mut planes = a.planes(rows, N);
             a.k.quantize(&a.stream, &x, &mut planes, rows, N).unwrap();

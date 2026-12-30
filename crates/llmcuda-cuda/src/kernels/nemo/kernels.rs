@@ -5,6 +5,7 @@ use std::sync::Arc;
 use llmcuda_backend::Backend;
 
 use super::super::inkling::InklingError;
+use super::plain::PLAIN_ROWS;
 use super::products::GEMV_MAX_ROWS;
 use super::step::Meet;
 use crate::dev::{Cuda, CudaContext, CudaFunction};
@@ -18,6 +19,7 @@ const SRC: &str = concat!(
     include_str!("../muse/gemv.cuh"),
     include_str!("gemv.cuh"),
     include_str!("stack.cuh"),
+    include_str!("plain.cuh"),
     include_str!("wired.cuh"),
     include_str!("rows.cuh"),
     include_str!("step.cuh"),
@@ -43,6 +45,8 @@ pub struct NemoKernels {
     /// By rows of activations: of matrices in any format but Q6_K, and in
     /// any but the codebook ones.
     pub(super) stack: [[CudaFunction; GEMV_MAX_ROWS]; 2],
+    /// The same of Q8_0, bf16 and fp32 alone.
+    pub(super) plain: [CudaFunction; PLAIN_ROWS.len()],
     pub(super) fan_out: CudaFunction,
     pub(super) step: CudaFunction,
     /// The same of a narrow pass, a row over several blocks, which meet.
@@ -128,6 +132,7 @@ impl NemoKernels {
             gemv_f32: k("nemo_gemv_f32")?,
             widen: k("nemo_widen")?,
             stack: [by_rows("nemo_stack")?, by_rows("nemo_stack_q6k")?],
+            plain: [k("nemo_plain_r1")?, k("nemo_plain_r4")?],
             fan_out: k("nemo_fan_out")?,
             step: k("nemo_step")?,
             step_narrow: k("nemo_step_narrow")?,

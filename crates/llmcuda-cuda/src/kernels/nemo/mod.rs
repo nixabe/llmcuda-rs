@@ -16,6 +16,7 @@ mod delta;
 mod draft;
 mod each;
 mod kernels;
+mod plain;
 mod products;
 mod rows;
 mod stack;
@@ -30,6 +31,7 @@ pub use delta::{
 pub use draft::{SURE_PART, SurePart, surest};
 pub use each::RowAt;
 pub use kernels::NemoKernels;
+pub use plain::PLAIN_ROWS;
 pub use products::{GEMV_MAX_ROWS, NemoWeight};
 pub use rows::{BlockOutput, MAX_ROW, StreamRead, StreamWrite};
 pub use stack::{STACK_BLOCK, STACK_RUNS, StackRun, StackWeight, TAKEN_RUNS, TakenRun, WiredRun};

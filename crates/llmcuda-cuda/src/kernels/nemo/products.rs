@@ -9,6 +9,9 @@ use super::super::hgemm::{CODEBOOK_WORDS, LowBit};
 use super::super::inkling::{InklingError, cfg, need};
 use super::super::muse::Act22;
 use super::kernels::NemoKernels;
+use super::plain::is_plain_for;
+use super::stack::{StackWeight, WiredRun};
+use crate::comm::WireOut;
 use crate::dev::{Cuda, CudaSlice, CudaStream};
 
 /// Most rows one launch contracts.
@@ -142,6 +145,20 @@ impl NemoKernels {
         let format = w.format(n_rows, k)?;
         if rows == 0 || n_rows == 0 {
             return Ok(());
+        }
+        if matches!(w, NemoWeight::Q8_0 { .. }) && is_plain_for(1, rows, k) {
+            let run = WiredRun {
+                w: StackWeight::Nemo(w),
+                rows: n_rows,
+                some: n_rows,
+                out: Cuda::address(&*y, stream).raw(),
+                apart: n_rows,
+                to: WireOut::NONE,
+            };
+            let run = core::iter::once(run);
+            // SAFETY: the lengths are checked above, and `y` is borrowed until
+            // the launch is on `stream`, which orders it.
+            return unsafe { self.plain(stream, planes, None, run, &[], rows, k) };
         }
         let (n_i, k_i) = (n_rows as i32, k as i32);
         let mut l = Cuda::launch(stream, &self.gemv[format][rows - 1]);

@@ -3915,6 +3915,27 @@ without the codebook formats. With all in one the kernel for one row takes
 slower: the medians of three rounds at three lengths, in both of two
 interleaved pairs.
 
+Matrices in Q8_0 and floats alone, which are all that an `MXFP4_MOE` file has
+outside its experts, have kernels of their own for one row and for four
+(`plain.cuh`). Q8_0 needs no unpacking, so such a launch is reads and what it
+waits for between them, and the registers that the other formats' unpacking
+takes go into waiting less. One row asks for the weights of a trip a trip
+ahead. Four ask for everything a trip reads before they wait for the first of
+it. How many blocks a processor holds is as much of it: five with one row and
+three with four, which the kernels are compiled for, and more of either is
+slower. One RTX 8000, half of a layer's matrices, us a launch
+(`bench_nemo_gemv`), and ms a pass of a tensor split (`bench_nemo_mtp` behind
+3,227 tokens, two loads of each in the order old, new, new, old, medians of
+six):
+
+| | one row | four rows |
+| --- | ---: | ---: |
+| a recurrent layer's projections, 30 MB | 58.5 → 54.4 | 58.2 → 57.3 |
+| an attention layer's, 15 MB | 32.7 → 30.0 | 33.8 → 32.5 |
+| a dense block's, 20 MB each, up | as it was | 48.4 → 40.7 |
+| and down | as it was | 46.4 → 39.6 |
+| **a pass** | **7.05 → 6.91** | **10.26 → 9.99** |
+
 ## `nemochonk`: a recurrent layer of 24 heads is short of warps, not of lanes
 
 The scan walks a pass's rows one after another with the state in registers,
@@ -4830,7 +4851,10 @@ Each row gives the decisive measurement and why it lost.
 | `nemochonk` narrow passes with the experts' router launched before the mixer's products, which it otherwise waits behind for some 40 us (WHY) | Ms a pass of one to four rows, medians of three, tensor split: **5.84, 7.73, 9.31, 11.08** as it is; the router first and on the mixer's stream 6.06, 7.79, 9.45, 11.50; the experts on the first stream and the mixer on the second 5.94, 7.70, 9.17, 11.16. By layer both lose more (6.79 → 7.24 and 7.02 at one row, 12.5 → 14.2 and 13.6 at three). What the router gains the mixer waits. |
 | `nemochonk` scan of half the heads with four columns a warp and twice the warps, so that more of the card works on it (WHY) | Prompts of 32,768, one run each: 5,862–5,875 tok/s against 5,874–**5,915** with eight. The experts beside it lose the room that it takes. |
 | `nemochonk` single narrow products of two to four rows with four matrix rows a warp, as the stacks have (WHY) | Ms a pass, tensor split: 8.34, 9.95 and 11.90 → **8.24, 9.97 and 11.87**: noise. They are done in one length of tile all the same, for one kernel in place of two. |
-| `nemochonk` stacks of narrow products (WHY) with kernels of their own for a file whose matrices are all Q8_0 (`MXFP4_MOE`), without the other formats, so that a thread has 64 to 80 registers in place of 128 to 168 and a processor twice the blocks at once | `MXFP4_MOE`, ms a pass of one to four rows, tensor split, two loads of each in the order old, new, new, old and three rounds a load, medians: **7.05, 8.13, 9.13, 10.29** as it is, 7.13, 8.25, 9.27, 10.76 with them; the same bits. nsys, a recurrent layer's projections 58.6 → 63.6 us at one row and 63.5 → 79.4 at four, the head 662 → 674 and 678 → 734. The head was at 94 to 96% of the bus already. More blocks at once put no more on it, and most likely crowd each other's activations out of L1, as `h4_gemv`'s do. |
+| `nemochonk` stacks of narrow products (WHY) with kernels of their own for a file whose matrices are all Q8_0 (`MXFP4_MOE`), without the other formats, so that a thread has 64 to 80 registers in place of 128 to 168 and a processor twice the blocks at once | `MXFP4_MOE`, ms a pass of one to four rows, tensor split, two loads of each in the order old, new, new, old and three rounds a load, medians: **7.05, 8.13, 9.13, 10.29** as it is, 7.13, 8.25, 9.27, 10.76 with them; the same bits. nsys, a recurrent layer's projections 58.6 → 63.6 us at one row and 63.5 → 79.4 at four, the head 662 → 674 and 678 → 734. The head was at 94 to 96% of the bus already. More blocks at once put no more on it, and most likely crowd each other's activations out of L1, as `h4_gemv`'s do. Kernels that take more registers for fewer blocks are what gains (WHY). |
+| `nemochonk` kernels for Q8_0 alone (WHY) with two and with three rows too | The launches by themselves gain: a recurrent layer's projections 56.8 → 55.0 us at two rows, a dense block's up projection 43.1 → 38.2 at three. The pass does not, two loads of each, medians of six: **8.12 and 9.12 ms** without, 8.14 and 9.15 with them. Of three rows the stack of many matrices is slower even alone, 55.7 → 57.0. |
+| `nemochonk` narrow Q8_0 products as `hy_v4_flash` has them (`h4_gemv`): warps that take the next rows when they are through with theirs, from activations in fp32 | All products of a pass of half of every layer, `bench_nemo_gemv`, one RTX 8000, ms at one, two and four rows: **4.31, 4.35, 4.77** as they were, 4.87, 5.32, 6.69. `h4_gemv` itself on four of these shapes at one row: 55.8, 38.7, 38.5 and 18.7 us for 56.9, 37.5, 37.4 and 15.1. What it saves there is blocks that begin and end around large matrices, and these are small. |
+| `nemochonk` kernels for Q8_0 alone (WHY) with the weights a trip ahead at more than one row, with the activations of several rows staged in shared memory, or with the blocks that do not fit on the card at first given to the ones that do | The largest stack at two and four rows 59–65 and 69–76 us with the weights ahead, for 56.6 and 59.4: the activations push them out of L1 again. Staged, a pass's products take 4.47, 4.77 and 5.08 ms at two to four rows for 4.35, 4.44 and 4.78. The last blocks given to others: nothing for the largest stack, and an attention layer's 30.1 → 33.0 us. |
 | `nemochonk`'s MTP block with the head in its own file, Q8_0, in place of the model's Q4_K | The table in WHY: kept as often, within 0.03 of a token of three either way | 0.8 GiB for nothing |
 | `hy_v4_flash` narrow Q8_0 products (WHY) with a kernel compiled for each width of matrix, with the scales of eight rows side by side so that one load has them all, or with warps side by side over a row that walk down the columns | `bench_hy4_trunk`, the products of a step at half of each layer or whole: **12.20 ms** against 12.22 with widths known at run time; **12.11** against 12.20, for a seventeenth more memory; **14.5** against 14.0. The scale loads and the loop's arithmetic are not what a warp waits for. |
 | `hy_v4_flash` turn between two blocks in a wide pass (WHY) with two or three positions a block sharing one read of the gate, 393 KB a position from the second cache; with every load of a position asked for before any is waited on; with the gate in binary16 | `bench_hy4_trunk`, 2,048 positions, one RTX 8000: **650 us** as it is. Two and three positions a block of 256 threads **887** and **1,096**, and spilled at 512; all loads first **635–641**, which is not worth a second kernel; that with the gate in binary16 **709**, for the conversions. The same traffic with no arithmetic in it is 433–460. |

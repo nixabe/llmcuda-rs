@@ -9,10 +9,13 @@ use std::sync::Arc;
 use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
+use llmcuda_cuda::comm::WireOut;
 use llmcuda_cuda::device::driver_available;
 use llmcuda_cuda::kernels::hgemm::{HalfWeight, HgemmKernels, HgemmPlan, LowBit, iq4xs_sequential};
 use llmcuda_cuda::kernels::muse::{Act22, MuseKernels, MuseWeight};
-use llmcuda_cuda::kernels::nemo::{NemoKernels, NemoWeight, StackRun, StackWeight};
+use llmcuda_cuda::kernels::nemo::{
+    GEMV_MAX_ROWS, NemoKernels, NemoWeight, PLAIN_ROWS, StackRun, StackWeight, WiredRun,
+};
 use llmcuda_gguf::GgmlType;
 use llmcuda_kernels::f16::round_through_f16;
 use llmcuda_kernels::iq_grids::{IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID};
@@ -473,6 +476,113 @@ fn a_stack_of_matrices_has_each_ones_own_bits() {
                 let alone: Vec<u32> = alone.copied().collect();
                 assert!(alone.iter().any(|&b| b != 0), "format {i} made nothing");
                 assert!(bits(out) == alone, "{rows} rows, format {i} of {picked:?}");
+            }
+        }
+    }
+}
+
+/// Whichever kernel has a stack of Q8_0 and floats, and however many rows of
+/// activations it has them with, a row's products are the bits of one row's
+/// with each matrix alone.
+#[test]
+fn the_kernels_of_q8_0_have_the_bits_of_one_row_alone() {
+    let Some((ctx, stream)) = device() else {
+        return;
+    };
+    let nemo = NemoKernels::new(&ctx).unwrap();
+    let mut rng = Xorshift64Star::new(67);
+    // Whole trips and an odd superblock behind one; runs shorter than a block.
+    for k in [1536, 768, 3072, 256] {
+        let sizes = [40, 12, 296];
+        let codes: Vec<_> = sizes
+            .iter()
+            .map(|n| {
+                let q: Vec<i8> = (0..n * k).map(|_| rng.next_u64() as i8).collect();
+                let step = |_| half::f16::from_f32(rng.next_f32_range(1e-4, 1e-2)).to_bits();
+                let d: Vec<u16> = (0..n * k / 32).map(step).collect();
+                let q = Cuda::upload(&stream, &q).unwrap();
+                (q, Cuda::upload(&stream, &d).unwrap())
+            })
+            .collect();
+        let brain = rng.vec_f32(20 * k, -0.1, 0.1);
+        let upper = |v: &f32| ((v.to_bits() >> 16) as u16).to_le_bytes();
+        let brain: Vec<u8> = brain.iter().flat_map(upper).collect();
+        let brain = Cuda::upload(&stream, &brain).unwrap();
+        let mut all: Vec<(StackWeight<'_>, usize)> = Vec::new();
+        for ((q, scales), n) in codes.iter().zip(sizes) {
+            all.push((StackWeight::Nemo(NemoWeight::Q8_0 { q, scales }), n));
+        }
+        all.insert(1, (StackWeight::Bf16(&brain), 20));
+        let x = rng.vec_f32(GEMV_MAX_ROWS * k, -3.0, 3.0);
+        let planes_of = |x: &[f32]| {
+            let rows = x.len() / k;
+            let x = Cuda::upload(&stream, x).unwrap();
+            let mut planes = Act22::new(&stream, rows * k).unwrap();
+            nemo.quantize(&stream, &x, &mut planes, rows, k).unwrap();
+            (x, planes)
+        };
+        let bits = |b: &CudaSlice<f32>| -> Vec<u32> {
+            let values = Cuda::download(&stream, b).unwrap();
+            values.iter().map(|v| v.to_bits()).collect()
+        };
+        // `[matrix][row]`, each from the matrix's own launch for one row.
+        let alone: Vec<Vec<Vec<u32>>> = all
+            .iter()
+            .map(|(w, n)| {
+                let of = |x: &[f32]| {
+                    let (x, planes) = planes_of(x);
+                    let mut y = Cuda::alloc_zeros::<f32>(&stream, *n).unwrap();
+                    match w {
+                        StackWeight::Bf16(b) => nemo.gemv_bf16(&stream, b, &x, &mut y, 1, *n, k),
+                        StackWeight::Nemo(w) => nemo.gemv(&stream, *w, &planes, &mut y, 1, *n, k),
+                        _ => unreachable!("there is no other"),
+                    }
+                    .unwrap();
+                    bits(&y)
+                };
+                x.chunks(k).map(of).collect()
+            })
+            .collect();
+        for rows in 1..=GEMV_MAX_ROWS {
+            let (x, planes) = planes_of(&x[..rows * k]);
+            for picked in [0..4, 3..4, 0..1] {
+                let some = &all[picked.clone()];
+                for plain in [true, false] {
+                    let there = match plain {
+                        true => PLAIN_ROWS.contains(&rows),
+                        false => k % 512 == 0,
+                    };
+                    if !there {
+                        continue;
+                    }
+                    let outs: Vec<_> = some
+                        .iter()
+                        .map(|(_, n)| Cuda::alloc_zeros::<f32>(&stream, rows * n).unwrap())
+                        .collect();
+                    let runs = some.iter().zip(&outs).map(|(&(w, rows), out)| WiredRun {
+                        w,
+                        rows,
+                        some: rows,
+                        out: Cuda::address(out, &stream).raw(),
+                        apart: rows,
+                        to: WireOut::NONE,
+                    });
+                    let x = Some(&x);
+                    // SAFETY: every output has the products of its rows.
+                    unsafe {
+                        match plain {
+                            true => nemo.plain(&stream, &planes, x, runs, &[], rows, k),
+                            false => nemo.stack_formats(&stream, &planes, x, runs, &[], rows, k),
+                        }
+                    }
+                    .unwrap();
+                    for (i, out) in picked.clone().zip(&outs) {
+                        let want = alone[i][..rows].concat();
+                        assert!(want.iter().any(|&b| b != 0), "matrix {i} made nothing");
+                        let same = bits(out) == want;
+                        assert!(same, "k {k}, {rows} rows, plain {plain}: matrix {i}");
+                    }
+                }
             }
         }
     }

@@ -34,7 +34,7 @@
 //!   tokens drafted there are the text's, and the confidence of each. The
 //!   text is what the model says greedily, or what a prompt's file has behind
 //!   a `|`: one that was drawn, say.
-//! * `LLMCUDA_PROFILE_ROWS` is a number of rows to run 32 passes of, one
+//! * `LLMCUDA_PROFILE_ROWS` is a number of rows to run passes of, one
 //!   after another at the end of the first prompt, in place of all timing:
 //!   between the CUDA profiler's start and stop, for `nsys profile -t cuda
 //!   -c cudaProfilerApi`.
@@ -440,11 +440,14 @@ impl Rig {
         Ok((all, known))
     }
 
-    /// Passes of `rows` rows up to the end of `prompt`, for a profiler.
+    /// Passes of `rows` rows up to the end of `prompt`, for a profiler: as a
+    /// draft's rows are verified, or, of more than those, as a prompt's are
+    /// read.
     fn profile(&mut self, prompt: &[u32], rows: usize) -> Result<()> {
-        const PASSES: usize = 32;
         const WARM: usize = 4;
-        let timed = rows * (PASSES + WARM);
+        let wide = rows > GEMV_MAX_ROWS;
+        let passes = if wide { 8 } else { 32 };
+        let timed = rows * (passes + WARM);
         let from = prompt.len().checked_sub(timed).ok_or("a longer prompt")?;
         self.enter(&prompt[..from])?;
         let mut profiler = None;
@@ -455,13 +458,18 @@ impl Rig {
                 profiler = Some(Profiler::new()?);
                 started = Instant::now();
             }
+            if wide {
+                self.cards.run(&mut self.state, tokens, 0, None)?;
+                self.cards.follow(&self.mtp, &mut self.state, rows)?;
+                continue;
+            }
             self.cards.verify(&mut [&mut self.state], &[rows], tokens)?;
             self.cards.greedy(rows)?;
         }
         self.cards.synchronize()?;
-        let each = started.elapsed().as_secs_f64() * 1e3 / PASSES as f64;
+        let each = started.elapsed().as_secs_f64() * 1e3 / passes as f64;
         drop(profiler);
-        info!("{PASSES} passes of {rows} rows, {each:.2} ms each");
+        info!("{passes} passes of {rows} rows, {each:.2} ms each");
         Ok(())
     }
 

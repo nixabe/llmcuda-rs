@@ -246,6 +246,9 @@ impl<'a, P: Place> Loader<'a, P> {
     ) -> Res<Matrix> {
         let (ty, bytes) = self.tensor(name, all * width)?;
         let (row, k) = (bytes.len() / all, cols.len());
+        // Of the whole tensor and not of a card's half: what a matrix is kept
+        // as decides which rows the cards send each other.
+        let is_bf16 = ty == GgmlType::F32 && is_bf16(bytes);
         let at = |col: usize| row * col / width;
         let part;
         let (bytes, name) = match some {
@@ -290,7 +293,7 @@ impl<'a, P: Place> Loader<'a, P> {
                 Format::Bf16(self.place(name, bytes.len(), || bytes.to_vec())?, exponent)
             }
             // The router: bf16 in every value, and so kept as that.
-            GgmlType::F32 if rows >= FEWEST && is_bf16(bytes) && k.is_multiple_of(128) => {
+            GgmlType::F32 if rows >= FEWEST && is_bf16 && k.is_multiple_of(128) => {
                 let halves = upper_halves(bytes);
                 let exponent = bf16_half_exponent(&halves);
                 Format::Bf16(self.place(name, rows * k * 2, || halves)?, exponent)

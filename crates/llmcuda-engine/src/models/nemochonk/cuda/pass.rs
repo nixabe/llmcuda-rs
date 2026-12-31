@@ -94,6 +94,9 @@ pub struct NemoPass {
     /// launches, and what the routed experts make meanwhile.
     pub(super) later: Cell<Option<LastProduct>>,
     pub(super) made: Option<Made>,
+    /// Rows of logits written by the last pass (zero before any pass or after
+    /// one that did not run the head or reused the scratch).
+    pub(super) logits_rows: Cell<usize>,
 }
 
 impl NemoPass {
@@ -105,6 +108,7 @@ impl NemoPass {
     /// The memory a pass works in. Between passes it is anyone's, and what
     /// the last one left there, its logits among it, is gone then.
     pub(super) fn scratch(&self) -> &Scratch {
+        self.logits_rows.set(0);
         &self.scratch
     }
 
@@ -209,6 +213,7 @@ impl NemoPass {
         if let Some(drafts) = &mut self.drafts {
             drafts.begin(turns.iter().map(|turn| turn.rows));
         }
+        self.logits_rows.set(0);
         Ok(())
     }
 
@@ -238,6 +243,11 @@ impl NemoPass {
         self.scratch.get(stream, &self.parts.logits)
     }
 
+    /// Rows of logits written by the last pass.
+    pub(super) fn logits_rows(&self) -> usize {
+        self.logits_rows.get()
+    }
+
     /// The likeliest token of each of the first `rows` rows of logits.
     pub fn greedy(
         &mut self,
@@ -245,6 +255,12 @@ impl NemoPass {
         model: &NemoModel,
         rows: usize,
     ) -> Res<Chosen> {
+        if rows > self.logits_rows.get() {
+            return Err(err(format!(
+                "asked for {rows} greedy rows, and the last pass left {}",
+                self.logits_rows.get()
+            )));
+        }
         let mut host = Chosen::from_elem(0, rows);
         let logits = self.scratch.get(stream, &self.parts.logits);
         let mut ids = self.scratch.get(stream, &self.parts.ids);
@@ -299,6 +315,7 @@ impl NemoPass {
         if rows == 0 || rows > self.width || first + rows > state.capacity {
             return Err(err(format!("a layer over {rows} rows")));
         }
+        self.logits_rows.set(0);
         let mut h = self.scratch.get(stream, &self.parts.h);
         Cuda::copy_from_host(stream, streams, &mut h, 0).map_err(err)?;
         self.enter(stream, model, l, rows, None)?;
@@ -348,6 +365,7 @@ impl NemoPass {
         rows: usize,
         aid: Option<&mut Aid<'_>>,
     ) -> Res<()> {
+        self.logits_rows.set(0);
         let head = model.head.as_ref();
         let head = head.ok_or_else(|| err("the head is on another card"))?;
         let n = model.hidden();
@@ -370,6 +388,8 @@ impl NemoPass {
         match shared {
             Some(_) => p.run_all(&self.last, &[(&head.output, &self.parts.logits)]),
             None => p.run(&head.output, &self.last, &self.parts.logits),
-        }
+        }?;
+        self.logits_rows.set(rows);
+        Ok(())
     }
 }

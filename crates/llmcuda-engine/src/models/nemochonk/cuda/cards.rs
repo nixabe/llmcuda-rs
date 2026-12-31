@@ -466,7 +466,9 @@ impl NemoCards {
     pub fn logits(&self, row: usize, into: &mut [f32]) -> Res<()> {
         let NemoCard { stream, pass, .. } = self.last();
         let logits = pass.logits(stream);
-        let at = row_at(row, self.vocab(), logits.len(), into.len());
+        let vocab = self.vocab();
+        let held = pass.logits_rows().saturating_mul(vocab).min(logits.len());
+        let at = row_at(row, vocab, held, into.len());
         let copied = at.and_then(|at| Cuda::copy_to_host(stream, &logits, at, into).map_err(err));
         self.settled(copied)
     }
@@ -487,7 +489,8 @@ impl NemoCards {
         let NemoCard { stream, pass, .. } = self.last();
         let logits = pass.logits(stream);
         let (to, vocab) = (&mut into.0, self.vocab());
-        let there = row_at(row, vocab, logits.len(), Cuda::host_len(to)).and_then(|at| {
+        let held = pass.logits_rows().saturating_mul(vocab).min(logits.len());
+        let there = row_at(row, vocab, held, Cuda::host_len(to)).and_then(|at| {
             Cuda::copy_to_pinned(stream, &logits, at, to, 0, vocab)
                 // For the stream and not for the buffer, which puts the
                 // thread to sleep: a step is over before it has woken up.

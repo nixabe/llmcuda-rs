@@ -457,6 +457,21 @@ fn read_both_ways(cards: &mut NemoCards) -> Vec<Vec<f32>> {
         let there = cards.logits_on_host(0, &mut room).unwrap();
         assert!(same(there, &seen[seen.len() - 1]), "a row after errors");
     }
+    // Shrinking from six rows to one invalidates rows 1..6; a cache-only pass
+    // invalidates row 0 as well.
+    let one = tokens(2, 1);
+    cards.run(&mut sequence, &one, 1, None).unwrap();
+    cards.logits(0, &mut own).unwrap();
+    let there = cards.logits_on_host(0, &mut room).unwrap();
+    assert!(same(there, &own), "row 0 after one-row pass");
+    assert!(cards.logits(1, &mut own).is_err());
+    assert!(cards.logits_on_host(1, &mut room).is_err());
+    assert!(cards.greedy(2).is_err());
+    let unread = tokens(3, WIDTH);
+    cards.read(&mut sequence, &unread).unwrap();
+    assert!(cards.logits(0, &mut own).is_err());
+    assert!(cards.logits_on_host(0, &mut room).is_err());
+    assert!(cards.greedy(1).is_err());
     seen
 }
 

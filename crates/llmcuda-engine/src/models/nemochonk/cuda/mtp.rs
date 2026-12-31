@@ -471,8 +471,6 @@ impl NemoPass {
         }
         let n = model.hidden();
         let mut drafts: SmallVec<[&mut DraftState; DRAFTED_TOGETHER]> = SmallVec::new();
-        let mut embeddings = core::mem::take(&mut self.embeddings);
-        embeddings.clear();
         for (state, tokens) in states.iter_mut().zip(tokens) {
             let position = state.position;
             let draft = state.draft.as_mut().ok_or_else(|| err("no draft state"))?;
@@ -480,10 +478,13 @@ impl NemoPass {
             if tokens.is_empty() || tokens.len() != draft.unread {
                 return Err(err("not every row a sequence is drafted from"));
             }
-            for &t in *tokens {
-                model.embedding(t, &mut embeddings);
-            }
             drafts.push(draft);
+        }
+        // Nothing returns early between here and where they are put back.
+        let mut embeddings = core::mem::take(&mut self.embeddings);
+        embeddings.clear();
+        for &t in tokens.iter().copied().flatten() {
+            model.embedding(t, &mut embeddings);
         }
         let trunk = drafts.iter().map(|draft| (&draft.trunk, draft.unread));
         let trunk: SmallVec<[_; DRAFTED_TOGETHER]> = trunk.collect();

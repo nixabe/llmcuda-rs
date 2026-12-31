@@ -2880,6 +2880,15 @@ One card, `-c 405504 -s 3`, 200 tokens after a ~2K prompt, median inter-token la
 
 Rounds agree within 0.04 ms at one session and 0.13 ms at three. A sampled token is 9.3% and 14.9% faster than it was. What remains is one row copy and one synchronize per sampled sequence per step; `top_k = 0` still takes the full-vocabulary path. The serving tables above were taken at temperature 1.0 before this, so their decode rows carry the old cost.
 
+On `nemochonk` the row is a megabyte, 262,144 logits, and lands in page-locked
+memory as well. How it is waited for matters as much: a buffer's event puts the
+thread to sleep, and it wakes later than the copy saves. Behind 5.7 ms of other
+work, a program of its own, us over that work: into pageable memory 335–400,
+page-locked with the event 377–433, page-locked with the stream waited for
+**136–141**. In the model a step whose logits come to the host took 0.34–0.37 ms
+more than a greedy one, 0.27–0.41 with the event, and takes **0.10–0.12** more
+now (`bench_nemo_read`, three loads of each).
+
 ## Speculative decode: exact arithmetic before acceptance
 
 Seven drafters (five n-gram policies, MTP, DFlash) feed one batched verify pass, and acceptance requires equality with the target, so verify reproduces decode arithmetic at every width: exact four-row GDN projection slices, FP32 attention projections, and per-query decode attention even past prefill thresholds. Regression tests cover three 49-row windows, mixed acceptance and recurrent rollback.
@@ -4115,6 +4124,45 @@ six):
 | and down | as it was | 46.4 → 39.6 |
 | **a pass** | **7.05 → 6.91** | **10.26 → 9.99** |
 
+A matrix that is launched by itself asks a trip ahead too where it meets one
+row (`nemo_gemv_q8_r1`). In the stack's kernel that had brought nothing for one
+matrix, but its own launch does not have to find which matrix a block has. Us a
+launch, 3,072 rows of 4,096, 2,048 and 768 columns: 26.3 → 25.1, 14.5 → 13.9 and
+7.0 → 6.6. The indexer's queries, 512 rows of 3,072, are fewer blocks than there
+are processors and only wait: 9.9 → 5.9. So does the product that has the
+streams' step in its launch (`nemo_last`). `bench_nemo_mtp`, `MXFP4_MOE` over two
+cards by tensor, a pass of one row, three rounds of a load each in changing
+order, the ranges, ms:
+
+| Tokens in | as it was | by itself | with its step too |
+| ---: | ---: | ---: | ---: |
+| 3,223 | 6.85 | 6.80–6.81 | **6.78–6.79** |
+| 262,136 | 7.49–7.50 | 7.45–7.46 | **7.43–7.44** |
+
+## `nemochonk`: a prompt's piece ends where nothing more of it is read
+
+As on HIP ([above](#qwen4exp-and-muse-glimmer-on-hip-a-piece-nobody-samples-from-stops-at-the-last-layers-caches)),
+only a prompt's last piece is sampled from. The last layer here is a recurrent
+one, so an earlier piece has to go through its convolution and its scan, whose
+history and state the next piece begins with. What it reads out, the gate on
+that, the output projection, the dense block of 12,288 behind it and the
+streams' last step feed nobody, and `NemoCards::read` leaves them out. An MTP
+block reads the trunk's last row at every position, so with one loaded every
+piece still runs whole, and this brings nothing.
+
+`MXFP4_MOE` over two cards by tensor, `q8_0`, dense weights kept in binary16,
+no block, 16,384 tokens in passes of 2,048 (`bench_nemo_read`, both ways in
+turns, three loads, the medians of three): 7,465, 7,439 and 7,436 → **7,540,
+7,522 and 7,525 tok/s**, the same logits to the bit. A prompt of one pass gains
+nothing.
+
+**Two cards with half of every layer read a token's embedding once.** The table
+is in host memory and its rows are turned into fp32 there, and each card's pass
+did it for itself, the second after the first. Both take one reading now. Longer
+prompts do not show it, for the host is ahead of the cards there; one pass of
+2,044 tokens does, three loads of each in turns, medians without a load's first:
+7,556, 7,465 and 7,561 → **7,815, 7,650 and 7,680 tok/s**.
+
 ## `nemochonk`: a recurrent layer of 24 heads is short of warps, not of lanes
 
 The scan walks a pass's rows one after another with the state in registers,
@@ -5146,6 +5194,10 @@ Each row gives the decisive measurement and why it lost.
 | `nemochonk` narrow Q8_0 products as `hy_v4_flash` has them (`h4_gemv`): warps that take the next rows when they are through with theirs, from activations in fp32 | All products of a pass of half of every layer, `bench_nemo_gemv`, one RTX 8000, ms at one, two and four rows: **4.31, 4.35, 4.77** as they were, 4.87, 5.32, 6.69. `h4_gemv` itself on four of these shapes at one row: 55.8, 38.7, 38.5 and 18.7 us for 56.9, 37.5, 37.4 and 15.1. What it saves there is blocks that begin and end around large matrices, and these are small. |
 | `nemochonk` kernels for Q8_0 alone (WHY) with the weights a trip ahead at more than one row, with the activations of several rows staged in shared memory, or with the blocks that do not fit on the card at first given to the ones that do | The largest stack at two and four rows 59–65 and 69–76 us with the weights ahead, for 56.6 and 59.4: the activations push them out of L1 again. Staged, a pass's products take 4.47, 4.77 and 5.08 ms at two to four rows for 4.35, 4.44 and 4.78. The last blocks given to others: nothing for the largest stack, and an attention layer's 30.1 → 33.0 us. |
 | `nemochonk` dense block's activation in the launch of the product that makes its input, as the streams' step is in its product's (WHY) | `MXFP4_MOE` over two cards by tensor, the two in turns on one load, four rounds, the same bits, ms at one to six rows: 6.88, 8.07, 9.06, 9.96, 10.88 and 11.57 without, 6.90, 8.05, 9.08, 9.92, 10.86 and 11.60 with it; with the step's merge as well, 6.86, 8.03, 8.98, 9.76, 10.36 and 11.04, and 6.90, 8.01, 8.99, 9.68, 10.32 and 11.09. The routed experts read their weights beside it: a gap between two launches of the first stream is none on the bus. |
+| `nemochonk` lists of a pick at depth (WHY) with the places a row's eight lanes take in a step asked for at once, a ballot and one `atomicAdd` in place of one an entry | `bench_nemo_pick`, three interleaved pairs, the same picks. A prompt's 1,024 rows, ms a layer at 32,768, 262,144 and 1,048,000 positions: 0.98, **4.04–4.06** and **15.17–15.19** as it is, 0.95, 4.17–4.20 and 15.60–15.64 with it. One row on one card at 262,144: **156** us, 161 with it. On real text 1 to 2% of 262,144 positions reach a floor (WHY), so few steps have two of a row to put together, and every step pays for the ballots. |
+| `nemochonk` attention (WHY) that leaves a head's sums as they are in a window where no head of the warp has a new maximum, for the factor is one there: a vote of the warp in place of 64 products | `bench_nemo_mtp`, `MXFP4_MOE` over two cards by tensor, `q8_0`, three rounds of a load each in changing order, the same registers to a block. A prompt of 262,136 tokens at **6,961–6,986** tok/s as it is, 6,953–6,987 with it. A pass of five and six rows, 3,223 tokens in, 10.13–10.14 and 10.83–10.85 ms, and 10.19–10.21 and 10.88–10.90 with it. The products stand between those of the tensor cores, which are what a window takes, and most likely go where those leave the pipe free. The vote does not. |
+| `nemochonk` embeddings of a narrow pass by way of page-locked memory, as a wide pass's go | One row, the two in turns on one load, three loads at 2,044 and 16,384 tokens, 300 steps of each: **6.773–6.798** and **6.938–6.968** ms from ordinary memory, 6.786–6.822 and 6.944–6.989 with it, slower in each. The driver takes up to 64 KiB with the call itself, and the buffer costs an event waited for and one recorded. Of six rows, 72 KiB, it would save 5 to 8 us of 11 ms. |
+| `nemochonk` dense matrices kept in binary16 (WHY) in the order of their formats, those of Q4_K, IQ4_XS and the codebooks before Q8_0, for a card without room for all | To save is what turning them takes a pass. A GiB of 4,608 × 3,072 kept, ms, either of two cards: Q8_0 **3.14**, Q6_K 2.93, Q4_K 2.76, IQ4_XS and IQ3_S 2.63. The kernel is bound by the bus, and Q8_0 has the most bytes to read, so that order is the wrong way round. The right one has little to do: `MXFP4_MOE` has Q8_0 alone, and of `Q4_K_M` a GiB of Q6_K in place of Q4_K is 0.17 ms of a pass of some 290. |
 | `nemochonk` words between kernels and between cards written with plain stores in place of volatile ones, which are strong ones to the system in the SASS | One load of each, two rounds: 6.86, 7.97, 8.94, 9.62, 10.28 and 11.06 ms with strong stores, 6.86, 7.97, 8.95, 9.65, 10.28 and 11.05 with weak ones. |
 | `nemochonk`'s MTP block with the head in its own file, Q8_0, in place of the model's Q4_K | The table in WHY: kept as often, within 0.03 of a token of three either way | 0.8 GiB for nothing |
 | `hy_v4_flash` narrow Q8_0 products (WHY) with a kernel compiled for each width of matrix, with the scales of eight rows side by side so that one load has them all, or with warps side by side over a row that walk down the columns | `bench_hy4_trunk`, the products of a step at half of each layer or whole: **12.20 ms** against 12.22 with widths known at run time; **12.11** against 12.20, for a seventeenth more memory; **14.5** against 14.0. The scale loads and the loop's arithmetic are not what a warp waits for. |

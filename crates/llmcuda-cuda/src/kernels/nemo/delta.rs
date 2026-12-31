@@ -76,18 +76,13 @@ pub struct DeltaKept<'a> {
 pub const DELTA_KEY: usize = 128;
 pub const DELTA_VALUE: usize = 64;
 pub const DELTA_STEPS: usize = 3;
-/// Floats a token leaves a head after the convolution. Mirrors `ND_REC`.
+/// Floats a head has of a token: its query, its keys and its values. Mirrors
+/// `ND_REC`.
 pub const DELTA_RECORD: usize = DELTA_KEY + DELTA_STEPS * (DELTA_KEY + DELTA_VALUE);
-/// What the scan has beside a record: `ND_GATE`.
-const DELTA_GATES: usize = 12;
-/// Columns of a head's state that a warp of the scan has. Mirrors
-/// `ND_COLS`.
-const SCAN_COLS: usize = 8;
-/// Warps of a block of it: half of a head's.
-const SCAN_WARPS: usize = 4;
-/// Rows of a head that a block of the convolution walks down. Mirrors
-/// `ND_RUN`.
-const CONV_RUN: usize = 16;
+/// Rows that a wide pass takes the rule through at a time, and the words that
+/// a head has of so many. Mirror `NC_T` and `NC_WORDS` of `chunk.cuh`.
+const CHUNK_ROWS: usize = 16;
+const CHUNK_WORDS: usize = 6820;
 
 /// The three projections of a pass's rows, as computed: the queries
 /// `[rows][heads * 128]`, the keys and the values `[rows][3][heads][..]`.
@@ -154,10 +149,9 @@ fn check(
 }
 
 impl NemoKernels {
-    /// Floats [`Self::delta`] works in for `rows` rows: a record a head of
-    /// each, and its gates and products of keys.
+    /// Floats [`Self::delta`] works in for `rows` rows.
     pub fn delta_workspace(rows: usize, heads: usize) -> usize {
-        rows * heads * (DELTA_RECORD + DELTA_GATES)
+        rows.div_ceil(CHUNK_ROWS) * heads * CHUNK_WORDS
     }
 
     /// The recurrent layer from its projections to its output projection's
@@ -166,7 +160,11 @@ impl NemoKernels {
     /// `conv::causal_depthwise_conv1d`, SiLU, `nemochonk::delta_product` a
     /// token, then the gated norm a head.
     ///
-    /// `mixed` is scratch of [`Self::delta_workspace`] floats and `out` of
+    /// The rule's products are on the tensor cores, their operands rounded to
+    /// binary16 and their sums in fp32, and so are the state it leaves and
+    /// the output. How the rows are cut into passes changes their last bits.
+    ///
+    /// `chunks` is scratch of [`Self::delta_workspace`] floats and `out` of
     /// `rows * heads *` [`DELTA_VALUE`], which is left holding the rule's own
     /// output.
     #[allow(clippy::too_many_arguments)]
@@ -177,27 +175,28 @@ impl NemoKernels {
         r: DeltaRates<'_>,
         w: DeltaWeights<'_>,
         of: DeltaCarried<'_>,
-        mixed: &mut CudaSlice<f32>,
+        chunks: &mut CudaSlice<f32>,
         out: &mut CudaSlice<f32>,
         rows: usize,
         heads: usize,
     ) -> Result<(), InklingError> {
         let DeltaCarried { hist, state } = of;
-        self.delta_records(stream, x, r, w, hist, mixed, rows, heads)?;
-        self.delta_scan(stream, mixed, state, out, rows, heads)
+        self.delta_chunks(stream, x, r, w, hist, chunks, rows, heads)?;
+        self.delta_chain(stream, chunks, state, out, rows, heads)
     }
 
-    /// The first part of [`Self::delta`]: what the rule reads of every row,
-    /// into `mixed`, and the history moved on.
+    /// The first part of [`Self::delta`]: the convolution, and what is of
+    /// sixteen rows alone, into `chunks`; and the history moved on. It has
+    /// the whole card.
     #[allow(clippy::too_many_arguments)]
-    pub fn delta_records(
+    pub fn delta_chunks(
         &self,
         stream: &Arc<CudaStream>,
         x: DeltaInputs<'_>,
         r: DeltaRates<'_>,
         w: DeltaWeights<'_>,
         hist: &mut CudaSlice<f32>,
-        mixed: &mut CudaSlice<f32>,
+        chunks: &mut CudaSlice<f32>,
         rows: usize,
         heads: usize,
     ) -> Result<(), InklingError> {
@@ -205,16 +204,15 @@ impl NemoKernels {
         check(x, r, w, rows, heads)?;
         need("delta history", hist.len(), 3 * channels)?;
         need(
-            "delta mixed",
-            mixed.len(),
+            "delta chunks",
+            chunks.len(),
             Self::delta_workspace(rows, heads),
         )?;
         if rows == 0 {
             return Ok(());
         }
         let (heads_i, rows_i) = (heads as i32, rows as i32);
-        let gates = Cuda::address(&*mixed, stream).raw() + (4 * rows * channels) as u64;
-        let mut l = Cuda::launch(stream, &self.conv);
+        let mut l = Cuda::launch(stream, &self.chunk);
         l.arg(x.q)
             .arg(x.k)
             .arg(x.v)
@@ -224,14 +222,13 @@ impl NemoKernels {
             .arg(r.beta)
             .arg(w.dt)
             .arg(w.a)
-            .arg(&mut *mixed)
-            .arg(&gates)
+            .arg(chunks)
             .arg(&heads_i)
             .arg(&rows_i)
             .arg(&w.decay_min);
-        // SAFETY: a block a run of rows of a head, and the gates behind the
-        // records in `mixed`, lengths checked above.
-        unsafe { l.launch(cfg((heads, rows.div_ceil(CONV_RUN), 1), 192, 0)) }?;
+        // SAFETY: a block a head's chunk, which is its own; lengths checked
+        // above.
+        unsafe { l.launch(cfg((heads, rows.div_ceil(CHUNK_ROWS), 1), 256, 0)) }?;
         let mut l = Cuda::launch(stream, &self.carry);
         l.arg(x.q)
             .arg(x.k)
@@ -244,22 +241,24 @@ impl NemoKernels {
         Ok(())
     }
 
-    /// The rest of it: the rule over the rows, one after another.
+    /// The rest of it: the state through the chunks, one after another, and
+    /// what the queries read of it.
     ///
-    /// It takes its time for the order of the rows and not for the card, most
-    /// of which is free for a kernel that begins behind it on another stream.
-    pub fn delta_scan(
+    /// It takes its time for the order of the chunks and not for the card: a
+    /// head has a processor, and the others are free for a kernel that begins
+    /// beside it on another stream.
+    pub fn delta_chain(
         &self,
         stream: &Arc<CudaStream>,
-        mixed: &CudaSlice<f32>,
+        chunks: &CudaSlice<f32>,
         state: &mut CudaSlice<f32>,
         out: &mut CudaSlice<f32>,
         rows: usize,
         heads: usize,
     ) -> Result<(), InklingError> {
         need(
-            "delta mixed",
-            mixed.len(),
+            "delta chunks",
+            chunks.len(),
             Self::delta_workspace(rows, heads),
         )?;
         need("delta state", state.len(), heads * DELTA_KEY * DELTA_VALUE)?;
@@ -268,19 +267,11 @@ impl NemoKernels {
             return Ok(());
         }
         let (heads_i, rows_i) = (heads as i32, rows as i32);
-        let records = 4 * rows * heads * DELTA_RECORD;
-        let gates = Cuda::address(mixed, stream).raw() + records as u64;
-        let mut l = Cuda::launch(stream, &self.scan);
-        l.arg(mixed)
-            .arg(&gates)
-            .arg(state)
-            .arg(out)
-            .arg(&heads_i)
-            .arg(&rows_i);
-        // SAFETY: a block its own columns of the state; every length checked
-        // above.
-        let blocks = DELTA_VALUE / (SCAN_COLS * SCAN_WARPS);
-        unsafe { l.launch(cfg((heads, blocks, 1), 32 * SCAN_WARPS as u32, 0)) }?;
+        let mut l = Cuda::launch(stream, &self.chain);
+        l.arg(chunks).arg(state).arg(out).arg(&heads_i).arg(&rows_i);
+        // SAFETY: a block a head, which has its own state and columns of the
+        // output; every length checked above.
+        unsafe { l.launch(cfg((heads, 1, 1), 256, 0)) }?;
         Ok(())
     }
 
@@ -326,10 +317,11 @@ impl NemoKernels {
         Ok(())
     }
 
-    /// [`Self::delta`] and [`Self::gated_norm`] in one launch, the same bits,
-    /// for a pass so narrow that each of their four is over before the next
-    /// has begun, of the rows of one sequence or of several, `runs`, one's
-    /// after the other's; and `kept`, what is carried after each row.
+    /// [`Self::delta`] and [`Self::gated_norm`] in one launch, for a pass so
+    /// narrow that each of their four is over before the next has begun, of
+    /// the rows of one sequence or of several, `runs`, one's after the
+    /// other's; and `kept`, what is carried after each row. All in fp32, a
+    /// row at a time: a row has the same bits however they are cut.
     #[allow(clippy::too_many_arguments)]
     pub fn delta_narrow(
         &self,

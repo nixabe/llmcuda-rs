@@ -40,8 +40,8 @@ struct RecurrentParts {
     gate: Part<f32>,
     alpha: Part<f32>,
     beta: Part<f32>,
-    /// The convolved inputs.
-    mixed: Part<f32>,
+    /// What a wide pass's chain of chunks reads.
+    chunks: Part<f32>,
 }
 
 /// Where an attention works.
@@ -101,7 +101,7 @@ impl MixerPlan {
             gate: to.part(width * h * DELTA_VALUE),
             alpha: to.part(width * h),
             beta: to.part(width * h * DELTA_STEPS),
-            mixed: to.part(NemoKernels::delta_workspace(width, h)),
+            chunks: to.part(NemoKernels::delta_workspace(width, h)),
         });
         let (attention, index_in) = to.over(|to| {
             let parts = AttentionParts {
@@ -221,12 +221,19 @@ impl MixerPass {
                 .ok_or_else(|| err("a wide pass of several sequences"))?
                 .of;
             let DeltaCarried { hist, state } = carried;
-            let (mut mixed, mut read) = (p.get(&to.mixed), p.get(&self.read));
-            k.delta_records(
-                stream, projected, rates, weights, hist, &mut mixed, rows, heads,
+            let (mut chunks, mut read) = (p.get(&to.chunks), p.get(&self.read));
+            k.delta_chunks(
+                stream,
+                projected,
+                rates,
+                weights,
+                hist,
+                &mut chunks,
+                rows,
+                heads,
             )?;
             meanwhile(p)?;
-            k.delta_scan(stream, &mixed, state, &mut read, rows, heads)?;
+            k.delta_chain(stream, &chunks, state, &mut read, rows, heads)?;
             let mut half = p.get(&self.out.half);
             k.gated_norm(
                 stream,

@@ -29,6 +29,7 @@ use llmcuda_backend::Gemm;
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::kernels::pixtral::PixtralKernels;
 use llmcuda_cuda::kernels::vision::VisionKernels;
+use llmcuda_cuda::kernels::vision_attention::{RowRuns, VisionAttention};
 use llmcuda_gguf::GgufFile;
 use llmcuda_model::PixtralConfig;
 
@@ -39,9 +40,6 @@ use weights::Weights;
 
 /// Rows the feed-forward block takes at a time.
 const RUN: usize = 1024;
-/// Heads whose scores are held at once for an image of 1,024 tokens: more
-/// for a smaller one, down to one for a larger.
-const HEADS: usize = 4;
 /// Scratch offered to the library.
 const WORKSPACE_BYTES: usize = 4 << 20;
 
@@ -61,9 +59,8 @@ struct Parts {
     pixels: Part<u16>,
     embedded: Part<f32>,
     /// `[patches][queries, keys, values]`, and the attention's output.
-    qkv: Part<u16>,
-    mixed: Part<u16>,
-    scores: Part<f16>,
+    qkv: Part<f16>,
+    mixed: Part<f16>,
     /// `[RUN][gate, up]`, and what comes of them.
     gated: Part<f32>,
     inner: Part<u16>,
@@ -85,13 +82,7 @@ impl Parts {
             let elems = cfg.patch_elems() as usize;
             (to.part(patches * elems), to.part(patches * h))
         });
-        let (qkv, mixed, scores) = to.over(|to| {
-            (
-                to.part(patches * 3 * h),
-                to.part(patches * h),
-                to.part((HEADS * patches.min(4096).pow(2)).max(patches.pow(2))),
-            )
-        });
+        let (qkv, mixed) = to.over(|to| (to.part(patches * 3 * h), to.part(patches * h)));
         let (gated, inner) = to.over(|to| (to.part(run * 2 * f), to.part(run * f)));
         let (merged, adapted, out) =
             to.over(|to| (to.part(cells * h), to.part(cells * p), to.part(cells * p)));
@@ -105,7 +96,6 @@ impl Parts {
             embedded,
             qkv,
             mixed,
-            scores,
             gated,
             inner,
             merged,
@@ -134,6 +124,9 @@ pub struct NemoVision {
     scratch_bytes: usize,
     kernels: PixtralKernels,
     vision: VisionKernels,
+    attention: VisionAttention,
+    /// All of an image's rows, which attend to each other.
+    whole: RowRuns,
     library: <Cuda as Gemm>::GemmLibrary,
     /// By shape, as images bring them.
     plans: HashMap<encode::Product, <Cuda as Gemm>::GemmPlan>,
@@ -158,7 +151,11 @@ impl NemoVision {
         };
         let weights = Weights::load(stream, file, cfg, home)?;
         let (layout, parts) = plan(file, cfg, cells, on_demand)?;
+        let (heads, d) = (cfg.num_heads as usize, cfg.head_dim() as usize);
+        let attention = VisionAttention::new(ctx, heads, d).map_err(err)?;
         Ok(Self {
+            whole: attention.room(stream, parts.patches).map_err(err)?,
+            attention,
             cfg: *cfg,
             weights,
             parts,

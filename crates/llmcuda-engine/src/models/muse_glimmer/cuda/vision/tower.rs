@@ -7,6 +7,7 @@ use half::f16;
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::kernels::vision::VisionKernels;
+use llmcuda_cuda::kernels::vision_attention::{RowRuns, VisionAttention};
 use llmcuda_kernels::muse_vision::MuseVisionWeights;
 use llmcuda_model::MuseVisionConfig;
 
@@ -64,7 +65,10 @@ pub(super) struct Device {
     pub(super) qkv: CudaSlice<f16>,
     pub(super) attn: CudaSlice<f16>,
     pub(super) ffn: CudaSlice<f16>,
-    pub(super) scores: CudaSlice<f16>,
+    /// All rows, for the blocks that attend over them, and the windows of
+    /// the others.
+    pub(super) whole: RowRuns,
+    pub(super) windows: RowRuns,
     pub(super) mid_a: CudaSlice<f16>,
     pub(super) mid_b: CudaSlice<f16>,
     /// The adapter's output, tokens in window order.
@@ -82,7 +86,7 @@ pub struct MuseVisionForward {
     pub(super) stream: Arc<CudaStream>,
     pub(super) cfg: MuseVisionConfig,
     pub(super) max_patches: usize,
-    pub(super) head_chunk: usize,
+    pub(super) attention: VisionAttention,
     host: Option<Weights<Vec<f16>>>,
     pub(super) device: Option<Device>,
     pub(super) pos_embed_host: Vec<f32>,
@@ -289,7 +293,7 @@ impl MuseVisionForward {
             stream,
             cfg: *cfg,
             max_patches,
-            head_chunk: heads.min(4),
+            attention: VisionAttention::new(ctx, heads, d_head)?,
             host: Some(host),
             device: None,
             pos_embed_host: weights.pos_embed.clone(),
@@ -363,7 +367,8 @@ impl MuseVisionForward {
             qkv: Cuda::alloc_zeros(stream, rows * 3 * hidden)?,
             attn: Cuda::alloc_zeros(stream, rows * hidden)?,
             ffn: Cuda::alloc_zeros(stream, rows * ffn)?,
-            scores: Cuda::alloc_zeros(stream, self.head_chunk * rows * rows)?,
+            whole: self.attention.room(stream, rows)?,
+            windows: self.attention.room(stream, rows)?,
             mid_a: Cuda::alloc_zeros(stream, tokens * adapter)?,
             mid_b: Cuda::alloc_zeros(stream, tokens * adapter)?,
             out_f16: Cuda::alloc_zeros(stream, tokens * proj)?,

@@ -19,6 +19,12 @@ use crate::dev::{Cuda, CudaContext, CudaFunction, CudaSlice, CudaStream, DriverE
 #[derive(Debug)]
 pub struct GemmError(pub DriverError);
 
+/// The source of an attention in one kernel, which this backend has for no
+/// size of head: it runs the three steps.
+pub(super) fn fused_attention(_head_dim: usize) -> Option<(String, usize)> {
+    None
+}
+
 /// The GEMM entry points, bound to one stream.
 pub(super) struct VisionGemm {
     stream: Arc<CudaStream>,

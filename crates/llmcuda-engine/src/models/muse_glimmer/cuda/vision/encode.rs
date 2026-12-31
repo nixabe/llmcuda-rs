@@ -162,7 +162,6 @@ impl MuseVisionForward {
     ) -> Result<(), VisionForwardError> {
         let cfg = self.cfg;
         let hidden = cfg.hidden_size as usize;
-        let heads = cfg.num_heads as usize;
         let d_head = cfg.head_dim() as usize;
         let ffn = cfg.ffn_size as usize;
         let patch_len = cfg.patch_elems() as usize;
@@ -202,7 +201,7 @@ impl MuseVisionForward {
             stage_f16,
             stage_pos,
             pos_embed_host,
-            head_chunk,
+            attention,
             plan,
             ..
         } = self;
@@ -295,8 +294,8 @@ impl MuseVisionForward {
             cfg.ln_eps,
         )?;
 
-        let scale = 1.0 / (d_head as f32).sqrt();
-        let whole = [rows];
+        attention.lay_out(stream, &mut d.whole, &[rows])?;
+        attention.lay_out(stream, &mut d.windows, &plan.windows)?;
         // The norms that read the scaled residual: see the module
         // documentation.
         let residual_eps = cfg.ln_eps * RESIDUAL_SCALE * RESIDUAL_SCALE;
@@ -335,45 +334,11 @@ impl MuseVisionForward {
             )?;
             // A global block attends over every row; a windowed one within
             // each window's run.
-            let segments: &[usize] = if cfg.is_global(il as u32) {
-                &whole
-            } else {
-                &plan.windows
+            let runs = match cfg.is_global(il as u32) {
+                true => &mut d.whole,
+                false => &mut d.windows,
             };
-            let mut r0 = 0usize;
-            for &len in segments {
-                let mut h0 = 0usize;
-                while h0 < heads {
-                    let chunk = (*head_chunk).min(heads - h0);
-                    let qkv_at = r0 * 3 * hidden + h0 * d_head;
-                    kernels.attn_scores(
-                        &d.qkv,
-                        qkv_at,
-                        qkv_at + hidden,
-                        &mut d.scores,
-                        len,
-                        3 * hidden,
-                        d_head,
-                        chunk,
-                        scale,
-                    )?;
-                    kernels.softmax_rows(stream, &mut d.scores, chunk * len, len)?;
-                    kernels.attn_output(
-                        &d.scores,
-                        &d.qkv,
-                        qkv_at + 2 * hidden,
-                        &mut d.attn,
-                        r0 * hidden + h0 * d_head,
-                        len,
-                        3 * hidden,
-                        hidden,
-                        d_head,
-                        chunk,
-                    )?;
-                    h0 += chunk;
-                }
-                r0 += len;
-            }
+            attention.run(kernels, stream, runs, &d.qkv, &mut d.attn)?;
             kernels.proj(
                 &d.attn,
                 &blk.out_w,

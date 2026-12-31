@@ -156,13 +156,13 @@ fn the_kernels_match_the_reference() {
                 .chain(q.iter().copied()),
         );
     }
-    let halves: Vec<u16> = qkv.iter().map(|&v| f16::from_f32(v).to_bits()).collect();
+    let halves: Vec<f16> = qkv.iter().map(|&v| f16::from_f32(v)).collect();
     let mut on_card = Cuda::upload(&stream, &halves).unwrap();
     kernels
         .rope(&stream, &mut on_card, gw * gh, hidden, gw, CFG.rope_theta)
         .unwrap();
     let got = Cuda::download(&stream, &on_card).unwrap();
-    let got: Vec<f32> = got.iter().map(|&v| f16::from_bits(v).to_f32()).collect();
+    let got: Vec<f32> = got.iter().map(|v| v.to_f32()).collect();
     let worst = got
         .iter()
         .zip(&want)

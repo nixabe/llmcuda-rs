@@ -37,6 +37,7 @@ use super::device::{Buffer, Context, Stream};
 use half::f16;
 
 use super::device::kernels::vision::VisionKernels;
+use super::device::kernels::vision_attention::{RowRuns, VisionAttention};
 use llmcuda_kernels::inkling_vision::{
     InklingVisionWeights, PreprocessedInklingImage, resized_position_embedding,
 };
@@ -83,7 +84,8 @@ struct Resident {
     qkv: Buffer<f16>,
     attn: Buffer<f16>,
     ffn: Buffer<f16>,
-    scores: Buffer<f16>,
+    /// All rows of an image, which attend to each other.
+    whole: RowRuns,
     pos_embed_img: Buffer<f16>,
     positions: Buffer<i32>,
     merged_mid: Buffer<f16>,
@@ -97,7 +99,7 @@ pub struct InklingVisionForward {
     stream: Arc<Stream>,
     cfg: InklingVisionConfig,
     max_patches: usize,
-    head_chunk: usize,
+    attention: VisionAttention,
 
     /// The weights on the host, kept only by a tower on demand.
     host: Option<Weights<Vec<f16>>>,
@@ -233,7 +235,6 @@ impl InklingVisionForward {
             })
             .collect::<Result<Vec<_>, VisionForwardError>>()?;
 
-        let head_chunk = heads.min(4);
         Ok(Self {
             host: Some(Weights {
                 patch_embed: plain(&weights.patch_embed),
@@ -258,7 +259,7 @@ impl InklingVisionForward {
             stream,
             cfg: *cfg,
             max_patches,
-            head_chunk,
+            attention: VisionAttention::new(ctx, heads, cfg.head_dim() as usize)?,
         })
     }
 
@@ -314,7 +315,7 @@ impl InklingVisionForward {
             qkv: Device::alloc_zeros(stream, rows * 3 * hidden)?,
             attn: Device::alloc_zeros(stream, rows * hidden)?,
             ffn: Device::alloc_zeros(stream, rows * ffn)?,
-            scores: Device::alloc_zeros(stream, self.head_chunk * rows * rows)?,
+            whole: self.attention.room(stream, rows)?,
             pos_embed_img: Device::alloc_zeros(stream, max_patches * hidden)?,
             positions: Device::alloc_zeros(stream, 2 * rows)?,
             merged_mid: Device::alloc_zeros(stream, max_tokens * merged)?,
@@ -350,7 +351,6 @@ impl InklingVisionForward {
     ) -> Result<&Buffer<f32>, VisionForwardError> {
         let cfg = self.cfg;
         let hidden = cfg.hidden_size as usize;
-        let heads = cfg.num_heads as usize;
         let d_head = cfg.head_dim() as usize;
         let ffn = cfg.ffn_size as usize;
         let patch_len = cfg.patch_elems() as usize;
@@ -382,7 +382,7 @@ impl InklingVisionForward {
             stage_pos,
             pos_embed_host,
             class_row,
-            head_chunk,
+            attention,
             ..
         } = self;
         let d = device.as_mut().expect("uploaded above");
@@ -452,7 +452,7 @@ impl InklingVisionForward {
             cfg.ln_eps,
         )?;
 
-        let scale = 1.0 / (d_head as f32).sqrt();
+        attention.lay_out(stream, &mut d.whole, &[rows])?;
         for blk in &d.w.blocks {
             kernels.layer_norm(
                 stream,
@@ -483,35 +483,7 @@ impl InklingVisionForward {
                 d_head,
                 cfg.rope_theta,
             )?;
-            let mut h0 = 0usize;
-            while h0 < heads {
-                let chunk = (*head_chunk).min(heads - h0);
-                kernels.attn_scores(
-                    &d.qkv,
-                    h0 * d_head,
-                    hidden + h0 * d_head,
-                    &mut d.scores,
-                    rows,
-                    3 * hidden,
-                    d_head,
-                    chunk,
-                    scale,
-                )?;
-                kernels.softmax_rows(stream, &mut d.scores, chunk * rows, rows)?;
-                kernels.attn_output(
-                    &d.scores,
-                    &d.qkv,
-                    2 * hidden + h0 * d_head,
-                    &mut d.attn,
-                    h0 * d_head,
-                    rows,
-                    3 * hidden,
-                    hidden,
-                    d_head,
-                    chunk,
-                )?;
-                h0 += chunk;
-            }
+            attention.run(kernels, stream, &mut d.whole, &d.qkv, &mut d.attn)?;
             // Output projection, layer scale folded in, onto the residual.
             kernels.proj(
                 &d.attn,

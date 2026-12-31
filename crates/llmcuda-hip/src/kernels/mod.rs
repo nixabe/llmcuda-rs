@@ -97,6 +97,10 @@ pub mod qwen4;
 #[allow(rustdoc::broken_intra_doc_links)]
 #[path = "../../../llmcuda-cuda/src/kernels/vision.rs"]
 pub mod vision;
+// Its documentation links to neighbours it has in the CUDA crate.
+#[allow(rustdoc::broken_intra_doc_links)]
+#[path = "../../../llmcuda-cuda/src/kernels/vision_attention.rs"]
+pub mod vision_attention;
 mod vision_gemm;
 
 /// The Rust source the ported kernels render, carried for the tests that

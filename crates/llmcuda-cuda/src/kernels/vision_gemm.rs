@@ -1,4 +1,5 @@
-//! The vision tower's f16 GEMMs on this backend: cuBLASLt.
+//! The vision tower's f16 GEMMs on this backend: cuBLASLt, and the kernel
+//! for its attention.
 //!
 //! [`super::vision`] is compiled for more than one backend and names its
 //! three contractions through this module; `super::vision` has why they go
@@ -13,6 +14,21 @@ use half::f16;
 
 /// What cuBLASLt refuses.
 pub(super) type GemmError = cudarc::cublaslt::result::CublasError;
+
+/// The source of [`super::vision_attention`]'s one kernel for heads of
+/// `head_dim`, and the query rows of a block of it; `None` where there is no
+/// such kernel. The sizes are those of the encoders there are.
+pub(super) fn fused_attention(head_dim: usize) -> Option<(String, usize)> {
+    // Output of 32 rows fits in a warp's registers up to 96 dimensions.
+    let groups = match head_dim {
+        64 | 72 | 96 => 2,
+        128 => 1,
+        _ => return None,
+    };
+    let source = include_str!("vision_attention.cuh");
+    let source = format!("#define VA_D {head_dim}\n#define VA_G {groups}\n{source}");
+    Some((source, 8 * 16 * groups))
+}
 
 /// A cuBLASLt handle bound to one stream.
 pub(super) struct VisionGemm {

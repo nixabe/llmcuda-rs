@@ -4,7 +4,7 @@
 //!
 //! The `qwen3vl_merger` tower ([`VisionForward`](super::VisionForward)) and
 //! Hy4.1-flash's are these blocks between an embedding and a projector of
-//! their own. The reference is [`llmcuda_kernels::vision::run_blocks`].
+//! their own. The reference is [`llmcuda_kernels::vision::encode`].
 //! Everything is allocated at startup for the largest image (AGENTS.md rule
 //! 6).
 
@@ -17,11 +17,8 @@ use llmcuda_model::VisionConfig;
 
 use super::VisionForwardError;
 use super::device::kernels::vision::VisionKernels;
+use super::device::kernels::vision_attention::{RowRuns, VisionAttention};
 use super::device::{Buffer, Context, Device, Stream};
-
-/// Heads whose score matrices are made at once, which bounds their
-/// `heads * patches²` elements.
-const HEADS_AT_ONCE: usize = 4;
 
 /// The MLP's activation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,7 +59,9 @@ pub struct VisionBlocks {
     qkv: Buffer<f16>,
     attn: Buffer<f16>,
     ffn: Buffer<f16>,
-    scores: Buffer<f16>,
+    attention: VisionAttention,
+    /// All rows of an image, which attend to each other.
+    whole: RowRuns,
     max_patches: usize,
 }
 
@@ -105,7 +104,8 @@ impl VisionBlocks {
                 down_b: up(&b.down_b)?,
             })
         };
-        let heads = HEADS_AT_ONCE.min(cfg.num_heads as usize);
+        let (heads, d_head) = (cfg.num_heads as usize, cfg.head_dim() as usize);
+        let attention = VisionAttention::new(ctx, heads, d_head)?;
         let zeros = |len: usize| Device::alloc_zeros::<f16>(stream, len);
         Ok(Self {
             kernels: VisionKernels::new(ctx, stream.clone())?,
@@ -115,7 +115,8 @@ impl VisionBlocks {
             qkv: zeros(max_patches * 3 * hidden)?,
             attn: zeros(max_patches * hidden)?,
             ffn: zeros(max_patches * ffn)?,
-            scores: zeros(heads * max_patches * max_patches)?,
+            whole: attention.room(stream, max_patches)?,
+            attention,
             stream: Arc::clone(stream),
             cfg: *cfg,
             max_patches,
@@ -125,9 +126,10 @@ impl VisionBlocks {
     /// Bytes of the buffers that [`Self::new`] makes for `max_patches`.
     pub fn scratch_bytes(cfg: &VisionConfig, max_patches: usize) -> usize {
         let (hidden, ffn) = (cfg.hidden_size as usize, cfg.ffn_size as usize);
-        let heads = HEADS_AT_ONCE.min(cfg.num_heads as usize);
-        // `x`, `normed`, `attn` and the three of `qkv`; `ffn`; `scores`.
-        max_patches * (6 * hidden + ffn + heads * max_patches) * size_of::<f16>()
+        let (heads, d_head) = (cfg.num_heads as usize, cfg.head_dim() as usize);
+        // `x`, `normed`, `attn` and the three of `qkv`; `ffn`.
+        max_patches * (6 * hidden + ffn) * size_of::<f16>()
+            + VisionAttention::room_bytes(heads, d_head, max_patches)
     }
 
     /// Run every block over the first `n` rows of [`Self::x`], a patch each.
@@ -161,8 +163,7 @@ impl VisionBlocks {
         let cfg = &self.cfg;
         let (kernels, stream) = (&self.kernels, &self.stream);
         let (hidden, ffn) = (cfg.hidden_size as usize, cfg.ffn_size as usize);
-        let (heads, d_head) = (cfg.num_heads as usize, cfg.head_dim() as usize);
-        let scale = 1.0 / (d_head as f32).sqrt();
+        let d_head = cfg.head_dim() as usize;
         let blk = &self.blocks[layer];
 
         kernels.layer_norm(
@@ -196,33 +197,9 @@ impl VisionBlocks {
                 cfg.rope_theta,
             )?;
         }
-        for h0 in (0..heads).step_by(HEADS_AT_ONCE) {
-            let chunk = HEADS_AT_ONCE.min(heads - h0);
-            kernels.attn_scores(
-                &self.qkv,
-                h0 * d_head,
-                hidden + h0 * d_head,
-                &mut self.scores,
-                n,
-                3 * hidden,
-                d_head,
-                chunk,
-                scale,
-            )?;
-            kernels.softmax_rows(stream, &mut self.scores, chunk * n, n)?;
-            kernels.attn_output(
-                &self.scores,
-                &self.qkv,
-                2 * hidden + h0 * d_head,
-                &mut self.attn,
-                h0 * d_head,
-                n,
-                3 * hidden,
-                hidden,
-                d_head,
-                chunk,
-            )?;
-        }
+        self.attention.lay_out(stream, &mut self.whole, &[n])?;
+        self.attention
+            .run(kernels, stream, &mut self.whole, &self.qkv, &mut self.attn)?;
         // Each block's last product adds to the rows.
         kernels.proj(
             &self.attn,

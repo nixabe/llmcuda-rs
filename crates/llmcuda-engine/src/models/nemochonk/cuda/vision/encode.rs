@@ -20,17 +20,12 @@ use crate::cache::buffer::Buffer;
 /// images settle on.
 const PLANS: usize = 1024;
 
-/// One contraction's shape: `C[n][m] = A B`, `A` transposed or not.
+/// One contraction's shape: `C[n][m] = B A^T`, `A` the weights of a projection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct Product {
     m: usize,
     n: usize,
     k: usize,
-    /// `A` as the weights of a projection or a head's keys are held.
-    turned: bool,
-    lda: usize,
-    ldb: usize,
-    ldc: usize,
     /// The sum in fp32 and added to what `C` holds, or in binary16.
     into: Into,
 }
@@ -38,8 +33,6 @@ pub(super) struct Product {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Into {
     Half,
-    /// Scaled by what a head's scores are.
-    Scores,
     Full,
     /// Added to what is there.
     Sum,
@@ -50,16 +43,7 @@ enum Into {
 impl Product {
     /// `C[n][m] = B[n][k] W[m][k]^T`.
     fn projection(m: usize, n: usize, k: usize, into: Into) -> Self {
-        Self {
-            m,
-            n,
-            k,
-            turned: true,
-            lda: k,
-            ldb: k,
-            ldc: m,
-            into,
-        }
+        Self { m, n, k, into }
     }
 }
 
@@ -105,7 +89,7 @@ impl NemoVision {
         blocks: Option<usize>,
     ) -> Res<Vec<f32>> {
         let cfg = self.cfg;
-        let (h, d) = (cfg.hidden_size as usize, cfg.head_dim() as usize);
+        let h = cfg.hidden_size as usize;
         let (elems, eps) = (cfg.patch_elems() as usize, cfg.norm_eps);
         let (gw, gh) = (image.grid_w as usize, image.grid_h as usize);
         let n = gw * gh;
@@ -151,7 +135,7 @@ impl NemoVision {
         for l in 0..blocks.unwrap_or(self.weights.blocks.len()) {
             let w = &self.weights.blocks[l].norms[0];
             norms.norm(stream, &x, w, Some(&mut normed), None, n, h, eps)?;
-            self.attention(stream, scratch, l, n, gw, d)?;
+            self.attend(stream, scratch, l, n, gw)?;
             let w = &self.weights.blocks[l].norms[1];
             norms.norm(stream, &x, w, Some(&mut normed), None, n, h, eps)?;
             self.feed_forward(stream, scratch, l, n)?;
@@ -192,15 +176,14 @@ impl NemoVision {
                 m: shape.m,
                 n: shape.n,
                 k: shape.k,
-                a: operand(shape.turned, shape.lda),
-                b: operand(false, shape.ldb),
+                a: operand(true, shape.k),
+                b: operand(false, shape.k),
                 c_dtype: match shape.into {
-                    Into::Half | Into::Scores => DType::F16,
+                    Into::Half => DType::F16,
                     Into::Full | Into::Sum | Into::SumOfUnits => DType::F32,
                 },
-                c_leading_dim: shape.ldc,
+                c_leading_dim: shape.m,
                 alpha: match shape.into {
-                    Into::Scores => 1.0 / (shape.k as f32).sqrt(),
                     Into::SumOfUnits => SWIGLU_UNIT,
                     _ => 1.0,
                 },
@@ -252,14 +235,13 @@ impl NemoVision {
     }
 
     /// `x += attention(normed)` of block `l`.
-    fn attention(
+    fn attend(
         &mut self,
         stream: &Arc<CudaStream>,
         scratch: &Scratch,
         l: usize,
         n: usize,
         grid_w: usize,
-        d: usize,
     ) -> Res<()> {
         let [qkv_w, out_w, ..] = self.weights.matrices;
         let (h, stride) = (qkv_w.k, qkv_w.rows);
@@ -272,47 +254,13 @@ impl NemoVision {
         self.kernels
             .rope(stream, &mut qkv, n, h, grid_w, self.cfg.rope_theta)?;
 
-        let mixed = scratch.get(stream, &self.parts.mixed);
-        let mut scores = scratch.get(stream, &self.parts.scores);
-        // A head's rows are keys turned and queries, then values and
-        // probabilities, each where it lies among the others'.
-        let score = Product {
-            m: n,
-            n,
-            k: d,
-            turned: true,
-            lda: stride,
-            ldb: stride,
-            ldc: n,
-            into: Into::Scores,
-        };
-        let mix = Product {
-            m: d,
-            n,
-            k: n,
-            turned: false,
-            lda: stride,
-            ldb: n,
-            ldc: h,
-            into: Into::Half,
-        };
-        let at_once = (scores.len() / (n * n)).max(1);
-        for heads in (0..h / d).step_by(at_once) {
-            let some = heads..(heads + at_once).min(h / d);
-            for (i, head) in some.clone().enumerate() {
-                let (q, k) = (head * d, h + head * d);
-                let (q, k) = (at(stream, &qkv, q), at(stream, &qkv, k));
-                self.gemm(stream, score, k, q, at(stream, &scores, i * n * n))?;
-            }
-            self.vision
-                .softmax_rows(stream, &mut scores, some.len() * n, n)
-                .map_err(err)?;
-            for (i, head) in some.enumerate() {
-                let v = at(stream, &qkv, 2 * h + head * d);
-                let (p, out) = (at(stream, &scores, i * n * n), at(stream, &mixed, head * d));
-                self.gemm(stream, mix, v, p, out)?;
-            }
-        }
+        let mut mixed = scratch.get(stream, &self.parts.mixed);
+        self.attention
+            .lay_out(stream, &mut self.whole, &[n])
+            .map_err(err)?;
+        self.attention
+            .run(&self.vision, stream, &mut self.whole, &qkv, &mut mixed)
+            .map_err(err)?;
         let w = self.halved(stream, scratch, l, out_w, 1)?;
         let x = at(stream, &scratch.get(stream, &self.parts.x), 0);
         let out = Product::projection(h, n, h, Into::Sum);

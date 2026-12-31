@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 
+use half::f16;
 use llmcuda_backend::{Backend, KernelLaunch, PushArg};
 
 use super::inkling::{InklingError, cfg, need};
@@ -86,7 +87,7 @@ impl PixtralKernels {
     pub fn rope(
         &self,
         stream: &Arc<CudaStream>,
-        qkv: &mut CudaSlice<u16>,
+        qkv: &mut CudaSlice<f16>,
         rows: usize,
         hidden: usize,
         grid_w: usize,

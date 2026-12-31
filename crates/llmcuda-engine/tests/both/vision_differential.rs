@@ -24,8 +24,12 @@ use llmcuda_backend::Backend;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use super::on::kernels::vision::VisionKernels;
+use super::on::kernels::vision_attention::VisionAttention;
 use super::on::qwen_vision::{VisionForward, load_vision_weights};
+use half::f16;
 use llmcuda_kernels::compare::compare;
+use llmcuda_kernels::inkling_vision::attention as reference_attention;
 use llmcuda_kernels::rng::Xorshift64Star;
 use llmcuda_kernels::vision::tower::{VisionBlockWeights, VisionWeights, encode};
 use llmcuda_kernels::vision::{PreprocessedImage, preprocess};
@@ -179,6 +183,76 @@ fn device_tower_matches_the_reference_at_a_synthetic_geometry() {
     // head-offset bug, both of which push cosine far below 0.99.
     assert!(result.cosine_similarity > 0.9999, "cosine degraded");
     assert!(result.max_abs_error < 8e-3, "max_abs degraded");
+}
+
+/// Every size of head an encoder here has, and one that no kernel is made
+/// for; all rows together and windows of them, of counts that fill the
+/// kernel's tiles of 128 and 256 queries by 32 keys and that do not.
+#[test]
+fn the_attention_matches_the_reference() {
+    let Some(ctx) = setup() else {
+        return;
+    };
+    let stream = Device::default_stream(&ctx);
+    let kernels = VisionKernels::new(&ctx, stream.clone()).expect("the kernels load");
+    let runs: [&[usize]; 5] = [&[1], &[300], &[256, 32], &[7, 129, 64, 33], &[8, 520]];
+    let mut rng = Xorshift64Star::new(0xA77E_4710);
+    for (heads, d) in [(3, 64), (2, 72), (3, 96), (2, 128), (5, 16)] {
+        let hidden = heads * d;
+        let attention = VisionAttention::new(&ctx, heads, d).expect("the attention builds");
+        let mut room = attention.room(&stream, 528).expect("room for its rows");
+        for lens in runs {
+            let rows: usize = lens.iter().sum();
+            // Scores some units apart, so that maxima move and few keys
+            // carry a row.
+            let mut values = |scale: f32| -> Vec<f32> {
+                let of = |v: f32| f16::from_f32(v * scale).to_f32();
+                (0..rows * hidden)
+                    .map(|_| of(rng.next_f32_range(-1.0, 1.0)))
+                    .collect()
+            };
+            let (q, k, v) = (values(3.0), values(3.0), values(1.0));
+            let mut packed = Vec::with_capacity(rows * 3 * hidden);
+            for row in 0..rows {
+                for part in [&q, &k, &v] {
+                    let of_row = &part[row * hidden..][..hidden];
+                    packed.extend(of_row.iter().map(|&v| f16::from_f32(v)));
+                }
+            }
+            let packed = Device::upload(&stream, &packed).expect("uploads");
+            // One row more than there are, which stays as it is.
+            let before = vec![f16::from_f32(-77.0); (rows + 1) * hidden];
+            let mut out = Device::upload(&stream, &before).expect("uploads");
+            attention.lay_out(&stream, &mut room, lens).unwrap();
+            attention
+                .run(&kernels, &stream, &mut room, &packed, &mut out)
+                .expect("the attention runs");
+            let out = Device::download(&stream, &out).expect("reads back");
+            assert_eq!(
+                out[rows * hidden..],
+                before[rows * hidden..],
+                "past the end"
+            );
+            let got: Vec<f32> = out[..rows * hidden].iter().map(|v| v.to_f32()).collect();
+            let (mut want, mut from) = (Vec::new(), 0);
+            for len in lens {
+                let of = |part: &'_ [f32]| part[from * hidden..][..len * hidden].to_vec();
+                want.extend(reference_attention(&of(&q), &of(&k), &of(&v), heads, d));
+                from += len;
+            }
+            let r = compare(&got, &want);
+            let turned = 1.0 - f64::from(r.cosine_similarity);
+            println!(
+                "{heads} heads of {d}, runs {lens:?}: max-abs {:.2e}, 1-cos {turned:.2e}",
+                r.max_abs_error
+            );
+            assert_eq!(r.non_finite_count, 0);
+            assert!(
+                r.max_abs_error < 4e-3 && turned < 2e-6,
+                "{heads}x{d} {lens:?}"
+            );
+        }
+    }
 }
 
 #[test]

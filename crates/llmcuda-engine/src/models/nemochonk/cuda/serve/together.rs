@@ -8,7 +8,7 @@ use llmcuda_cuda::kernels::nemo::GEMV_MAX_ROWS;
 use llmcuda_sched::request::RequestId;
 use smallvec::SmallVec;
 
-use super::super::{NemoPass, NemoSequence};
+use super::super::{Chosen, NemoPass, NemoSequence};
 use super::drafted::since;
 use super::load::{NemoRuntime, Sequence};
 use crate::drafting::together::{Pace, SharedStep};
@@ -97,7 +97,7 @@ impl NemoRuntime {
         drop(states);
         let greedy = match taken.iter().any(|(_, seq)| seq.picker.greedy()) {
             true => self.cards.greedy(rows)?,
-            false => Vec::new(),
+            false => Chosen::new(),
         };
         let mut from = 0;
         let mut chosen: SmallVec<[(usize, i32); NemoPass::TOGETHER]> = SmallVec::new();

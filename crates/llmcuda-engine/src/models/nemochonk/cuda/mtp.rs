@@ -233,6 +233,24 @@ impl NemoPass {
         Ok(())
     }
 
+    /// [`Self::pair`] with the embeddings of `tokens`.
+    fn pair_with(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        model: &NemoModel,
+        tokens: &[u32],
+        trunk: &Trunk<'_>,
+    ) -> Res<()> {
+        let mut embeddings = core::mem::take(&mut self.embeddings);
+        embeddings.clear();
+        for &t in tokens {
+            model.embedding(t, &mut embeddings);
+        }
+        let paired = self.pair(stream, model, &embeddings, trunk);
+        self.embeddings = embeddings;
+        paired
+    }
+
     /// Take the block over the prompt's piece of `rows` tokens that the last
     /// pass took the trunk over: all of it but the trunk's last row, which
     /// waits for its token.
@@ -355,11 +373,7 @@ impl NemoPass {
         if rows == 0 {
             return Ok(());
         }
-        let mut embeddings = Vec::with_capacity(rows * n);
-        for &t in tokens {
-            model.embedding(t, &mut embeddings);
-        }
-        self.pair(stream, model, &embeddings, &[(&draft.trunk, rows)])?;
+        self.pair_with(stream, model, tokens, &[(&draft.trunk, rows)])?;
         let first = draft.read;
         (draft.read, draft.unread) = (first + rows, left);
         if left > 0 {
@@ -425,9 +439,8 @@ impl NemoPass {
             if at >= state.capacity || !more(drafted) {
                 return Ok(());
             }
-            let mut embedding = Vec::with_capacity(n);
-            model.embedding(drafted[drafted.len() - 1].0, &mut embedding);
-            self.pair(stream, model, &embedding, &[(&last, 1)])?;
+            let next = [drafted[drafted.len() - 1].0];
+            self.pair_with(stream, model, &next, &[(&last, 1)])?;
             rows = 1;
             let draft = state.draft.as_mut().ok_or_else(|| err("no draft state"))?;
             let shares = alone(&mut draft.cache, at, 1);

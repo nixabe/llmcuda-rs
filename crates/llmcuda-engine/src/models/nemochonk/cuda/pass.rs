@@ -9,7 +9,7 @@ use cudarc::driver::{CudaSlice, CudaStream};
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::kernels::nemo::{GEMV_MAX_ROWS, LastProduct, Made};
-use smallvec::smallvec;
+use smallvec::{SmallVec, smallvec};
 
 use super::ends::Ends;
 use super::experts::ExpertPass;
@@ -40,6 +40,9 @@ pub(in crate::models::nemochonk) struct Given<'a> {
     pub(in crate::models::nemochonk) at: usize,
     pub(in crate::models::nemochonk) rows: &'a [f32],
 }
+
+/// A token for each row of a narrow pass.
+pub type Chosen = SmallVec<[i32; GEMV_MAX_ROWS]>;
 
 /// The memory of passes of up to a width, and the last one's results.
 pub struct NemoPass {
@@ -222,8 +225,8 @@ impl NemoPass {
         stream: &Arc<CudaStream>,
         model: &NemoModel,
         rows: usize,
-    ) -> Res<Vec<i32>> {
-        let mut host = vec![0i32; rows];
+    ) -> Res<Chosen> {
+        let mut host = Chosen::from_elem(0, rows);
         let logits = self.scratch.get(stream, &self.parts.logits);
         let mut ids = self.scratch.get(stream, &self.parts.ids);
         model

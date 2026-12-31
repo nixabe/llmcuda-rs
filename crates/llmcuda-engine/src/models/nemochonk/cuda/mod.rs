@@ -59,7 +59,7 @@ pub use load::{Place, Upload};
 pub use model::NemoModel;
 pub use mtp::NemoMtp;
 pub(super) use pass::Given;
-pub use pass::{NemoPass, Tap};
+pub use pass::{Chosen, NemoPass, Tap};
 pub use sequence::{NemoSave, NemoSequence};
 pub(super) use state::UNREAD_ROWS;
 pub use state::{NemoCheckpoint, NemoState};

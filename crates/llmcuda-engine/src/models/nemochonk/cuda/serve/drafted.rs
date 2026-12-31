@@ -8,7 +8,7 @@ use llmcuda_gguf::GgufFile;
 use llmcuda_sched::request::RequestId;
 use smallvec::SmallVec;
 
-use super::super::{NemoCards, NemoMtp, NemoPass, NemoSequence};
+use super::super::{Chosen, NemoCards, NemoMtp, NemoPass, NemoSequence};
 use super::load::{NemoRuntime, Sequence};
 use crate::cache::residents::Residents;
 use crate::drafting::length::{Costs, Prior, Step};
@@ -172,7 +172,7 @@ impl NemoRuntime {
             .verify(&mut [&mut seq.state], &[rows], &self.pass_tokens)?;
         let greedy = match seq.picker.greedy() {
             true => self.cards.greedy(rows)?,
-            false => Vec::new(),
+            false => Chosen::new(),
         };
         let (kept, next) = self.choose(id, seq, &window, 0, &greedy, generated, stopped)?;
         let step = Step {

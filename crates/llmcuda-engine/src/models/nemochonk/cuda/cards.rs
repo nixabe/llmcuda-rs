@@ -28,7 +28,7 @@ use super::joint::Joints;
 use super::layer::Turn;
 use super::model::NemoModel;
 use super::mtp::NemoMtp;
-use super::pass::{Given, NemoPass, Tap};
+use super::pass::{Chosen, Given, NemoPass, Tap};
 use super::sequence::NemoSequence;
 use super::share::{Aid, Sharing};
 use super::verify::DRAFTED_TOGETHER;
@@ -413,7 +413,7 @@ impl NemoCards {
     }
 
     /// The likeliest token of each of the first `rows` rows of logits.
-    pub fn greedy(&mut self, rows: usize) -> Res<Vec<i32>> {
+    pub fn greedy(&mut self, rows: usize) -> Res<Chosen> {
         let NemoCard {
             stream,
             model,

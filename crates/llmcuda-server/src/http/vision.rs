@@ -3,9 +3,10 @@
 //! engine consumes.
 //!
 //! Images arrive as base64 — an OpenAI `image_url` data URI, an Anthropic
-//! `image` source block, or a Responses `input_image` — and every dialect
-//! folds them into the same [`EncodedImage`], of which only the header has
-//! been read. Rendering inserts one [`IMAGE_MARKER`] per image into the
+//! `image` source block, or a Responses `input_image` — or as the name of
+//! one that is somewhere else, which [`super::media`] brings in; every
+//! dialect folds them into the same [`EncodedImage`], of which only the
+//! header has been read. Rendering inserts one [`IMAGE_MARKER`] per image into the
 //! prompt text; after tokenization, [`expand_images`] decodes and
 //! preprocesses each image, replaces its single `<|image_pad|>` token with
 //! one pad per merged patch, and derives the [`ImagePlacement`]s the engine's
@@ -36,6 +37,7 @@ use llmcuda_engine::models::images::{ImageInput, PreprocessedImage, VideoInput};
 use tracing::info;
 
 use super::error::{ApiError, Dialect};
+use super::media::{Kind, Named};
 use super::video::{self, EncodedVideo};
 
 /// The markup one image renders as, exactly as the model's chat template
@@ -138,13 +140,15 @@ pub(crate) struct ReadImage {
 
 /// An image as it was sent, dialect differences already gone, and its size by
 /// its header; or a video (`video`, and nothing else here). Either is decoded
-/// when it is expanded, where the tower that sizes it is known.
+/// when it is expanded, where the tower that sizes it is known. Until
+/// [`super::media::Media::bring`] has brought it in, it may be a name alone.
 #[derive(Debug, Clone)]
 pub(crate) struct EncodedImage {
     bytes: Arc<[u8]>,
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) video: Option<EncodedVideo>,
+    pub(crate) named: Option<Named>,
 }
 
 impl EncodedImage {
@@ -166,6 +170,7 @@ impl EncodedImage {
             width,
             height,
             video: None,
+            named: None,
         })
     }
 
@@ -176,7 +181,24 @@ impl EncodedImage {
             width: 0,
             height: 0,
             video: Some(video),
+            named: None,
         }
+    }
+
+    /// An image or a video that is still to be brought in.
+    pub(crate) fn named(named: Named) -> Self {
+        Self {
+            bytes: Arc::new([]),
+            width: 0,
+            height: 0,
+            video: None,
+            named: Some(named),
+        }
+    }
+
+    pub(crate) fn is_video(&self) -> bool {
+        let named = self.named.as_ref();
+        self.video.is_some() || named.is_some_and(|named| named.kind == Kind::Video)
     }
 
     /// Decode it and cut it as `vision`'s tower takes it.
@@ -260,29 +282,16 @@ pub(crate) fn decode_base64_image(data: &str) -> Result<EncodedImage, String> {
     EncodedImage::new(bytes)
 }
 
-/// Decode an image URL. Only `data:` URIs are accepted: this server does
-/// not fetch remote content on a caller's behalf.
+/// Read an image URL: a `data:` URI, or one to be fetched.
 pub(crate) fn decode_image_url(url: &str) -> Result<EncodedImage, String> {
-    let Some(rest) = url.strip_prefix("data:") else {
-        let scheme = url.split(':').next().unwrap_or("").to_owned();
-        return Err(format!(
-            "only `data:` image URLs are supported — this server does not fetch remote \
-             images (got a `{scheme}:` URL); send the image inline as base64"
-        ));
-    };
-    let Some((metadata, payload)) = rest.split_once(',') else {
-        return Err(
-            "a `data:` URL needs a comma between its media type and its payload".to_owned(),
-        );
-    };
-    if !metadata.ends_with(";base64") {
-        return Err("only base64 `data:` URLs are supported".to_owned());
+    if let Some(named) = Named::by_url(url, Kind::Image) {
+        return Ok(EncodedImage::named(named));
     }
-    decode_base64_image(payload)
+    decode_base64_image(super::media::payload(url, Kind::Image)?)
 }
 
 /// The 400 a request with images gets on a server that has no vision tower.
-fn vision_disabled(dialect: Dialect) -> ApiError {
+pub(super) fn vision_disabled(dialect: Dialect) -> ApiError {
     ApiError::bad_request(
         dialect,
         "this request carries images, but the server was started without a vision \
@@ -302,6 +311,18 @@ fn content_hash(image: &llmcuda_kernels::vision::PreprocessedImage) -> u64 {
         value.to_bits().hash(&mut hasher);
     }
     hasher.finish()
+}
+
+/// That nothing of `images` is a name alone. One that is was forgotten here,
+/// and no caller can do anything about it.
+fn brought_in(dialect: Dialect, images: &[EncodedImage]) -> Result<(), ApiError> {
+    match images.iter().position(|image| image.named.is_some()) {
+        None => Ok(()),
+        Some(at) => Err(ApiError::internal(
+            dialect,
+            format!("image {at} was not brought in before its prompt was built"),
+        )),
+    }
 }
 
 /// Expand each `<|image_pad|>` token into one pad per merged patch and pair
@@ -329,6 +350,7 @@ pub(crate) fn expand_images(
         return Err(vision_disabled(dialect));
     };
     let video_markup = video_markup(vision, dialect, images)?;
+    brought_in(dialect, images)?;
     let mut read = read_all(vision, images, sizing).into_iter();
     let mut expanded = Vec::with_capacity(tokens.len());
     let mut sequence_images = Vec::with_capacity(images.len());
@@ -461,6 +483,19 @@ pub(crate) async fn off_the_connections<T: Send + 'static>(
     })
 }
 
+/// Refuse images this server's model does not take, whatever is in them.
+pub(super) fn refuse_unseen(
+    vision: Option<&VisionServing>,
+    dialect: Dialect,
+    images: &[EncodedImage],
+) -> Result<(), ApiError> {
+    match vision {
+        _ if images.is_empty() => Ok(()),
+        None => Err(vision_disabled(dialect)),
+        Some(vision) => video_markup(vision, dialect, images).map(|_| ()),
+    }
+}
+
 /// The video markup and encoder geometry of a request that carries a
 /// video; `None` for one that carries none. A video on a tower that does
 /// not take video is a 400.
@@ -469,7 +504,7 @@ fn video_markup<'a>(
     dialect: Dialect,
     images: &[EncodedImage],
 ) -> Result<Option<(&'a VideoMarkup, &'a dyn VideoInput)>, ApiError> {
-    if images.iter().all(|image| image.video.is_none()) {
+    if !images.iter().any(EncodedImage::is_video) {
         return Ok(None);
     }
     match (&vision.video, vision.images.video()) {
@@ -498,6 +533,7 @@ pub(crate) fn expanded_token_count(
         return Err(vision_disabled(dialect));
     };
     let video_markup = video_markup(vision, dialect, images)?;
+    brought_in(dialect, images)?;
     let mut count = token_count;
     for (index, image) in images.iter().enumerate() {
         if let (Some(clip), Some((markup, input))) = (&image.video, video_markup) {

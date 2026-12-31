@@ -56,6 +56,10 @@ pub(super) fn state() -> AppState {
             top_k: 0,
         },
         vision: None,
+        media: MediaConfig {
+            urls: false,
+            disk: 0,
+        },
         grammar_vocab: Arc::new(llmcuda_grammar::Vocab::new(&pieces, &[end])),
         chat_template: Some(STAND_IN.to_owned()),
         jinja_required: true,

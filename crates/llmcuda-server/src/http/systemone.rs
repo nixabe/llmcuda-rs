@@ -227,7 +227,13 @@ pub(crate) fn request_images(request: &Map<String, Value>) -> Result<Vec<Encoded
             let Value::String(url) = item else {
                 return Err(format!("images[{i}]: must be a data: URL string"));
             };
-            decode_image_url(url).map_err(|e| format!("images[{i}]: {e}"))
+            let image = decode_image_url(url).map_err(|e| format!("images[{i}]: {e}"))?;
+            if image.named.is_some() {
+                return Err(format!(
+                    "images[{i}]: must be a data: URL; this endpoint does not fetch remote images"
+                ));
+            }
+            Ok(image)
         })
         .collect()
 }

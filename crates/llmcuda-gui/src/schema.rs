@@ -124,7 +124,10 @@ impl Section {
                     "spec_draft_n_max",
                 ],
             ),
-            (Section::Server, &["host", "port", "api_key"]),
+            (
+                Section::Server,
+                &["host", "port", "api_key", "media_urls", "media_disk"],
+            ),
             (
                 Section::Generation,
                 &[
@@ -215,6 +218,8 @@ fn label(id: &str, long: &str) -> String {
         "watermark" => "Admission headroom",
         "image_max_tokens" => "Tokens per image",
         "image_cache_ram" => "Image cache RAM",
+        "media_urls" => "Fetch images and videos by URL",
+        "media_disk" => "Disk for uploaded and fetched media",
         "mmproj_on_demand" => "Vision tower on demand",
         "decision_max_tokens" => "Decision prompt length",
         "jinja" => "Model's chat template",
@@ -312,7 +317,9 @@ impl Field {
         let known = target.architecture()?;
         let id = self.id.as_str();
         let takes: fn(&Features) -> bool = match id {
-            "mmproj" | "image_max_tokens" | "image_cache_ram" => |f| f.images,
+            "mmproj" | "image_max_tokens" | "image_cache_ram" | "media_urls" | "media_disk" => {
+                |f| f.images
+            }
             "mmproj_on_demand" => |f| f.vision_on_demand,
             "host_embeddings" => |f| f.host_embeddings,
             "cache_type_swa" => |f| f.ring_q8,

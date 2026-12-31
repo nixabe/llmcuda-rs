@@ -56,7 +56,7 @@ pub(super) async fn create_session(
     State(state): State<McpState>,
     body: Bytes,
 ) -> Result<Json<Value>, ApiError> {
-    let request: CreateSession = parse_body(&body, DIALECT)?;
+    let request: CreateSession = parse_body(body, DIALECT)?;
     let registry = state.registry()?;
     let session = registry.create(&request.servers).await.map_err(failure)?;
     Ok(Json(
@@ -86,7 +86,7 @@ pub(super) async fn call_tool(
     State(state): State<McpState>,
     body: Bytes,
 ) -> Result<Json<Value>, ApiError> {
-    let request: Call = parse_body(&body, DIALECT)?;
+    let request: Call = parse_body(body, DIALECT)?;
     let session = state
         .registry()?
         .get(&request.session_id)

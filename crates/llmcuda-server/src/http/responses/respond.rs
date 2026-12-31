@@ -236,13 +236,14 @@ pub(crate) async fn create(
     State(state): State<AppState>,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    let request: ResponsesRequest = parse_body(&body, DIALECT)?;
+    let request: ResponsesRequest = parse_body(body, DIALECT)?;
     request.check()?;
     if request.mcp.is_some() {
         return create_agent(state, request).await;
     }
     let (thinking, effort) = request.reasoning(state.default_reasoning);
     let mut conversation = request.conversation()?;
+    state.bring_media(&mut conversation.images, DIALECT).await?;
     let offer = request.offer()?;
     if offer != Offer::Nothing {
         conversation.tools = offer.of(request.tool_definitions()?);

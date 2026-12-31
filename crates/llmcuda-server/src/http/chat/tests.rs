@@ -446,9 +446,9 @@ fn a_tool_results_image_joins_the_conversation_ahead_of_a_later_turns() {
     ))
     .expect("parses");
     conversation.push_tool_result(Content::fold_blocks(&blocks).expect("folds"));
-    conversation
-        .images
-        .push(decode_base64_image(PNG_1X1).expect("the user's own image decodes"));
+    conversation.images.push(
+        crate::http::vision::decode_base64_image(PNG_1X1).expect("the user's own image decodes"),
+    );
     conversation
         .turns
         .push(Turn::User(format!("and this one {IMAGE_MARKER}")));
@@ -496,16 +496,6 @@ fn each_dialects_image_part_folds_to_the_same_marker_and_pixels() {
 }
 
 #[test]
-fn a_remote_image_url_is_refused_with_the_data_uri_hint() {
-    let content: Content = serde_json::from_str(
-        r#"[{"type":"image_url","image_url":{"url":"https://example.com/cat.png"}}]"#,
-    )
-    .expect("the part parses");
-    let failure = content.fold().expect_err("remote fetch is refused");
-    assert!(failure.contains("does not fetch"), "{failure}");
-}
-
-#[test]
 fn split_refuses_images_where_only_text_belongs() {
     let content: Content = serde_json::from_str(&format!(
         r#"[{{"type":"input_image","image_url":"data:image/png;base64,{PNG_1X1}"}}]"#
@@ -519,41 +509,91 @@ fn split_refuses_images_where_only_text_belongs() {
 fn an_unknown_part_is_refused_by_name() {
     // Serde would report only that no variant of an untagged enum
     // matched, which does not tell the caller what this server refused.
-    let content: Content = serde_json::from_str(r#"[{"type":"input_file","file_id":"x"}]"#)
-        .expect("an unknown part should still parse");
-    let failure = content.split().expect_err("a file part should be refused");
-    assert!(failure.contains("`input_file`"), "{failure}");
-    assert!(failure.contains("not supported"), "{failure}");
+    for part in [
+        r#"{"type":"input_file","filename":"a.pdf","file_data":"data:application/pdf;base64,AAAA"}"#,
+        r#"{"type":"input_file","file_id":"x"}"#,
+        r#"{"type":"input_audio","input_audio":{"data":"AAAA","format":"wav"}}"#,
+    ] {
+        let content: Content =
+            serde_json::from_str(&format!("[{part}]")).expect("an unknown part should still parse");
+        let failure = content.split().expect_err(part);
+        let kind = part.split('"').nth(3).expect("a type");
+        assert!(failure.contains(&format!("`{kind}`")), "{failure}");
+        assert!(failure.contains("supported"), "{failure}");
+    }
 }
 
 #[test]
-fn a_video_part_folds_to_its_marker() {
-    // Its URL is checked as it folds; it is decoded when expanded.
-    for part in [
-        r#"{"type":"video_url","video_url":{"url":"data:video/mp4;base64,AAAA"}}"#,
-        r#"{"type":"input_video","input_video":{"data":"data:video/mp4;base64,AAAA"}}"#,
+fn a_media_part_folds_to_the_marker_of_its_kind() {
+    // What it names is looked at when it is brought in, not as it folds.
+    use crate::http::video::VIDEO_MARKER;
+    for (part, marker) in [
+        (
+            r#"{"type":"video_url","video_url":{"url":"data:video/mp4;base64,AAAA"}}"#,
+            VIDEO_MARKER,
+        ),
+        (
+            r#"{"type":"input_video","input_video":{"data":"data:video/mp4;base64,AAAA"}}"#,
+            VIDEO_MARKER,
+        ),
         // Meta's Responses API.
-        r#"{"type":"input_video","video_url":"data:video/mp4;base64,AAAA"}"#,
+        (
+            r#"{"type":"input_video","video_url":"data:video/mp4;base64,AAAA"}"#,
+            VIDEO_MARKER,
+        ),
+        (
+            r#"{"type":"input_video","video_url":"https://example.com/a.mp4"}"#,
+            VIDEO_MARKER,
+        ),
+        (
+            r#"{"type":"video_url","video_url":{"url":"https://example.com/a.mp4"}}"#,
+            VIDEO_MARKER,
+        ),
+        (
+            r#"{"type":"input_video","file_id":"file-video-1"}"#,
+            VIDEO_MARKER,
+        ),
+        (
+            r#"{"type":"input_file","file_id":"file-video-1"}"#,
+            VIDEO_MARKER,
+        ),
+        (
+            r#"{"type":"input_file","file_id":"file-image-1"}"#,
+            IMAGE_MARKER,
+        ),
+        (
+            r#"{"type":"input_image","file_id":"file-image-1"}"#,
+            IMAGE_MARKER,
+        ),
+        (
+            r#"{"type":"image_url","image_url":{"url":"https://example.com/a.png"}}"#,
+            IMAGE_MARKER,
+        ),
+        (
+            r#"{"type":"image","source":{"type":"url","url":"https://example.com/a.png"}}"#,
+            IMAGE_MARKER,
+        ),
     ] {
         let content: Content = serde_json::from_str(&format!("[{part}]")).expect("the part parses");
-        let folded = content.fold().expect("a video folds");
-        assert_eq!(folded.text, crate::http::video::VIDEO_MARKER, "{part}");
+        let folded = content.fold().expect(part);
+        assert_eq!(folded.text, marker, "{part}");
         assert_eq!(folded.images.len(), 1);
-        assert!(folded.images[0].video.is_some());
+        assert!(folded.images[0].named.is_some(), "{part}");
+        assert_eq!(folded.images[0].is_video(), marker == VIDEO_MARKER);
     }
     for part in [
-        r#"{"type":"video_url","video_url":{"url":"https://example.com/a.mp4"}}"#,
-        r#"{"type":"input_video","video_url":"https://example.com/a.mp4"}"#,
+        r#"{"type":"video_url","video_url":{"url":"file:///etc/passwd"}}"#,
+        r#"{"type":"input_video","video_url":"data:video/mp4,AAAA"}"#,
+        r#"{"type":"input_video","video_url":"data:video/mp4;base64,"}"#,
     ] {
-        let remote: Content = serde_json::from_str(&format!("[{part}]")).expect("the part parses");
-        let failure = remote.fold().expect_err("a remote clip is refused");
-        assert!(failure.contains("data:"), "{failure}");
+        let content: Content = serde_json::from_str(&format!("[{part}]")).expect("the part parses");
+        content.fold().expect_err(part);
     }
 }
 
 #[test]
-fn a_video_part_that_names_no_clip_is_refused() {
-    // Skipped, it would be an answer about a clip never seen.
+fn a_media_part_that_names_nothing_is_refused() {
+    // Skipped, it would be an answer about something never seen.
     for part in [
         r#"{"type":"video_url"}"#,
         r#"{"type":"video_url","video_url":{}}"#,
@@ -561,11 +601,16 @@ fn a_video_part_that_names_no_clip_is_refused() {
         r#"{"type":"input_video","video_url":null}"#,
         r#"{"type":"input_video","video_url":7}"#,
         r#"{"type":"input_video","input_video":{}}"#,
-        r#"{"type":"input_video","file_id":"file-1"}"#,
+        r#"{"type":"input_video","file_id":null}"#,
+        r#"{"type":"input_image"}"#,
     ] {
         let content: Content = serde_json::from_str(&format!("[{part}]")).expect("the part parses");
         let failure = content.fold().expect_err(part);
-        assert!(failure.contains("video"), "{part}: {failure}");
+        let kind = part.split('"').nth(3).expect("a type");
+        assert!(
+            failure.contains(kind) || failure.contains("video part"),
+            "{part}: {failure}"
+        );
     }
 }
 

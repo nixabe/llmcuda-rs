@@ -26,6 +26,7 @@ mod jinja;
 mod markup;
 mod material;
 mod mcp;
+mod media;
 mod models;
 mod openai;
 mod options;
@@ -55,16 +56,13 @@ use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 
 pub use generate::SamplingDefaults;
+pub use media::MediaConfig;
 pub use vision::VisionServingConfig;
 
 use generate::{ClientEvent, EngineFinish, SpanMarkup};
 use llmcuda_grammar::{CallSyntax, ToolConstraint};
 use markup::{BlockMarkup, HeaderMarkup, ReasoningEnd};
-
-/// The most a request's body may hold. axum's default of 2 MB is plenty for
-/// text but not for base64 images; admission still bounds what a prompt can
-/// cost.
-const BODY_LIMIT: usize = 64 * 1024 * 1024;
+use media::{BODY_LIMIT, files};
 
 type ClientSender = mpsc::UnboundedSender<ClientEvent>;
 type ClientMap = Arc<Mutex<HashMap<RequestId, ClientSender>>>;
@@ -90,6 +88,8 @@ pub struct ServerConfig {
     /// `Some` when `--mmproj` loaded a vision tower; `None` serves text
     /// only and refuses image parts with a 400 that names the flag.
     pub vision: Option<VisionServingConfig>,
+    /// Where images and videos may come from beside the request itself.
+    pub media: MediaConfig,
     /// The vocabulary a tool-call grammar masks against, read out of the
     /// same GGUF the tokenizer came from.
     pub grammar_vocab: Arc<llmcuda_grammar::Vocab>,
@@ -153,6 +153,8 @@ struct AppState {
     sampling_defaults: SamplingDefaults,
     /// The vision serving state, with the pad token already resolved.
     vision: Option<Arc<vision::VisionServing>>,
+    /// Uploaded files, fetching, and the disk for both.
+    media: Arc<media::Media>,
     /// The token pieces a tool-call grammar is masked against, built once at
     /// startup and shared by every request that offers tools.
     grammar_vocab: Arc<llmcuda_grammar::Vocab>,
@@ -329,6 +331,7 @@ impl AppState {
             default_reasoning: config.default_reasoning,
             sampling_defaults: config.sampling_defaults,
             vision,
+            media: Arc::new(media::Media::new(config.media)),
             grammar_vocab: config.grammar_vocab,
             chat_template,
             decisions: config.decisions,
@@ -357,6 +360,17 @@ impl AppState {
     fn reply_room(&self, prompt: usize) -> u32 {
         let prompt = u32::try_from(prompt).unwrap_or(u32::MAX);
         self.longest.saturating_sub(prompt).max(self.least_reply)
+    }
+
+    /// Bring in the images and videos of a request that it only names. To be
+    /// done before its prompt is expanded.
+    async fn bring_media(
+        &self,
+        images: &mut [vision::EncodedImage],
+        dialect: error::Dialect,
+    ) -> Result<(), error::ApiError> {
+        let vision = self.vision.as_deref();
+        self.media.bring(vision, dialect, images).await
     }
 
     /// The model name to echo back: whatever the caller asked for, or this
@@ -618,6 +632,13 @@ fn router(state: AppState) -> Router {
         .route("/v1/messages", post(anthropic::messages))
         .route("/v1/messages/count_tokens", post(anthropic::count_tokens))
         .route("/v1/systemone", post(systemone::systemone))
+        .route(
+            "/v1/files",
+            post(files::upload)
+                .layer(axum::extract::DefaultBodyLimit::max(files::UPLOAD_LIMIT))
+                .get(files::list),
+        )
+        .route("/v1/files/{id}", get(files::retrieve).delete(files::delete))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             auth::require_api_key,
@@ -672,10 +693,20 @@ pub async fn serve(
         info!("                 no API key configured — every caller is accepted");
     }
     match &state.vision {
-        Some(vision) => info!(
-            "                 image input enabled — up to {} tokens per image",
-            vision.max_tokens
-        ),
+        Some(vision) => {
+            info!(
+                "                 image{} input enabled — up to {} tokens per image",
+                if vision.video.is_some() {
+                    " and video"
+                } else {
+                    ""
+                },
+                vision.max_tokens
+            );
+            if state.media.fetches() {
+                info!("                 image and video URLs of the public internet are fetched");
+            }
+        }
         None => info!("                 text only — image parts are refused (no --mmproj)"),
     }
     axum::serve(undelayed(listener), app)

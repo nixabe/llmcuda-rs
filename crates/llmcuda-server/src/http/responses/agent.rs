@@ -61,6 +61,11 @@ impl llmcuda_server::agent::Model for McpModel {
             }
         }
         self.applied = history.len();
+        // Once each: what is here from the turns before stays as it is.
+        self.state
+            .bring_media(&mut self.conversation.images, DIALECT)
+            .await
+            .map_err(|e| self.failed(e))?;
         let prompt = self
             .state
             .render_at(

@@ -34,8 +34,9 @@ pub(super) async fn envelope(
         StatusCode::NOT_FOUND => Some(format!("there is no `{path}` here")),
         StatusCode::METHOD_NOT_ALLOWED => Some(format!("`{path}` does not take {method}")),
         StatusCode::PAYLOAD_TOO_LARGE => Some(format!(
-            "the request body is over the limit of {} MB",
-            super::BODY_LIMIT >> 20
+            "the request body is over the limit of {} MB; a large image or video can be \
+             uploaded to /v1/files and named by its id",
+            super::BODY_LIMIT / 1_000_000
         )),
         _ => None,
     };

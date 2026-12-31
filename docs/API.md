@@ -65,7 +65,7 @@ full queue is a `503`.
 Every response has its request's id in `x-request-id` (OpenAI's header) and
 `request-id` (Anthropic's), and an error on `/v1/messages` has it as
 `request_id` in its body. A path with no route, a wrong method and a body over
-64 MB are answered with an error body too.
+75 MB are answered with an error body too.
 
 Ids — of requests, replies and tool calls — begin with a random part of the
 process's own, so a conversation that outlives a restart holds no id twice.
@@ -279,8 +279,8 @@ throws away a conversation this server could have served. `refusal` is read as
 the assistant turn's text, since that is what it is.
 
 The exception is content belonging to the *caller* rather than the provider:
-`input_file`, `document`, `input_audio`, `video` and their spellings are
-refused by name, and so is an image or video part that names nothing to look
+`input_file` (but for an [uploaded](#files) image or video), `document`,
+`input_audio`, `video` and their spellings are refused by name, and so is an image or video part that names nothing to look
 at. A `document` whose source is `text` or `content` blocks of text is read,
 as is a `search_result`: title, source and context go before the text. On
 `/v1/messages` a `tool_use` block in a user message is refused as well. This server cannot read any of them, and skipping one means
@@ -431,11 +431,13 @@ spelling:
 
 - **OpenAI chat**: `{"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}}`
 - **Anthropic**: `{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "..."}}`
-  (a `"type": "url"` source is accepted only for `data:` URIs)
+  (or a `"type": "url"` source, for any URL below)
 - **Responses**: `{"type": "input_image", "image_url": "data:image/png;base64,..."}`
 
-Images are inline only — `data:` URIs or base64. Remote `http(s)` URLs are
-refused: this server does not fetch content on a caller's behalf. PNG, JPEG,
+An image is inline, as a `data:` URI or base64; or it is an
+[uploaded file](#files), `{"type": "input_image", "file_id": "file-image-..."}`;
+or, on a server started with `--media-urls`, it is [behind a
+URL](#media-by-url). PNG, JPEG,
 and WebP decode; the container format is sniffed from the bytes, not from the
 declared media type.
 
@@ -496,12 +498,83 @@ modalities of a server that does. All chat endpoints read the same parts:
 - llama.cpp's other form:
   `{"type": "input_video", "input_video": {"data": "data:video/mp4;base64,..."}}`
 
-Clips are inline only, like images. The container and codec are whatever the
-server's `ffmpeg` reads, whatever media type is declared; without `ffmpeg` and
-`ffprobe` on its `PATH` a video is a 400. Two frames a second are looked at, at
-most 600 of a clip, and its sound is not.
+Instead of a `data:` URI each may hold the [URL](#media-by-url) of a clip, and
+in place of its URL an `input_video` part may name an [uploaded
+file](#files): `{"type": "input_video", "file_id": "file-video-..."}`.
+
+| The clip is | It may hold |
+| --- | --- |
+| inside the request | 50 MB, and 75 MB the whole request in its base64 |
+| uploaded, or behind a URL | 1 GiB |
+
+The first two are one limit: a request has room for one clip of 50 MB, which is
+67 MB of base64, and 8 MB of conversation. While such a request is read it is
+in the server's memory two or three times over; an uploaded or fetched clip is
+only ever on its disk.
+
+The container and codec are whatever the server's `ffmpeg` reads, whatever
+media type is declared. Without `ffmpeg` and `ffprobe` on its `PATH`
+a video is a 400. Two frames a second are looked at, at most 600 of a clip, and
+its sound is not.
 [MODEL.md](MODEL.md#images-and-video---mmproj) has how the frames are taken and
 what they cost.
+
+## Files
+
+`/v1/files` keeps an image or a clip on the server, to be named in as many
+requests as need it instead of sent with each. It has the shape of Meta's and
+OpenAI's, is behind the same API key as every other route, and is there on a
+server that takes images.
+
+```sh
+curl localhost:8000/v1/files -F purpose=user_data -F file=@clip.mp4
+```
+
+```json
+{"id": "file-video-5f0c...", "object": "file", "bytes": 2317045,
+ "created_at": 1798713600, "filename": "clip.mp4", "purpose": "user_data",
+ "status": "uploaded"}
+```
+
+| Request | Answer |
+| --- | --- |
+| `POST /v1/files` | multipart, with `purpose` (`user_data`, or OpenAI's `vision`) and `file`; the file's object |
+| `GET /v1/files` | the files, newest first; `limit`, `after`, `order` and `purpose` as in OpenAI's |
+| `GET /v1/files/{id}` | its object |
+| `DELETE /v1/files/{id}` | `{"id": ..., "object": "file", "deleted": true}` |
+
+A request names it as `{"type": "input_file", "file_id": ...}`, whichever it is,
+or by the part of its kind, `input_image` or `input_video`. These are the
+Responses API's parts, and every chat endpoint reads them.
+
+- Only what a request can use is taken: an image of up to 50 MB, or, where the
+  model takes video, a clip of up to 1 GiB. Anything else is refused when it is
+  uploaded, a PDF among it.
+- All files together, with the clips being fetched, take at most `--media-disk`
+  (4 GiB). An upload that does not fit is a 400, and nothing is deleted to make
+  room.
+- A file is kept until it is deleted or **the server ends**: a restart forgets
+  them all. Every caller with the key sees, uses and can delete every file.
+- `expires_after` is ignored, with a warning in the log.
+
+## Media by URL
+
+With `--media-urls` ([CLI.md](CLI.md#model-and-network)) an image or a video may
+be named by an `http` or `https` URL wherever a `data:` URI may stand, but on
+`/v1/systemone`. Without the flag such a request is a 400: the server would
+connect to where a caller says, from inside the network it stands in.
+
+So it is careful with it. A name is resolved once, every address it has must be
+one of the public internet, and the connection goes to those addresses; private,
+loopback, link-local, shared (100.64.0.0/10, which overlay networks use) and
+reserved ranges are refused, in IPv4 and in IPv6, and with them the metadata
+services of cloud machines. A redirect is followed up to five times and checked
+the same each time. No proxy is used, whatever the environment says.
+
+An image may be 50 MB and a video 1 GiB, four transfers run at once, and all a
+request names must arrive within two minutes. Nothing is kept: a conversation
+that names a URL has it fetched again with every turn, for which an uploaded
+file is the better way.
 
 ## What is refused
 
@@ -534,8 +607,8 @@ grammar above goes, whether it is there or not.
 
 Video is refused by every model but `muse-glimmer` on CUDA
 ([Video input](#video-input)), and images are refused whenever the rules in
-[Image input](#image-input) are not met — no `--mmproj`, a remote URL, or an
-image in a system or assistant message.
+[Image input](#image-input) are not met — no `--mmproj`, a remote URL without
+`--media-urls`, or an image in a system or assistant message.
 
 ## Conversation rendering
 

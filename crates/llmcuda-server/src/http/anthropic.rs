@@ -145,7 +145,8 @@ async fn start(state: &AppState, request: &MessagesRequest) -> Result<Generation
         .max_tokens
         .ok_or_else(|| ApiError::bad_request(DIALECT, "max_tokens: field required"))?;
     let thinking = request.thinking_enabled(state.default_reasoning);
-    let conversation = request.with_tools()?;
+    let mut conversation = request.with_tools()?;
+    state.bring_media(&mut conversation.images, DIALECT).await?;
     let (tool_parser, constraint) = state.tool_calls(&conversation.tools, thinking);
     let prompt = state.render_at(&conversation, thinking, request.effort(), DIALECT)?;
     let prompt = state
@@ -180,13 +181,16 @@ pub(crate) async fn messages(
     State(state): State<AppState>,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    let request: MessagesRequest = parse_body(&body, DIALECT)?;
+    let request: MessagesRequest = parse_body(body, DIALECT)?;
     request.check()?;
     let mut generation = start(&state, &request).await?;
     let id = format!("msg_{}", generation.key());
     let model = state.model_name(request.model.clone());
+    let stream = request.stream == Some(true);
+    // Its media, as text, is large; the reply may take minutes.
+    drop(request);
 
-    if request.stream != Some(true) {
+    if !stream {
         let collected = generation.collect().await?;
         let finish = generation.finish();
         let content = content_blocks(&collected, generation.key());
@@ -354,9 +358,10 @@ pub(crate) async fn count_tokens(
     State(state): State<AppState>,
     body: Bytes,
 ) -> Result<axum::Json<TokenCount>, ApiError> {
-    let request: MessagesRequest = parse_body(&body, DIALECT)?;
+    let request: MessagesRequest = parse_body(body, DIALECT)?;
     request.check()?;
-    let conversation = request.with_tools()?;
+    let mut conversation = request.with_tools()?;
+    state.bring_media(&mut conversation.images, DIALECT).await?;
     let prompt = state.render_at(
         &conversation,
         request.thinking_enabled(state.default_reasoning),

@@ -101,6 +101,10 @@ fn run() -> Checked<()> {
             max_tokens: args.image_max_tokens,
             recent_bytes: (args.image_cache_ram / 2) as usize,
         }),
+        media: http::MediaConfig {
+            urls: args.media_urls,
+            disk: args.media_disk,
+        },
         grammar_vocab,
         chat_template,
         jinja_required,

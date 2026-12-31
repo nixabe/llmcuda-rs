@@ -23,18 +23,20 @@
 //!   `<|vid_frame_separator|>`; the whole clip sits between `<|vid_start|>`
 //!   and `<|vid_end|>`.
 //!
-//! The clip arrives as a base64 `data:` URI and is written to a file in the
-//! temporary directory for the two tools to read, removed when the request
-//! has its frames. Its frames are preprocessed a pair at a time as they
-//! arrive, so the decoded clip is never held whole.
+//! The clip is a file by now ([`super::media`]), for the two tools to read.
+//! Its frames are preprocessed a pair at a time as they arrive, so the decoded
+//! clip is never held whole.
 
-use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::io::Read;
+use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use base64::Engine as _;
 use llmcuda_engine::models::images::{PreprocessedImage, VideoInput};
+
+use super::media::{Kind, MOST_INLINE, Named, Source, Staged, payload};
+use super::vision::EncodedImage;
 
 /// The markup one video renders as before its template sees it; see
 /// [`super::vision::IMAGE_MARKER`].
@@ -42,11 +44,6 @@ pub(crate) const VIDEO_MARKER: &str = "<|vision_start|><|video_pad|><|vision_end
 
 /// Frames sampled a second.
 const SAMPLE_FPS: f64 = 2.0;
-
-/// The largest clip accepted, encoded: what a base64 body of the server's
-/// request limit can carry is the real bound; this one keeps a decoded
-/// payload from reaching the disk past it.
-const MAX_VIDEO_BYTES: usize = 512 << 20;
 
 /// A clip's first video stream, as `ffprobe` describes it.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -68,72 +65,43 @@ pub(crate) struct Probe {
 /// The clip a request sent, still encoded.
 #[derive(Debug, Clone)]
 pub(crate) struct EncodedVideo {
-    bytes: std::sync::Arc<[u8]>,
+    file: Arc<Staged>,
 }
 
-/// Decode a video `data:` URI's payload. Only `data:` URIs are accepted,
-/// as for images.
-pub(crate) fn decode_video_url(url: &str) -> Result<EncodedVideo, String> {
-    let Some(rest) = url.strip_prefix("data:") else {
-        let scheme = url.split(':').next().unwrap_or("").to_owned();
-        return Err(format!(
-            "only `data:` video URLs are supported — this server does not fetch remote \
-             videos (got a `{scheme}:` URL); send the clip inline as base64"
-        ));
-    };
-    let Some((metadata, payload)) = rest.split_once(',') else {
-        return Err(
-            "a `data:` URL needs a comma between its media type and its payload".to_owned(),
-        );
-    };
-    if !metadata.ends_with(";base64") {
-        return Err("only base64 `data:` URLs are supported".to_owned());
+impl EncodedVideo {
+    pub(crate) fn new(file: Arc<Staged>) -> Self {
+        Self { file }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn file(&self) -> &Staged {
+        &self.file
+    }
+}
+
+/// Read a video URL: a `data:` URI, or one to be fetched. Either way the clip
+/// is a file only once it was brought in.
+pub(crate) fn decode_video_url(url: &str) -> Result<EncodedImage, String> {
+    if let Some(named) = Named::by_url(url, Kind::Video) {
+        return Ok(EncodedImage::named(named));
     }
     let bytes = base64::engine::general_purpose::STANDARD
-        .decode(payload.trim())
+        .decode(payload(url, Kind::Video)?.trim())
         .map_err(|failure| format!("the video payload is not valid base64: {failure}"))?;
     if bytes.is_empty() {
         return Err("the video payload is empty".to_owned());
     }
-    if bytes.len() > MAX_VIDEO_BYTES {
+    if bytes.len() > MOST_INLINE {
         return Err(format!(
-            "the video is {} MiB, over the {} MiB limit",
-            bytes.len() >> 20,
-            MAX_VIDEO_BYTES >> 20
+            "the video is over the {} MB one may be inside a request; upload it to /v1/files \
+             and name its id",
+            MOST_INLINE / 1_000_000
         ));
     }
-    Ok(EncodedVideo {
-        bytes: bytes.into(),
-    })
-}
-
-/// The clip written out for ffmpeg, removed when dropped.
-struct ClipFile(PathBuf);
-
-impl ClipFile {
-    fn write(bytes: &[u8]) -> Result<Self, String> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "llmcuda-video-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .map_err(|e| format!("the video could not be staged for decoding: {e}"))?;
-        let clip = Self(path);
-        file.write_all(bytes)
-            .map_err(|e| format!("the video could not be staged for decoding: {e}"))?;
-        Ok(clip)
-    }
-}
-
-impl Drop for ClipFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
+    Ok(EncodedImage::named(Named {
+        kind: Kind::Video,
+        source: Source::Clip(bytes.into()),
+    }))
 }
 
 fn tool_failed(tool: &str, e: &std::io::Error) -> String {
@@ -265,6 +233,11 @@ fn probe(path: &Path) -> Result<Probe, String> {
     parse_probe(&String::from_utf8_lossy(&output.stdout))
 }
 
+/// Whether the file at `path` is a clip that can be shown to a model.
+pub(super) fn check(path: &Path) -> Result<(), String> {
+    probe(path).map(|_| ())
+}
+
 /// The source frames sampled from a clip of `frames` at `fps`, at most
 /// `max_frames` of them: `mtmd_video_config_init` and
 /// `mtmd_helper_video_seq::configure`, as they pair frames.
@@ -301,8 +274,7 @@ pub(crate) struct Plan {
 
 impl Plan {
     pub(crate) fn of(input: &dyn VideoInput, video: &EncodedVideo) -> Result<Self, String> {
-        let clip = ClipFile::write(&video.bytes)?;
-        let probe = probe(&clip.0)?;
+        let probe = probe(video.file.path())?;
         let picks = sample(probe.frames, probe.fps, input.max_frames());
         Ok(Self {
             probe,
@@ -335,13 +307,13 @@ pub(crate) struct Pair {
 
 /// Decode a clip into its pairs, each preprocessed as it completes.
 pub(crate) fn decode(input: &dyn VideoInput, video: &EncodedVideo) -> Result<Vec<Pair>, String> {
-    let clip = ClipFile::write(&video.bytes)?;
-    let probe = probe(&clip.0)?;
+    let path = video.file.path();
+    let probe = probe(path)?;
     let picks = sample(probe.frames, probe.fps, input.max_frames());
     let (w, h) = (probe.width, probe.height);
     let separator = input.markup().separator;
     let mut command = Command::new("ffmpeg");
-    command.args(["-nostdin", "-i"]).arg(&clip.0);
+    command.args(["-nostdin", "-i"]).arg(path);
     if (w, h) != (probe.stored_width, probe.stored_height) {
         command.args([
             "-vf",
@@ -416,62 +388,4 @@ pub(crate) fn decode(input: &dyn VideoInput, video: &EncodedVideo) -> Result<Vec
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sampling_is_llama_cpp_s() {
-        // Ten seconds at 30 fps: 20 frames, the last the clip's last.
-        let picks = sample(300, 30.0, 600);
-        assert_eq!(picks.len(), 20);
-        assert_eq!(picks[0], 0);
-        assert_eq!(picks[1], (299.0f64 / 19.0) as u32);
-        assert_eq!(picks[19], 299);
-        // Short: never under two, never more than the clip has, even.
-        assert_eq!(sample(1, 30.0, 600), vec![0, 0]);
-        // Seven frames at two a second: six, a step of 1.2 truncated.
-        assert_eq!(sample(7, 2.0, 600), vec![0, 1, 2, 3, 4, 6]);
-        // Long: the ceiling.
-        assert_eq!(sample(100_000, 25.0, 600).len(), 600);
-    }
-
-    #[test]
-    fn stamps_are_tenths_of_seconds() {
-        let separator = "<|vid_frame_separator|>";
-        assert_eq!(stamp(separator, 0, 0, 30.0), "Time: 0.0s");
-        assert_eq!(
-            stamp(separator, 1, 15, 30.0),
-            "<|vid_frame_separator|>Time: 0.5s"
-        );
-        assert_eq!(
-            stamp(separator, 3, 1001, 30_000.0 / 1001.0),
-            "<|vid_frame_separator|>Time: 33.4s"
-        );
-    }
-
-    #[test]
-    fn a_probe_reads_aspect_rotation_and_a_missing_count() {
-        let probe = parse_probe(
-            "version=4.4.2-0ubuntu0.22.04.1\nwidth=720\nheight=576\n\
-             sample_aspect_ratio=16:15\nr_frame_rate=25/1\nnb_frames=N/A\nduration=4.000000\n",
-        )
-        .expect("parses");
-        assert_eq!((probe.width, probe.height), (768, 576));
-        assert_eq!((probe.stored_width, probe.stored_height), (720, 576));
-        assert_eq!(probe.frames, 100);
-        assert!(!probe.fps_mode);
-        let rotated = parse_probe(
-            "width=1920\nheight=1080\nr_frame_rate=30000/1001\nnb_frames=90\nrotation=-90\n",
-        )
-        .expect("parses");
-        assert_eq!((rotated.width, rotated.height), (1080, 1920));
-        // ffmpeg 4's `-show_streams` names the rotation as a tag.
-        let tagged = parse_probe(
-            "width=1920\nheight=1080\nr_frame_rate=30/1\nnb_frames=90\nTAG:rotate=90\n",
-        )
-        .expect("parses");
-        assert_eq!((tagged.width, tagged.height), (1080, 1920));
-        assert!(parse_probe("width=0\nheight=0\n").is_err());
-        assert!(has_fps_mode("n6.1") && has_fps_mode("5.1.2") && !has_fps_mode("5.0"));
-    }
-}
+mod tests;

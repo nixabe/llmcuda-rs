@@ -150,6 +150,30 @@ pub(crate) fn gray(width: u32, height: u32) -> EncodedImage {
     EncodedImage::new(png(width, height, rgb)).expect("it reads back")
 }
 
+/// A tower of images, or of images and video.
+pub(crate) fn looking(video: bool) -> VisionServing {
+    let markup = VideoMarkup {
+        pad: 200,
+        start: 201,
+        end: 202,
+        stamp: Arc::new(|text| text.bytes().map(u32::from).collect()),
+    };
+    match video {
+        true => VisionServing {
+            video: Some(markup),
+            ..muse()
+        },
+        false => serving(),
+    }
+}
+
+impl EncodedImage {
+    /// The image as it was sent.
+    pub(crate) fn file(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
 fn expanded(
     vision: Option<&VisionServing>,
     dialect: Dialect,
@@ -349,7 +373,7 @@ fn the_token_ceiling_bounds_every_expansion() {
 }
 
 #[test]
-fn data_uris_decode_and_remote_urls_are_refused() {
+fn a_url_is_read_or_named_or_refused() {
     // A 1x1 red PNG.
     const PNG_1X1: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4\
                                2mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
@@ -357,9 +381,23 @@ fn data_uris_decode_and_remote_urls_are_refused() {
         decode_image_url(&format!("data:image/png;base64,{PNG_1X1}")).expect("a data URI decodes");
     assert_eq!((image.width, image.height), (1, 1));
 
-    let refused =
-        decode_image_url("https://example.com/cat.png").expect_err("remote fetch is refused");
-    assert!(refused.contains("does not fetch"), "{refused}");
+    for url in ["https://example.com/cat.png", "HTTP://example.com/cat.png"] {
+        let named = decode_image_url(url).expect("named, and not looked at");
+        assert!(named.named.is_some());
+        // Forgotten, it is this server's mistake and no image.
+        let forgotten = expanded(Some(&serving()), Dialect::OpenAi, vec![7], &[named]);
+        let said = forgotten.expect_err("not brought in");
+        assert!(said.message().contains("brought in"), "{said:?}");
+    }
+    for url in [
+        "file:///etc/passwd",
+        "ftp://example.com/cat.png",
+        "cat.png",
+        "",
+    ] {
+        let refused = decode_image_url(url).expect_err("neither");
+        assert!(refused.contains("`data:`"), "{refused}");
+    }
     assert!(decode_image_url("data:image/png,plain").is_err());
     assert!(decode_base64_image("!!!").is_err());
     assert!(

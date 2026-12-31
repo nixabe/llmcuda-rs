@@ -24,9 +24,11 @@ use serde_json::Value;
 use tracing::warn;
 
 use super::error::{ApiError, Dialect};
+use super::media::Kind;
+use super::media::part::{self, ImageSource, ImageUrlField, VideoField};
 use super::tools::{ParsedToolCall, ToolDefinition};
-use super::video::{VIDEO_MARKER, decode_video_url};
-use super::vision::{EncodedImage, IMAGE_MARKER, decode_base64_image, decode_image_url};
+use super::video::VIDEO_MARKER;
+use super::vision::{EncodedImage, IMAGE_MARKER, decode_image_url};
 
 const IM_START: &str = "<|im_start|>";
 const IM_END: &str = "<|im_end|>";
@@ -90,11 +92,14 @@ pub(crate) enum KnownPart {
     /// Anthropic: `{"type":"image","source":{"type":"base64",...}}`.
     #[serde(rename = "image")]
     Image { source: ImageSource },
-    /// Responses API: `{"type":"input_image","image_url":"data:..."}`.
+    /// Responses API: `{"type":"input_image","image_url":"data:..."}`, or
+    /// the `file_id` of an upload.
     #[serde(rename = "input_image")]
     InputImage {
         #[serde(default)]
         image_url: Option<String>,
+        #[serde(default)]
+        file_id: Option<String>,
     },
     /// A clip, as llama.cpp's server takes one:
     /// `{"type":"video_url","video_url":{"url":"data:..."}}`.
@@ -102,91 +107,22 @@ pub(crate) enum KnownPart {
     VideoUrl { video_url: VideoField },
     /// The same as `{"type":"input_video","input_video":{"data":"data:..."}}`,
     /// also llama.cpp's, or as Meta's Responses API has it, after OpenAI's
-    /// `input_image`: `{"type":"input_video","video_url":"data:..."}`.
+    /// `input_image`: `{"type":"input_video","video_url":"data:..."}`, or
+    /// the `file_id` of an upload.
     #[serde(rename = "input_video")]
     InputVideo {
         #[serde(default)]
         input_video: Option<VideoField>,
         #[serde(default)]
         video_url: Option<VideoField>,
-    },
-}
-
-/// A video part's field: the URL, or an object with it as `url` or `data`
-/// (llama.cpp's server reads `data` first).
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-pub(crate) enum VideoField {
-    Url(String),
-    Object {
         #[serde(default)]
-        data: Option<String>,
-        #[serde(default)]
-        url: Option<String>,
+        file_id: Option<String>,
     },
-}
-
-impl VideoField {
-    fn url(&self) -> Result<&str, String> {
-        match self {
-            Self::Url(url) => Ok(url),
-            Self::Object { data, url } => data
-                .as_deref()
-                .or(url.as_deref())
-                .ok_or_else(|| "a video part needs a `url` or `data`".to_owned()),
-        }
-    }
-
-    fn decode(&self) -> Result<EncodedImage, String> {
-        decode_video_url(self.url()?).map(EncodedImage::video)
-    }
-}
-
-/// OpenAI's `image_url` field: the documented object, or the bare string
-/// some clients send.
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-pub(crate) enum ImageUrlField {
-    Url(String),
-    Object { url: String },
-}
-
-impl ImageUrlField {
-    fn url(&self) -> &str {
-        match self {
-            Self::Url(url) | Self::Object { url } => url,
-        }
-    }
-}
-
-/// An Anthropic image source. `media_type` is not needed — the decoder
-/// sniffs the container format from the bytes.
-#[derive(Debug, Deserialize)]
-pub(crate) struct ImageSource {
-    #[serde(rename = "type")]
-    kind: String,
-    #[serde(default)]
-    data: Option<String>,
-    #[serde(default)]
-    url: Option<String>,
-}
-
-impl ImageSource {
-    fn decode(&self) -> Result<EncodedImage, String> {
-        match self.kind.as_str() {
-            "base64" => decode_base64_image(
-                self.data
-                    .as_deref()
-                    .ok_or("a base64 image source needs a `data` field")?,
-            ),
-            "url" => decode_image_url(
-                self.url
-                    .as_deref()
-                    .ok_or("a url image source needs a `url` field")?,
-            ),
-            kind => Err(format!("image source type `{kind}` is not supported")),
-        }
-    }
+    /// Responses API: an uploaded image or video, whichever it is. A file of
+    /// any other kind cannot be uploaded here, and one inside the part is
+    /// refused.
+    #[serde(rename = "input_file")]
+    InputFile { file_id: String },
 }
 
 /// A content part.
@@ -380,18 +316,23 @@ impl Content {
                 return Ok(());
             }
             Part::Known(KnownPart::ImageUrl { image_url }) => {
-                folded.images.push(decode_image_url(image_url.url())?);
+                folded.images.push(image_url.decode()?);
                 (&mut folded.text, IMAGE_MARKER)
             }
             Part::Known(KnownPart::Image { source }) => {
                 folded.images.push(source.decode()?);
                 (&mut folded.text, IMAGE_MARKER)
             }
-            Part::Known(KnownPart::InputImage { image_url }) => {
-                let url = image_url.as_deref().ok_or(
-                    "an `input_image` part needs an `image_url`; file ids are not supported",
-                )?;
-                folded.images.push(decode_image_url(url)?);
+            Part::Known(KnownPart::InputImage { image_url, file_id }) => {
+                folded.images.push(match (image_url, file_id) {
+                    (Some(url), _) => decode_image_url(url)?,
+                    (None, Some(id)) => part::uploaded(id, Kind::Image),
+                    (None, None) => {
+                        return Err(
+                            "an `input_image` part needs an `image_url` or a `file_id`".to_owned()
+                        );
+                    }
+                });
                 (&mut folded.text, IMAGE_MARKER)
             }
             Part::Known(KnownPart::VideoUrl { video_url }) => {
@@ -401,12 +342,28 @@ impl Content {
             Part::Known(KnownPart::InputVideo {
                 input_video,
                 video_url,
+                file_id,
             }) => {
-                let field = input_video.as_ref().or(video_url.as_ref()).ok_or(
-                    "an `input_video` part needs a `video_url`; file ids are not supported",
-                )?;
-                folded.images.push(field.decode()?);
+                let clip = input_video.as_ref().or(video_url.as_ref());
+                folded.images.push(match (clip, file_id) {
+                    (Some(field), _) => field.decode()?,
+                    (None, Some(id)) => part::uploaded(id, Kind::Video),
+                    (None, None) => {
+                        return Err(
+                            "an `input_video` part needs a `video_url` or a `file_id`".to_owned()
+                        );
+                    }
+                });
                 (&mut folded.text, VIDEO_MARKER)
+            }
+            Part::Known(KnownPart::InputFile { file_id }) => {
+                let (file, kind) = part::uploaded_file(file_id)?;
+                folded.images.push(file);
+                let marker = match kind {
+                    Kind::Image => IMAGE_MARKER,
+                    Kind::Video => VIDEO_MARKER,
+                };
+                (&mut folded.text, marker)
             }
             Part::Other(value) => {
                 let kind = value

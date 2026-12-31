@@ -185,7 +185,7 @@ pub(crate) async fn chat_completions(
     State(state): State<AppState>,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    let request: ChatRequest = parse_body(&body, DIALECT)?;
+    let request: ChatRequest = parse_body(body, DIALECT)?;
     request.check()?;
     let (thinking, effort) = reasoning(
         request.chat_template_kwargs.as_ref(),
@@ -193,6 +193,7 @@ pub(crate) async fn chat_completions(
         state.default_reasoning,
     );
     let mut conversation = conversation(request.messages)?;
+    state.bring_media(&mut conversation.images, DIALECT).await?;
     let offer = Offer::of_openai(request.tool_choice.as_ref())?;
     if offer != Offer::Nothing {
         let offered = OfferedTools::from_openai(request.tools.as_deref().unwrap_or_default())

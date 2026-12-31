@@ -163,6 +163,26 @@ pub struct Args {
     )]
     pub image_cache_ram: u64,
 
+    /// Fetch the images and videos a request names by an http or https URL.
+    /// Off, such a request is refused. The server then connects to where its
+    /// callers say, so only addresses of the public internet are taken, also
+    /// after a redirect: none of this host, its network or its cloud
+    #[arg(long, env = "LLMCUDA_MEDIA_URLS", value_parser = switch())]
+    pub media_urls: bool,
+
+    /// Disk for what is uploaded to `/v1/files` and for videos fetched by
+    /// --media-urls (e.g. 10GiB), in a directory of the system's temporary
+    /// one (`TMPDIR`) that goes with the server. When it is full, uploads are
+    /// refused until files are deleted. 0 takes none
+    #[arg(
+        long,
+        env = "LLMCUDA_MEDIA_DISK",
+        value_name = "SIZE",
+        default_value = "4GiB",
+        value_parser = crate::size::parse_bytes
+    )]
+    pub media_disk: u64,
+
     /// Decision models only: the longest `/v1/systemone` prompt, in tokens.
     /// A longer state is truncated to fit, as the model's reference encoder
     /// does; the decision head's workspace is sized for this many positions.

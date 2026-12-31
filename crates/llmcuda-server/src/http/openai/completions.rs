@@ -140,7 +140,7 @@ pub(crate) async fn completions(
     State(state): State<AppState>,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    let request: CompletionRequest = parse_body(&body, DIALECT)?;
+    let request: CompletionRequest = parse_body(body, DIALECT)?;
     request.check()?;
     let echo = request.echo == Some(true);
     let (prompt, echoed) = match prompt_of(request.prompt)? {

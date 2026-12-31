@@ -149,12 +149,13 @@ impl IntoResponse for ApiError {
 ///
 /// Handlers take the raw bytes rather than `Json<T>` because axum's extractor
 /// rejection is plain text, which no client in either dialect knows how to
-/// read.
+/// read. The body is let go of here: with a video in it, it is large, and the
+/// reply may take minutes.
 pub(crate) fn parse_body<T: serde::de::DeserializeOwned>(
-    body: &[u8],
+    body: impl AsRef<[u8]>,
     dialect: Dialect,
 ) -> Result<T, ApiError> {
-    serde_json::from_slice(body).map_err(|error| {
+    serde_json::from_slice(body.as_ref()).map_err(|error| {
         ApiError::bad_request(dialect, format!("could not parse request: {error}"))
     })
 }

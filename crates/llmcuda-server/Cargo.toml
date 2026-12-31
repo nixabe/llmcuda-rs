@@ -54,6 +54,7 @@ serve = [
     "dep:llmcuda-gguf",
     "dep:llmcuda-kernels",
     "dep:rustc-hash",
+    "dep:reqwest",
     "dep:async-stream",
     "dep:axum",
     "dep:base64",
@@ -93,7 +94,9 @@ llmcuda-gguf = { workspace = true, optional = true }
 llmcuda-kernels = { workspace = true, optional = true }
 rustc-hash = { workspace = true, optional = true }
 async-stream = { version = "0.3", optional = true }
-axum = { version = "0.8", optional = true }
+axum = { version = "0.8", optional = true, features = ["multipart"] }
+# Images and videos by URL (`--media-urls`): the client `llmcuda-mcp` already has.
+reqwest = { version = "0.13", optional = true, default-features = false, features = ["rustls"] }
 base64 = { version = "0.22", optional = true }
 image = { version = "0.25", optional = true, default-features = false, features = ["jpeg", "png", "webp"] }
 clap = { workspace = true, optional = true }

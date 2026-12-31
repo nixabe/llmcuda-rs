@@ -286,8 +286,8 @@ as is a `search_result`: title, source and context go before the text. On
 `/v1/messages` a `tool_use` block in a user message is refused as well. This server cannot read any of them, and skipping one means
 answering about something it never saw — a wrong answer, where the 400 is
 merely an unsupported one. A video is read only as a `video_url` or
-`input_video` part, and only by `muse-glimmer` on CUDA with `--mmproj`
-([MODEL.md](MODEL.md#images-and-video---mmproj)); any other model refuses it.
+`input_video` part, and only by a model that takes video
+([Video input](#video-input)); any other refuses it.
 
 **A `reasoning` input item is accepted and replayed.** Continuing a reasoning
 conversation means handing the previous `output` back as `input`, reasoning
@@ -457,6 +457,7 @@ and `/v1/messages/count_tokens` prices them by the size in their headers, withou
 decoding a pixel or running the encoder.
 
 Without `--mmproj`, an image part is refused with a 400 that names the flag.
+A model that takes video takes it [as a part of its own](#video-input).
 
 A decision model (`clef`) takes images on `/v1/systemone` instead, as a
 top-level `images` array of `data:` URLs:
@@ -481,6 +482,26 @@ at `--image-max-tokens` (default 1024, at most 4096) and shrinks a larger
 image to fit, so raise the flag to cover the images you send. JPEGs are
 decoded by the `image` crate rather than PIL, so their pixels can differ
 slightly. See [TESTING.md](TESTING.md#images-against-the-reference).
+
+## Video input
+
+`muse-glimmer` on CUDA, started with `--mmproj`, also takes video, wherever a
+message may carry an image. `/v1/models` lists `video` among the input
+modalities of a server that does. All chat endpoints read the same parts:
+
+- **OpenAI chat**, as vLLM and llama.cpp have it:
+  `{"type": "video_url", "video_url": {"url": "data:video/mp4;base64,..."}}`
+- **Responses**, as Meta's API has it:
+  `{"type": "input_video", "video_url": "data:video/mp4;base64,..."}`
+- llama.cpp's other form:
+  `{"type": "input_video", "input_video": {"data": "data:video/mp4;base64,..."}}`
+
+Clips are inline only, like images. The container and codec are whatever the
+server's `ffmpeg` reads, whatever media type is declared; without `ffmpeg` and
+`ffprobe` on its `PATH` a video is a 400. Two frames a second are looked at, at
+most 600 of a clip, and its sound is not.
+[MODEL.md](MODEL.md#images-and-video---mmproj) has how the frames are taken and
+what they cost.
 
 ## What is refused
 
@@ -511,9 +532,10 @@ check what comes back. The same goes for `store`, `web_search_options`,
 tool's `strict` is accepted too: calls are held to their schemas as far as the
 grammar above goes, whether it is there or not.
 
-Video is refused by every model but `muse-glimmer` on CUDA, and images are
-refused whenever the rules in [Image input](#image-input) are not met — no
-`--mmproj`, a remote URL, or an image in a system or assistant message.
+Video is refused by every model but `muse-glimmer` on CUDA
+([Video input](#video-input)), and images are refused whenever the rules in
+[Image input](#image-input) are not met — no `--mmproj`, a remote URL, or an
+image in a system or assistant message.
 
 ## Conversation rendering
 
@@ -606,7 +628,7 @@ model per process; the field is not a selector.
 The card has the fields of OpenAI's and Anthropic's lists, and `max_model_len`
 (vLLM's name): the tokens one slot of the smallest worker has room for, prompt
 and reply together. `architecture.input_modalities` has `image` with `--mmproj`,
-and `video` too where the model takes it ([Image input](#image-input)).
+and `video` too where the model takes it ([Video input](#video-input)).
 
 ## Status
 

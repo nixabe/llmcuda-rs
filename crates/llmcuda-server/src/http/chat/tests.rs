@@ -532,6 +532,8 @@ fn a_video_part_folds_to_its_marker() {
     for part in [
         r#"{"type":"video_url","video_url":{"url":"data:video/mp4;base64,AAAA"}}"#,
         r#"{"type":"input_video","input_video":{"data":"data:video/mp4;base64,AAAA"}}"#,
+        // Meta's Responses API.
+        r#"{"type":"input_video","video_url":"data:video/mp4;base64,AAAA"}"#,
     ] {
         let content: Content = serde_json::from_str(&format!("[{part}]")).expect("the part parses");
         let folded = content.fold().expect("a video folds");
@@ -539,12 +541,32 @@ fn a_video_part_folds_to_its_marker() {
         assert_eq!(folded.images.len(), 1);
         assert!(folded.images[0].video.is_some());
     }
-    let remote: Content = serde_json::from_str(
-        r#"[{"type":"video_url","video_url":{"url":"https://example.com/a.mp4"}}]"#,
-    )
-    .expect("the part parses");
-    let failure = remote.fold().expect_err("a remote clip is refused");
-    assert!(failure.contains("data:"), "{failure}");
+    for part in [
+        r#"{"type":"video_url","video_url":{"url":"https://example.com/a.mp4"}}"#,
+        r#"{"type":"input_video","video_url":"https://example.com/a.mp4"}"#,
+    ] {
+        let remote: Content = serde_json::from_str(&format!("[{part}]")).expect("the part parses");
+        let failure = remote.fold().expect_err("a remote clip is refused");
+        assert!(failure.contains("data:"), "{failure}");
+    }
+}
+
+#[test]
+fn a_video_part_that_names_no_clip_is_refused() {
+    // Skipped, it would be an answer about a clip never seen.
+    for part in [
+        r#"{"type":"video_url"}"#,
+        r#"{"type":"video_url","video_url":{}}"#,
+        r#"{"type":"input_video"}"#,
+        r#"{"type":"input_video","video_url":null}"#,
+        r#"{"type":"input_video","video_url":7}"#,
+        r#"{"type":"input_video","input_video":{}}"#,
+        r#"{"type":"input_video","file_id":"file-1"}"#,
+    ] {
+        let content: Content = serde_json::from_str(&format!("[{part}]")).expect("the part parses");
+        let failure = content.fold().expect_err(part);
+        assert!(failure.contains("video"), "{part}: {failure}");
+    }
 }
 
 #[test]

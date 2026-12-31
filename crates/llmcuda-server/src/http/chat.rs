@@ -100,9 +100,16 @@ pub(crate) enum KnownPart {
     /// `{"type":"video_url","video_url":{"url":"data:..."}}`.
     #[serde(rename = "video_url")]
     VideoUrl { video_url: VideoField },
-    /// The same as `{"type":"input_video","input_video":{"data":"data:..."}}`.
+    /// The same as `{"type":"input_video","input_video":{"data":"data:..."}}`,
+    /// also llama.cpp's, or as Meta's Responses API has it, after OpenAI's
+    /// `input_image`: `{"type":"input_video","video_url":"data:..."}`.
     #[serde(rename = "input_video")]
-    InputVideo { input_video: VideoField },
+    InputVideo {
+        #[serde(default)]
+        input_video: Option<VideoField>,
+        #[serde(default)]
+        video_url: Option<VideoField>,
+    },
 }
 
 /// A video part's field: the URL, or an object with it as `url` or `data`
@@ -128,6 +135,10 @@ impl VideoField {
                 .or(url.as_deref())
                 .ok_or_else(|| "a video part needs a `url` or `data`".to_owned()),
         }
+    }
+
+    fn decode(&self) -> Result<EncodedImage, String> {
+        decode_video_url(self.url()?).map(EncodedImage::video)
     }
 }
 
@@ -383,13 +394,18 @@ impl Content {
                 folded.images.push(decode_image_url(url)?);
                 (&mut folded.text, IMAGE_MARKER)
             }
-            Part::Known(
-                KnownPart::VideoUrl { video_url: field }
-                | KnownPart::InputVideo { input_video: field },
-            ) => {
-                folded
-                    .images
-                    .push(EncodedImage::video(decode_video_url(field.url()?)?));
+            Part::Known(KnownPart::VideoUrl { video_url }) => {
+                folded.images.push(video_url.decode()?);
+                (&mut folded.text, VIDEO_MARKER)
+            }
+            Part::Known(KnownPart::InputVideo {
+                input_video,
+                video_url,
+            }) => {
+                let field = input_video.as_ref().or(video_url.as_ref()).ok_or(
+                    "an `input_video` part needs a `video_url`; file ids are not supported",
+                )?;
+                folded.images.push(field.decode()?);
                 (&mut folded.text, VIDEO_MARKER)
             }
             Part::Other(value) => {

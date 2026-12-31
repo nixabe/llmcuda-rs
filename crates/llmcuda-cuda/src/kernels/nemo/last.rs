@@ -10,7 +10,7 @@ use super::super::inkling::{InklingError, cfg, need};
 use super::super::muse::Act22;
 use super::kernels::NemoKernels;
 use super::plain::PLAIN_ROWS;
-use super::products::{GEMV_MAX_ROWS, NemoWeight, TILE, WARPS};
+use super::products::{GEMV_MAX_ROWS, NemoWeight, TILE, WARPS, int};
 use super::rows::{MAX_ROW, ReadArg, StreamRead, StreamWrite, address};
 use super::stack::{StackWeight, WiredRun};
 use super::step::{BLOCKS, Between, THREADS};
@@ -24,7 +24,7 @@ pub struct LastProduct {
     /// Of the codes, their scales, and the activations' planes and scales.
     w: [u64; 2],
     x: [u64; 4],
-    k: usize,
+    k: i32,
 }
 
 /// A product `[rows][n]`: one that a step takes as it is made, word by word
@@ -79,14 +79,14 @@ impl LastProduct {
         w.format(n_rows, k)?;
         need("last planes", planes.elements, rows * k)?;
         let fits = k.is_multiple_of(256) && n_rows.is_multiple_of(TILE) && n_rows <= MAX_ROW;
-        let [hi, mid, lo, d, _] = planes.addresses(stream);
+        let (k_i, [hi, mid, lo, d, _]) = (int(k)?, planes.addresses(stream));
         Ok(fits.then(|| Self {
             w: [
                 Cuda::address(q, stream).raw(),
                 Cuda::address(scales, stream).raw(),
             ],
             x: [hi, mid, lo, d],
-            k,
+            k: k_i,
         }))
     }
 }
@@ -168,7 +168,7 @@ impl NemoKernels {
             u2: beside.map_or(0, |beside| beside.at),
             turn,
             turn2: beside.map_or(0, |beside| beside.turn),
-            k: product.k as i32,
+            k: product.k,
             pad: 0,
         };
         let h = address(Some(&*h), stream);

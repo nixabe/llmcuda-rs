@@ -17,7 +17,8 @@ __device__ __forceinline__ void npl_one(
     const int tid = threadIdx.x, lane = tid & 31;
     const int n0 = (block * NEMO_GWARPS + (tid >> 5)) * RPW;
     const bool active = n0 < n_rows;
-    const int trips = (k + 511) >> 9, off = 16 * lane;
+    // Of whole superblocks, and no sum that passes an int.
+    const int trips = ((k >> 8) + 1) >> 1, off = 16 * lane;
     float acc[RPW][1];
 #pragma unroll
     for (int a = 0; a < RPW; ++a) acc[a][0] = 0.0f;

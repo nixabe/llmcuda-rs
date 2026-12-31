@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use cudarc::driver::{CudaSlice, CudaStream};
 use half::f16;
+use half::slice::HalfFloatSliceExt;
 use llmcuda_backend::{Backend, DType, DeviceAddress, Element, Gemm, GemmOperand, GemmSpec};
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::kernels::muse::MuseKernels;
@@ -108,11 +109,9 @@ impl NemoVision {
             let (y, x) = (2 * (cell / across), 2 * (cell % across));
             (y + row / 2 % 2) * gw + x + row % 2
         };
-        self.staged.clear();
-        for row in 0..n {
-            let patch = &image.patches[order(row) * elems..][..elems];
-            let half = patch.iter().map(|&v| f16::from_f32(v).to_bits());
-            self.staged.extend(half);
+        self.staged.resize(n * elems, f16::ZERO);
+        for (row, half) in self.staged.chunks_exact_mut(elems).enumerate() {
+            half.convert_from_f32_slice(&image.patches[order(row) * elems..][..elems]);
         }
         let mut pixels = scratch.get(stream, &self.parts.pixels);
         Cuda::copy_from_host(stream, &self.staged, &mut pixels, 0).map_err(err)?;

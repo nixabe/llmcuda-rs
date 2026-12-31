@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use cudarc::driver::CudaSlice;
 use half::f16;
+use half::slice::HalfFloatSliceExt;
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use llmcuda_kernels::inkling_vision::resized_position_embedding;
@@ -69,6 +70,15 @@ impl RowPlan {
                 }
             }
         }
+    }
+}
+
+/// Make `to` from its element `at` on the rows of `from`, `width` values
+/// each, in the order of `rows`, in binary16; and end it there.
+fn stage_rows(to: &mut Vec<f16>, from: &[f32], width: usize, rows: &[u32], at: usize) {
+    to.resize(at + rows.len() * width, f16::ZERO);
+    for (row, &raster) in to[at..].chunks_exact_mut(width).zip(rows) {
+        row.convert_from_f32_slice(&from[raster as usize * width..][..width]);
     }
 }
 
@@ -206,33 +216,39 @@ impl MuseVisionForward {
             ..
         } = self;
         let d = device.as_mut().expect("uploaded above");
-        plan.build(gw, gh, cfg.window_edge(), cfg.spatial_merge, pool);
         let rows = patches;
 
-        // Pixels of each frame, the resized position grid, and each row's
-        // one-indexed (x, y), all in device row order.
-        stage_f16.clear();
-        for f in 0..image.frames() {
-            let frame = image.frame(f, patch_len);
+        // What is of the grid alone stays for the next image of the same
+        // grid: the order of the rows, and in it the resized position grid
+        // and each row's one-indexed (x, y).
+        if d.laid_out != Some((gw, gh, pool)) {
+            // Not laid out if an upload here fails.
+            d.laid_out = None;
+            plan.build(gw, gh, cfg.window_edge(), cfg.spatial_merge, pool);
+            let edge = cfg.pos_grid as usize;
+            let pos = resized_position_embedding(pos_embed_host, hidden, edge, gw, gh);
+            stage_rows(stage_f16, &pos, hidden, &plan.rows, 0);
+            Cuda::copy_from_host(stream, stage_f16, &mut d.pos_embed_img, 0)?;
+            stage_pos.clear();
             for &raster in &plan.rows {
-                let patch = &frame[raster as usize * patch_len..][..patch_len];
-                stage_f16.extend(patch.iter().map(|&v| f16::from_f32(v)));
+                stage_pos.push((raster % gw) as i32 + 1);
+                stage_pos.push((raster / gw) as i32 + 1);
             }
+            Cuda::copy_from_host(stream, stage_pos, &mut d.positions, 0)?;
+            d.laid_out = Some((gw, gh, pool));
+        }
+        // Pixels of each frame, in the same order.
+        for f in 0..image.frames() {
+            let at = f * rows * patch_len;
+            stage_rows(
+                stage_f16,
+                image.frame(f, patch_len),
+                patch_len,
+                &plan.rows,
+                at,
+            );
         }
         Cuda::copy_from_host(stream, stage_f16, &mut d.patches_in, 0)?;
-        let pos = resized_position_embedding(pos_embed_host, hidden, cfg.pos_grid as usize, gw, gh);
-        stage_f16.clear();
-        for &raster in &plan.rows {
-            let row = &pos[raster as usize * hidden..][..hidden];
-            stage_f16.extend(row.iter().map(|&v| f16::from_f32(v)));
-        }
-        Cuda::copy_from_host(stream, stage_f16, &mut d.pos_embed_img, 0)?;
-        stage_pos.clear();
-        for &raster in &plan.rows {
-            stage_pos.push((raster % gw) as i32 + 1);
-            stage_pos.push((raster / gw) as i32 + 1);
-        }
-        Cuda::copy_from_host(stream, stage_pos, &mut d.positions, 0)?;
 
         // Patch embedding (no bias): the summed kernels over an image, one
         // kernel a frame over a pair.

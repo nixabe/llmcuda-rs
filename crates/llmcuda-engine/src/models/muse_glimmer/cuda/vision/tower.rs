@@ -59,6 +59,9 @@ pub(super) struct Device {
     pub(super) patches_in: CudaSlice<f16>,
     pub(super) pos_embed_img: CudaSlice<f16>,
     pub(super) positions: CudaSlice<i32>,
+    /// The grid that `pos_embed_img`, `positions` and the encoder's order of
+    /// rows are of: its width and height, and what is pooled.
+    pub(super) laid_out: Option<(u32, u32, u32)>,
     pub(super) embedded: CudaSlice<f16>,
     pub(super) x: CudaSlice<f16>,
     pub(super) normed: CudaSlice<f16>,
@@ -361,6 +364,7 @@ impl MuseVisionForward {
             patches_in: Cuda::alloc_zeros(stream, frames * rows * patch_len)?,
             pos_embed_img: Cuda::alloc_zeros(stream, rows * hidden)?,
             positions: Cuda::alloc_zeros(stream, 2 * rows)?,
+            laid_out: None,
             embedded: Cuda::alloc_zeros(stream, rows * hidden)?,
             x: Cuda::alloc_zeros(stream, rows * hidden)?,
             normed: Cuda::alloc_zeros(stream, rows * hidden)?,

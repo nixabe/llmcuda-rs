@@ -56,7 +56,7 @@ struct Parts {
     /// A block's matrices, on demand.
     staged: Part<u8>,
     /// Pixels, and their embedding before its norm.
-    pixels: Part<u16>,
+    pixels: Part<f16>,
     embedded: Part<f32>,
     /// `[patches][queries, keys, values]`, and the attention's output.
     qkv: Part<f16>,
@@ -131,7 +131,7 @@ pub struct NemoVision {
     /// By shape, as images bring them.
     plans: HashMap<encode::Product, <Cuda as Gemm>::GemmPlan>,
     /// Pixels in the device's order.
-    staged: Vec<u16>,
+    staged: Vec<f16>,
 }
 
 impl NemoVision {

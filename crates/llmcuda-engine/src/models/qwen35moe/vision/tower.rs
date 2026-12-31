@@ -19,6 +19,7 @@ use std::sync::Arc;
 
 use super::device::{Buffer, Context, Stream};
 use half::f16;
+use half::slice::HalfFloatSliceExt;
 
 use super::blocks::{Activation, VisionBlocks, upload_half};
 use super::device::kernels::vision::VisionError;
@@ -191,6 +192,8 @@ pub struct VisionForward {
     patches_in: Buffer<f16>,
     pos_embed_img: Buffer<f16>,
     positions: Buffer<i32>,
+    /// The grid that `pos_embed_img` and `positions` are of.
+    laid_out: Option<(u32, u32)>,
     merged_mid: Buffer<f16>,
     out_f16: Buffer<f16>,
     out_f32: Buffer<f32>,
@@ -250,6 +253,7 @@ impl VisionForward {
             patches_in: Device::alloc_zeros(&stream, max_patches * patch_len)?,
             pos_embed_img: Device::alloc_zeros(&stream, max_patches * hidden)?,
             positions: Device::alloc_zeros(&stream, 2 * max_patches)?,
+            laid_out: None,
             merged_mid: Device::alloc_zeros(&stream, max_tokens * merged)?,
             out_f16: Device::alloc_zeros(&stream, max_tokens * proj)?,
             out_f32: Device::alloc_zeros(&stream, max_tokens * proj)?,
@@ -296,34 +300,34 @@ impl VisionForward {
         assert_eq!(image.patches.len(), n * patch_len, "patch buffer size");
         let stream = &self.stream;
 
-        // Host-side per-image inputs: patches, resized position grid, and
-        // (row, col) rope positions, all in cell order.
-        self.stage_f16.clear();
-        self.stage_f16
-            .extend(image.patches.iter().map(|&v| f16::from_f32(v)));
+        // Host-side per-image inputs, in cell order: patches, and what is of
+        // the grid alone, the resized position grid and (row, col) rope
+        // positions, which stay for the next image of the same grid.
+        self.stage_f16.resize(image.patches.len(), f16::ZERO);
+        self.stage_f16.convert_from_f32_slice(&image.patches);
         Device::copy_from_host(stream, &self.stage_f16, &mut self.patches_in, 0)?;
 
-        let pos = resized_pos_embed(
-            &self.pos_embed_host,
-            hidden,
-            cfg.pos_grid_edge() as usize,
-            gh,
-            gw,
-        );
-        self.stage_f16.clear();
-        self.stage_f16.extend(pos.iter().map(|&v| f16::from_f32(v)));
-        Device::copy_from_host(stream, &self.stage_f16, &mut self.pos_embed_img, 0)?;
+        if self.laid_out != Some((gh, gw)) {
+            // Not laid out if an upload here fails.
+            self.laid_out = None;
+            let edge = cfg.pos_grid_edge() as usize;
+            let pos = resized_pos_embed(&self.pos_embed_host, hidden, edge, gh, gw);
+            self.stage_f16.resize(pos.len(), f16::ZERO);
+            self.stage_f16.convert_from_f32_slice(&pos);
+            Device::copy_from_host(stream, &self.stage_f16, &mut self.pos_embed_img, 0)?;
 
-        self.stage_pos.clear();
-        self.stage_pos.resize(2 * n, 0);
-        for y in 0..gh {
-            for x in 0..gw {
-                let i = cell_order_index(x, y, gw);
-                self.stage_pos[2 * i] = y as i32;
-                self.stage_pos[2 * i + 1] = x as i32;
+            self.stage_pos.clear();
+            self.stage_pos.resize(2 * n, 0);
+            for y in 0..gh {
+                for x in 0..gw {
+                    let i = cell_order_index(x, y, gw);
+                    self.stage_pos[2 * i] = y as i32;
+                    self.stage_pos[2 * i + 1] = x as i32;
+                }
             }
+            Device::copy_from_host(stream, &self.stage_pos, &mut self.positions, 0)?;
+            self.laid_out = Some((gh, gw));
         }
-        Device::copy_from_host(stream, &self.stage_pos, &mut self.positions, 0)?;
 
         // Patch embedding + position embedding.
         let rows = &mut self.blocks;

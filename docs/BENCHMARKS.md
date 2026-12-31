@@ -2885,9 +2885,28 @@ memory as well. How it is waited for matters as much: a buffer's event puts the
 thread to sleep, and it wakes later than the copy saves. Behind 5.7 ms of other
 work, a program of its own, us over that work: into pageable memory 335–400,
 page-locked with the event 377–433, page-locked with the stream waited for
-**136–141**. In the model a step whose logits come to the host took 0.34–0.37 ms
-more than a greedy one, 0.27–0.41 with the event, and takes **0.10–0.12** more
-now (`bench_nemo_read`, three loads of each).
+**136–141**. A step of one row from its launch to its token, with the copy and
+all of `TokenPicker::pick` (`bench_nemo_read`, `MXFP4_MOE` over two cards by
+tensor, the ways in turns, medians of 150 steps of each, the ranges over the
+loads, ms):
+
+| Tokens in, loads | on the card | top-p 0.95, pageable | page-locked | a tool call's grammar, pageable | page-locked |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 2,044, five | 6.75–6.76 | 7.64–7.68 | **7.53–7.55** | 7.61–7.65 | **7.47–7.50** |
+| 16,384, four | 6.89–6.92 | 7.79–7.82 | **7.69–7.72** | 7.76–7.81 | **7.63–7.68** |
+
+It is faster in each load, by 0.10 to 0.15 ms. What is left over the card's own
+choice is mostly the sampler: alone on a card, a row takes 0.13 ms to copy, 0.30
+into pageable memory, and 0.64 to sample without a top-k, 0.19 with one of 20.
+
+**Page-locked memory is cached, not write-combined.** The driver's wrapper
+makes it write-combined (`cudarc`, `alloc_pinned`), which a processor may read
+past its caches, and a sampler goes over a row several times. This host does not
+do that: the driver says the memory is write-combined, and real rows are sampled
+from it in 638–645 us, from cached memory in 636–643 and from pageable in
+639–647 (five rounds in turns, medians of 200). Another host may. Here cached
+memory is the faster to copy: 256 MiB to a card at 8.1 GB/s against 7.8, and
+from it at 9.1 against 8.7.
 
 ## Speculative decode: exact arithmetic before acceptance
 

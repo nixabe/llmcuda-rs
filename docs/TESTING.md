@@ -203,6 +203,13 @@ one image. Text-side M-RoPE (`mrope`) is ported from
 that scalar positions collapse to `rope::apply_rope` — the same reduction
 `llmcuda-engine`'s text path depends on.
 
+The attention of every image encoder is one kernel, tested there by itself
+(`the_attention_matches_the_reference`): heads of 64, 72, 96 and 128, and of 16,
+for which there is no such kernel and the three launches it replaces run; all
+rows together and in runs of 1 to 520. Within 4e-3 of
+`llmcuda_kernels::inkling_vision::attention` and 2e-6 of `1 - cosine`; the kernel
+is at 3e-4, the three launches at 2e-3 to 3e-3.
+
 **Inkling 2 Mini vision tower (`inkling2v`): validated tensor by tensor.**
 The `inkling_vision` reference (pad-and-normalize preprocessing, class
 token, bilinear position grid, 23 blocks with 2D RoPE and LayerScale, 2×2
@@ -670,7 +677,7 @@ gates must refuse.
 | `llmcuda-engine` `nemochonk_serve` | Through `Engine`: two requests together say what each says alone, and so do five that come and go, greedy and drawn, one that reaches the budget and a retention boundary as it decodes, one past them, one of two pictures, a fifth beside a full pass, and one that drafts before the others are there and after they have gone; a prompt that shares 2,100 tokens with a longer one resumes at 2,048 and says what a cold one does; a next turn resumes in place. With pictures of one colour each and a question for the colours: cold, resumed past the first picture, with the second or the first exchanged, and beside a text, the tokens are the same, and an exchanged picture is never resumed past. With the MTP block it is all done again with drafts, and what is said greedily and drawn from a seed, alone and in company, of texts and of pictures, is what was said without, in fewer steps, and so it is of two and of three texts that draft in one pass. The five again with q8_0 caches | a device, the model; the projector for the pictures, the MTP block for the drafts |
 | `llmcuda-model` `pixtral_vision` unit tests | The projector's configuration and its tensors, from the published file | the projector |
 | `llmcuda-kernels` `pixtral_vision` unit tests, `pixtral_vision_golden` | The CPU reference of the image tower against llama.cpp's capture: the tokens of 104 image sizes, the preprocessed pixels to the bit, every node of a block fed llama.cpp's own input, and the tower whole. CPU alone, and minutes | the projector and its captures |
-| `llmcuda-engine` `nemochonk_vision` | The tower on the device: Q8_0 to binary16 exactly, the rotary, the residual after 0 to 30 blocks and the output rows against the reference (`1 - cosine` 1e-4 and 1e-3; the build that added it had 8.2e-6 and 2.5e-4 at worst), against llama.cpp's captures (5e-4; it had 8.5e-5 at worst), and on demand to the resident tower's bits | a device, the projector; for one, the captures |
+| `llmcuda-engine` `nemochonk_vision` | The tower on the device: Q8_0 to binary16 exactly, the rotary, the residual after 0 to 30 blocks and the output rows against the reference (`1 - cosine` 1e-4 and 1e-3; the build that added it had 8.2e-6 and 2.5e-4 at worst), against llama.cpp's captures (5e-4; it had 8.5e-5 at worst), and on demand to the resident tower's bits; by halves on two cards against the reference and against one card's rows | a device, the projector; for the halves two devices; for one, the captures |
 
 `nemochonk_forward` runs each of layers 1 to 39 from llama.cpp's own input
 (cosine at least 0.999; the build that added it had 0.99994 or better) and the

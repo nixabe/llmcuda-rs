@@ -825,21 +825,21 @@ kernels that were not measured there.
 
 Swift-Qwen4 QUASAR Q4_K_M with its Q8_0 projector, served on one card with
 three slots of 65,536 and passes of 4,096, screenshots of 1920×1080 as PNG
-(some 1,010 tokens each), one run each. An encode is 0.22 s:
+(some 1,010 tokens each), one run each. An encode is 93 ms (`bench_vision`; 52
+of 1000×600, 8 of 333×207):
 
 | | First token |
 | --- | ---: |
-| 4 pictures | 2.2 s |
-| 4 new ones in a conversation with 20 | 2.9 s |
-| the next turn, none new, 24 in all | 0.73 s |
-| 10 pictures | 5.4 s |
+| 4 pictures | 1.7 s |
+| 4 new ones in a conversation with 20 | 2.4 s |
+| the next turn, none new, 24 in all | 0.75 s |
+| 10 pictures | 4.1 s |
 | the same 10 again after four other chats | 0.67 s |
-| 10 pictures beside a chat that writes | 14.1 s (14.1–16.1, four runs) |
+| 10 pictures beside a chat that writes, whose longest pause was 270 ms | 11.6 s |
 
-That chat's longest pause was 286, 297 and 299 ms, and 1,687 in the first run,
-while another model was loading from the disk; why that one was so long was
-not found out. A turn reads up to 2,048 tokens again before what is new, which
-is where a kept sequence can be resumed.
+A turn reads up to 2,048 tokens again before what is new, which is where a kept
+sequence can be resumed. One run of four with an earlier build had that chat wait
+1,687 ms, while another model was loading from the disk; why was not found out.
 
 ### On HIP: one Radeon RX 9070, `UD-IQ2_S`
 
@@ -1210,15 +1210,15 @@ Deep cells claim their depth (`LLMCUDA_BENCH_FAKE_DEPTH`).
 
 The IQ4_XS file with the BF16 projector, served on one card with three slots
 of 65,536, screenshots of 1920×1080 as PNG (some 1,010 tokens each), one run
-each. An encode is 0.41 s:
+each. An encode is 261 ms (`bench_vision`; 189 of 1000×600, 27 of 333×207):
 
 | | First token |
 | --- | ---: |
-| 4 pictures | 5.2 s |
-| 4 new ones in a conversation with 20 | 5.7 s |
-| the next turn, none new, 24 in all | 0.37 s |
-| 10 pictures | 12.8 s |
-| the same 10 again after four other chats | 0.27 s |
+| 4 pictures | 4.9 s |
+| 4 new ones in a conversation with 20 | 5.1 s |
+| the next turn, none new, 24 in all | 0.39 s |
+| 10 pictures | 11.1 s |
+| the same 10 again after four other chats | 0.26 s |
 | 10 pictures beside a chat that writes, whose longest pause was 464 ms | 35.1 s |
 
 ### On HIP: one Radeon RX 9070, `UD-IQ3_M`
@@ -1936,20 +1936,28 @@ server's first token came after 363.3 s with it (`a271b21`).
 ### Images
 
 The tower of the BF16 projector, one image from its patches to its rows in
-host memory (the first of a size is up to 0.1 s more, the library's plan
-being made):
+host memory, `bench_vision`, medians of 20 (the first of a size is up to 0.1 s
+more, the library's plan being made):
 
-| Patches | Prompt tokens | Resident | `--mmproj-on-demand` |
+| Patches | Prompt tokens | One card | Two, half of each block on either |
 | ---: | ---: | ---: | ---: |
-| 384 (24×16) | 104 | 26 ms | 372 ms |
-| 3,168 (72×44) | 814 | 265–297 ms | 596–608 ms |
-| 3,864 (84×46), a picture of 1920×1080 | 989 | 353–367 ms | |
+| 384 (24×16) | 104 | 20 ms | 17 ms |
+| 3,168 (72×44) | 814 | 186 ms | 124 ms |
+| 3,864 (84×46), a picture of 1920×1080 | 989 | 239 ms | 155 ms |
 
-Resident it holds 3.1 GiB of the card. The Q8_0 projector holds 1,664 MiB,
-and on demand 66 MiB and 1.62 GiB of page-locked host memory. Twelve answers
-of 400 tokens each, code, prose, maths, tool calls, Chinese and an edit,
-greedy and drawn from a seed, are the same tokens with the projector loaded
-and without.
+With `--mmproj-on-demand` one card takes 391 ms for the first of these and 541
+for the second, one run each.
+
+Resident the tower holds 3.1 GiB, of one card or by halves of two. The Q8_0
+projector holds 1,664 MiB, and on demand 66 MiB and 1.62 GiB of page-locked host
+memory. Twelve answers of 400 tokens each, code, prose, maths, tool calls,
+Chinese and an edit, greedy and drawn from a seed, are the same tokens with the
+projector loaded and without.
+
+What half a tower takes of the second card is not there for the dense weights in
+binary16. With 1.9 GiB of them on it and not the whole 3.4, `MXFP4_MOE` reads a
+prompt of 32,760 tokens at 7,275–7,302 tok/s, not 7,292–7,335 (`bench_nemo_mtp`,
+six readings each, two loads in turns); with none on either card at 7,028–7,075.
 
 Served, `MXFP4_MOE` over two cards by tensor, three slots, `q8_0` caches and
 the drafter, screenshots of 1920×1080 as PNG, new ones each time; medians of
@@ -1957,13 +1965,13 @@ three, the conversation one run:
 
 | | First token |
 | --- | ---: |
-| 1 picture | 0.61 s |
-| 10 pictures | 5.38 s |
-| the next turn, none new | 0.36 s |
-| the same after three other chats | 1.44 s |
-| 4 new ones in a conversation with 20 | 2.54 s |
+| 1 picture | 0.39 s |
+| 10 pictures | 3.17 s |
+| the next turn, none new | 0.34 s |
+| the same after three other chats | 1.42 s |
+| 4 new ones in a conversation with 20 | 1.61 s |
 | the turn after that, none new, 24 in all | 0.37 s |
-| 6 pictures beside a chat that writes, whose longest pause was 386 ms | 6.55 s |
+| 6 pictures beside a chat that writes, whose longest pause was 251 ms | 3.96 s |
 
 ### Drafts
 
@@ -2789,9 +2797,29 @@ Rotary base and cache slot share one position buffer, M-RoPE is bit-exact with t
 
 A conversation sends all of its images with every turn. Encoding them before looking for what is already read cost `qwen4exp` 0.2 to 0.3 s for each old picture of 1920×1080, 6.8 s a turn at 24 of them; decoding their PNGs one after the other on the server's connection threads, some 80 ms each on every model. So the search for a kept sequence comes first, only images past the point it resumes at are encoded, and pixels and rows lately made stay in host memory (`--image-cache-ram`) for the conversation whose sequence gave way to another's.
 
-An encode is 0.2 to 0.4 s that no step limit can cut, and ten of them inside an admission were one pause of 2.3 to 4.1 s for whoever else was writing. One image a step, its time owed to the sequences that decode as a prompt's is ([SCHEDULER.md](SCHEDULER.md#images-go-first-one-a-step)), makes that pause one image long. The sender of the images waits longer for it while others write, by their share of the time. Measured: [`qwen4exp`](#images), [`muse-glimmer`](#images-1), [NemoChonk](#images-2).
+An encode is a tenth to a quarter of a second that no step limit can cut, and ten of them, at up to twice that then, inside an admission were one pause of 2.3 to 4.1 s for whoever else was writing. One image a step, its time owed to the sequences that decode as a prompt's is ([SCHEDULER.md](SCHEDULER.md#images-go-first-one-a-step)), makes that pause one image long. The sender of the images waits longer for it while others write, by their share of the time. Measured: [`qwen4exp`](#images), [`muse-glimmer`](#images-1), [NemoChonk](#images-2).
 
 A tower's activations are not bounded by what ordinary pictures show. The last block of NemoChonk's has `silu(gate) * up` past binary16's 65,504 for one patch in some screenshots with noise, 1 of 11 made-up ones; the infinity became rows that are not numbers, then a prompt without a likeliest token. The product is held in units of 64 between the two matrices, which costs nothing, and such a picture's rows are within 2.6e-4 of `1 - cosine` of the fp32 reference.
+
+## An image encoder's attention writes no scores
+
+An encoder's attention is every patch of a picture over every other, 4,032 of them for 1920×1080, and it was three launches: the scores as a library product written out in full, a softmax over them, and the product with the values. `qwen4exp`'s 16 heads have 520 MB of scores a layer that way, written once and read twice, and they were rounded to binary16 in between. One kernel does all of it on the tensor cores (`vision_attention.cuh`): a block takes 128 or 256 query rows of a head and goes over the head's keys and values once, 32 at a time, the next ones loading while it computes, and scales what it has by the largest score so far. Nothing but the output is written. Of an encode of 1920×1080 by nsys, on one card, ms:
+
+| | Attention, three launches | one | Whole encode, before | after |
+| --- | ---: | ---: | ---: | ---: |
+| `qwen4exp` | 134 | **31** | 208 | **109** |
+| `muse-glimmer` | 121 | **31** | 377 | **297** |
+| `nemochonk` | 166 | **67** | 352 | **258** |
+
+The kernel is nearer to the reference, 3e-4 at most where the three steps were off by 2e-3 to 3e-3. An encoder's rows are not, for its other roundings outweigh that: over nine small pictures through `qwen4exp`'s projector 1 − cosine was 6.7e-6 to 1.6e-4 and is 6.8e-6 to 2.3e-4, four nearer and four farther, 0.99 of it in the geometric mean.
+
+**A minus infinity has to be spelled in bits.** NVRTC leaves `-1.0f / 0.0f` a division to be done at run time; as the start of a running maximum it cost this kernel 17%. `__int_as_float(0xff800000)` gives the same rows to the bit.
+
+**Time an encoder's kernel in the encoder.** A card that encodes is at its power limit and runs at some 1,600 MHz; a bench of one kernel, which leaves it cooler, at 1,920.
+
+What was left beside the products was the host's: pixels turned into binary16 one at a time, and position embeddings resized to the picture's grid for each picture of the same size. Turned by the processor's own instructions, and kept for the next picture of the grid, that is 109 → 91 ms for `qwen4exp` and 297 → 259 for `muse-glimmer`. `nemochonk`'s feed-forward made its rows in runs of 1,024, into fp32; all of them in one product into binary16 are 255 → 240 ms.
+
+**Two cards have half of an encoder each.** Where two cards have half of every layer of `nemochonk`, each has half of the heads and of the inner columns of the tower's blocks as well. What the two make of a block's output are parts of a sum. A card makes its part a quarter of the rows at a time and its copy engine sends one quarter while the next is computed, so that of 145 ms a card computes for 143. One thread drives both cards, and loading one of the library's kernels holds it until the card is idle; so neither card is given a wait before the other has been given what ends it.
 
 ## The snapshot arena is all-or-nothing, so size it from the configuration
 
@@ -5098,6 +5126,8 @@ Each row gives the decisive measurement and why it lost.
 
 | Attempt | Result |
 | --- | --- |
+| Image encoders' attention (WHY) with the running maximum begun at a row's scores with its own neighbourhood, where a patch looks most, so that it seldom moves after | 1920×1080, two rounds in turns, one card each: `qwen4exp` 102.2 and 102.1 ms without, 102.5 and 103.4 with; `nemochonk` 242.5 and 244.6 without, 242.1 and 243.3 with. |
+| Image encoders' products with an algorithm chosen from all the library offers for the shape, not the one it puts first | Each shape of the three encoders alone, one card: the first is within 3% of the best, but for `nemochonk`'s two products back to its width, where the best would save 4.5 ms of an encode's 240. Not worth timing them at every start. |
 | `nemochonk` image tower warmed up at the start of the server, with a blank picture | The first picture of 640×480 after a start: **145 ms** to encode without, 152 with, one run each, for 388 ms more of start. With the matrix library dropped from memory, on a slow disk, the first picture had its first token after 401 ms and the next of its size after 260: loading the server has read what the tower needs of it. |
 | A step limit under 300 ms for `hy_v4_flash` and `nemochonk`, so that a session beside a long prompt writes more evenly ([the decode share](SCHEDULER.md#the-decode-share) at 50 in all of these) | A prompt of some 30,000 tokens beside one writer, three rounds in turns, at 300, 200, 150 and 100 ms: `hy_v4_flash` writes 45.6, 45.1, 45.1 and 44.6 tok/s and reads **1,040**, 837, 835 and 836; `nemochonk` 56.4, 55.3, 56.0 and 56.3, and reads **1,310**, 925, 896 and 899. The pauses do get shorter, 167 and 151 ms at the least. But a piece of prompt costs some 75 to 90 ms however short it is, for a wide pass reads nearly every expert once, so a piece of 256 tokens, which is the least there is, takes twice the time a token of one of 2,048 does. |
 | `nemochonk` scan (WHY) with the records touched 2, 4, 8 or 16 tokens ahead, a word a cache sector, so that they are in L1 when they are wanted | 2,048 rows, made-up inputs, one RTX 8000: **2.53 ms** a layer without, 2.60 / 2.25–2.57 / 2.57–2.59 / 2.40–2.57 with. One token ahead already hid the wait; what was left was how much the loads moved. |
@@ -5542,7 +5572,8 @@ batch-vs-single-stream).
 - Long-run output quality under the precision trades; only gates and short
   samples.
 - Images on Qwen3.6-35B-A3B, `inkling2_loop` and Hy4.1-flash since they are
-  encoded [one a step](#images-go-first-and-only-the-new-ones), and on any
+  encoded [one a step](#images-go-first-and-only-the-new-ones) and their
+  encoders' attention is [one kernel](#an-image-encoders-attention-writes-no-scores), and on any
   model on HIP: encode latency and time to the first token. Of the first, the
   tower's VRAM was measured (1152 MiB at load, ~1320 MiB after first use, per
   worker; [DEVELOPMENT.md](DEVELOPMENT.md)).

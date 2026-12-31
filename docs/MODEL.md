@@ -1556,7 +1556,8 @@ CPU reference parts from an fp32 one by `1 - cosine` 5.8e-3 at the output
 tested node by node against llama.cpp captures in
 `llmcuda-kernels/tests/muse_vision_golden.rs`) to `1 - cosine` 1e-4 on
 its worst patch through block 32 (measured 5e-5), and to `1 - cosine`
-1e-2 at the output (worst measured 2.6e-3 against llama.cpp). A 1,000×600 image (735 tokens) encodes in 274 ms.
+1e-2 at the output (worst measured 2.4e-3 against llama.cpp). A 1,000×600
+image (735 tokens) encodes in 189 ms.
 
 A request's images are encoded before it is admitted, one a step
 ([SCHEDULER.md](SCHEDULER.md#images-go-first-one-a-step)), and at its
@@ -2076,21 +2077,23 @@ new, or many long conversations are to be kept. With drafts, a new prompt of
 which 600 do, and one of 7,000 as soon. A conversation's next turn reads only
 what is new in it.
 
-Either way the first card has the image tower, the second the head and the MTP
-block. What the server plans leaves of their 47.27 GiB each, in GiB, with the
-tower and the block loaded:
+Either way the second card has the head and the MTP block. The image tower is
+on the first, or in a tensor split half on each, which encodes a picture in two
+thirds of the time, as long as the second has room for it
+([below](#images---mmproj)). What the server plans leaves of their 47.27 GiB
+each, in GiB, with the tower and the block loaded:
 
 | Slots | Cache | `tensor` | `layer` |
 | --- | --- | ---: | ---: |
-| 1 of 614,400 | binary16 | 9.37 and 9.71 | 12.05 and 12.32 |
-| 1 of 1,048,576 | binary16 | 5.23 and 5.06 | 9.98 and 9.73 |
-| 4 of 262,144 | binary16 | 5.18 and 5.01 | 9.93 and 9.69 |
-| 3 of 614,400 | `q8_0` | 4.21 and 3.92 | 9.45 and 9.09 |
-| 4 of 600,064 | `q8_0` | 1.17 and 0.20 | 7.78 and 7.00 |
+| 1 of 614,400 | binary16 | 10.89 and 8.17 | 12.05 and 12.32 |
+| 1 of 1,048,576 | binary16 | 6.75 and 3.51 | 9.98 and 9.73 |
+| 4 of 262,144 | binary16 | 6.70 and 3.46 | 9.93 and 9.69 |
+| 3 of 614,400 | `q8_0` | 5.73 and 2.37 | 9.45 and 9.09 |
+| 4 of 600,064 | `q8_0` | 1.16 and 0.19, the tower on the first | 7.78 and 7.00 |
 | 4 of 614,400 | binary16 | does not fit | 3.21 and 1.29 |
 | | `q8_0` | does not fit | 7.61 and 6.78 |
 | 2 of 1,048,576 | binary16 | does not fit | 4.96 and 3.47 |
-| | `q8_0` | 2.71 and 2.23 | 8.71 and 8.15 |
+| | `q8_0` | 4.23 and 0.68 | 8.71 and 8.15 |
 | 4 of 1,048,576 | `q8_0` | does not fit | 2.43 and 0.31 |
 
 Loaded and used, of these: one slot of 614,400 under either, with a prompt of
@@ -2136,8 +2139,8 @@ The template, the projector and the MTP block are the ones above.
 | One writes, with drafts, up to 30,000 tokens | 177 to 220 tok/s | 182 to 218 |
 | Two write, in all | 282 to 306 | 256 to 274 |
 | Three write, in all | 349 to 376 | 291 to 321 |
-| Left of each card, three slots of 614,400 in `q8_0`, planned, GiB | 6.96 and 6.55 | 4.21 and 3.92 |
-| Of that, dense weights in binary16 too, all but 2 GiB at most | 3.4 on each | |
+| Left of each card, three slots of 614,400 in `q8_0`, planned, GiB | 8.48 and 5.02 | 5.73 and 2.37 |
+| Of that, dense weights in binary16 too, all but 2 GiB at most | 3.4 and 3.0 | |
 
 Without the MTP block, one conversation alone writes 140 to 148 tok/s with this
 file, less than with `Q4_K_M`: a row alone reads 5.5 GB of weights and not 4.0.
@@ -2177,10 +2180,22 @@ file's; the BF16 one has been run on the `Q4_K_M` model, over two cards.
 The device's tower (`nemochonk/cuda/vision`) contracts in binary16 with sums
 in fp32 and keeps its residual in fp32. It holds 1.68 GiB, its matrices in the
 file's Q8_0, each turned into binary16 where it is used (3.1 GiB of a BF16
-file), and works in the scratch of a forward pass, which no pass uses while an image is encoded. So
-nothing is reserved for it but its weights; with `--mmproj-on-demand` not even
-those, but 0.06 GiB, the blocks passing through that scratch from page-locked
-host memory. Either way gives the same bits. The last blocks carry activations
+file), and works in the scratch of a forward pass, which no pass uses while an
+image is encoded. So nothing is reserved for it but its weights; with
+`--mmproj-on-demand` not even those, but 0.06 GiB, the blocks passing through
+that scratch from page-locked host memory. Either way gives the same bits.
+
+Over two cards by tensor each has half of every block: half of the heads, half
+of the feed-forward's inner columns, and half of the weights. Both keep the
+whole residual, and send each other their parts of what is added to it, in
+binary16, 16 MB each way for each of 60 sums of a 1920×1080 picture; so without
+NVLink it is as poor a choice as the split itself. The server plans it so where
+both cards have room for their halves with the context asked for, and else, as
+in a layer split, has all of the tower on the first card: its start says which,
+"half of the tower". The rows are not the same bits as one card's, and as near
+to the reference: 3.6e-5 of `1 - cosine` where one card has 2.2e-5.
+
+The last blocks carry activations
 of up to 363,000 in the pictures seen, past binary16's 65,504, so what goes
 between the feed-forward's two matrices is held in units of 64. They amplify any
 difference in arithmetic: the residual stays

@@ -109,11 +109,20 @@ impl NemoCards {
             }
         }
         for (card, turns) in self.cards.iter_mut().zip(&turns) {
+            card.pass.open(&card.model, turns, tokens, logits)?;
+        }
+        // Both enter with the same rows, which are read once.
+        let first = &mut self.cards[0];
+        first.pass.embed(&first.model, tokens, given)?;
+        let embeddings = core::mem::take(&mut first.pass.embeddings);
+        let begun = self.cards.iter_mut().try_for_each(|card| {
             bind(&card.stream)?;
             let (stream, model) = (&card.stream, &card.model);
-            (card.pass).open(stream, model, turns, tokens, given, logits)?;
-            card.pass.enter(stream, model, 0, count, None)?;
-        }
+            card.pass.begin(stream, model, &embeddings, count)?;
+            card.pass.enter(stream, model, 0, count, None)
+        });
+        self.cards[0].pass.embeddings = embeddings;
+        begun?;
         let mut at = 0;
         for l in 0..self.first().model.layers.len() {
             let kept = keep.then_some(at);

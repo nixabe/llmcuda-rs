@@ -138,7 +138,12 @@ impl NemoPass {
         mut aid: Option<Aid<'_>>,
     ) -> Res<()> {
         let rows = tokens.len();
-        self.open(stream, model, turns, tokens, given, logits)?;
+        self.open(model, turns, tokens, logits)?;
+        self.embed(model, tokens, given)?;
+        let embeddings = core::mem::take(&mut self.embeddings);
+        let begun = self.begin(stream, model, &embeddings, rows);
+        self.embeddings = embeddings;
+        begun?;
         self.enter(stream, model, 0, rows, aid.as_mut())?;
         let mut at = 0;
         for l in 0..model.layers.len() {
@@ -149,14 +154,12 @@ impl NemoPass {
         self.close(stream, model, turns, rows, logits, aid.as_mut())
     }
 
-    /// The checks before a pass, and the streams its layers begin with.
+    /// The checks before a pass.
     pub(super) fn open(
         &mut self,
-        stream: &Arc<CudaStream>,
         model: &NemoModel,
         turns: &[Turn<'_>],
         tokens: &[u32],
-        given: &[Given<'_>],
         logits: usize,
     ) -> Res<()> {
         let rows = tokens.len();
@@ -184,7 +187,7 @@ impl NemoPass {
         if let Some(drafts) = &mut self.drafts {
             drafts.begin(turns.iter().map(|turn| turn.rows));
         }
-        self.begin(stream, model, tokens, given)
+        Ok(())
     }
 
     /// The end of a pass: its sequences moved on, and its logits.

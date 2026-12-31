@@ -25,6 +25,7 @@ impl HyFlashRuntime {
             placement,
             image,
             video,
+            ..
         } in images
         {
             let (grid_h, grid_w) = (image.grid_h, image.grid_w);
@@ -55,15 +56,13 @@ impl HyFlashRuntime {
         read: usize,
     ) -> Result<HyImages, RuntimeError> {
         let mut encoded = Vec::with_capacity(images.len());
-        for SequenceImage {
-            placement, image, ..
-        } in images
-        {
-            let rows: Arc<[f32]> = match placement.end() > read {
-                true => self.model.encode(image)?,
-                false => Arc::from([]),
+        for image in images {
+            let rows: Arc<[f32]> = match &image.rows {
+                _ if !image.is_read_from(read) => Arc::from([]),
+                Some(rows) => Arc::clone(rows),
+                None => self.model.encode(&image.image)?,
             };
-            encoded.push((*placement, rows));
+            encoded.push((image.placement, rows));
         }
         Ok(HyImages::new(encoded))
     }

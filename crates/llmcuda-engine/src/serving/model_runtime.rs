@@ -66,6 +66,15 @@ pub(crate) trait ModelRuntime {
         Err(self.refuse("decision requests"))
     }
 
+    /// The rows of `image`, `[tokens][hidden]`, for a request that is not
+    /// admitted yet: what its [`SequenceImage::rows`] is given, so that other
+    /// sequences step between one image of a request and the next. `None`
+    /// where the tower is there only while a request is admitted, which
+    /// encodes them all.
+    fn encode_image(&mut self, _image: &SequenceImage) -> Result<Option<Arc<[f32]>>, RuntimeError> {
+        Ok(None)
+    }
+
     /// Drop a sequence. Whether there was one.
     fn remove(&mut self, id: RequestId) -> bool;
 

@@ -336,6 +336,7 @@ impl From<StateError> for RuntimeError {
 }
 
 /// Tokens emitted by one scheduler/device step.
+#[derive(Default)]
 pub struct DeviceStep {
     pub decode_items: usize,
     pub prefill_items: usize,

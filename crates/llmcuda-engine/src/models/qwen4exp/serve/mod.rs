@@ -37,9 +37,10 @@
 //! is given them; if not the state goes back to what it was before the
 //! pass and the kept rows are run again, which is the cost of a miss.
 //!
-//! **Images**: a request's are encoded at admission by the Qwen3.6
-//! family's tower (`tower.rs`) and given to its sequence, whose forward
-//! reads their rows and positions (`cuda/images.rs`, and `hip/images.rs`
+//! **Images**: a request's are encoded by the Qwen3.6 family's tower
+//! (`tower.rs`), before its admission or, with a tower on demand, at it.
+//! The rows of those it has still to read are given to its sequence, whose
+//! forward reads them and every image's positions (`cuda/images.rs`, and `hip/images.rs`
 //! on the HIP build). Such a sequence steps alone.
 //!
 //! **Prefix reuse.** A sequence that ends stays on the device, a

@@ -118,8 +118,8 @@ impl Inkling2LoopRuntime {
     }
 
     /// The rows of those of a request's images that a prefill from `read`
-    /// reads, in one device buffer in placement order, and where each span
-    /// sits. The one device allocation
+    /// reads, in one device buffer in placement order, encoded where they
+    /// were not before, and where each span sits. The one device allocation
     /// a request makes, at admission.
     #[allow(clippy::type_complexity)]
     fn encode_images(
@@ -142,7 +142,7 @@ impl Inkling2LoopRuntime {
         if total == 0 {
             return Ok((spans, None));
         }
-        let rows = Device::alloc_zeros::<f32>(&self.stream, total * hidden)?;
+        let mut rows = Device::alloc_zeros::<f32>(&self.stream, total * hidden)?;
         let mut row = 0usize;
         for image in needed() {
             let (mh, mw) = (image.image.grid_h / merge, image.image.grid_w / merge);
@@ -153,6 +153,12 @@ impl Inkling2LoopRuntime {
                 )));
             }
             let tokens = image.placement.tokens();
+            if let Some(known) = &image.rows {
+                Device::copy_from_host(&self.stream, known, &mut rows, row * hidden)?;
+                spans.push((image.placement.start, tokens, row));
+                row += tokens;
+                continue;
+            }
             let out = vision
                 .encode(&patches_of(image))
                 .map_err(|e| RuntimeError::Vision(e.to_string()))?;
@@ -243,6 +249,16 @@ impl ModelRuntime for Inkling2LoopRuntime {
         }
         seq.trail.resume(snapshot);
         Ok(true)
+    }
+
+    fn encode_image(&mut self, image: &SequenceImage) -> Result<Option<Arc<[f32]>>, RuntimeError> {
+        let vision = self.vision.as_mut().ok_or(RuntimeError::VisionNotEnabled)?;
+        if !vision.is_resident() {
+            return Ok(None);
+        }
+        let rows = vision.encode_to_host(&patches_of(image));
+        let rows = rows.map_err(|e| RuntimeError::Vision(e.to_string()))?;
+        Ok(Some(rows.into()))
     }
 
     fn remove(&mut self, id: RequestId) -> bool {

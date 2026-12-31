@@ -156,11 +156,7 @@ impl Prompt {
         let rows = std::iter::repeat_n(IMAGE[1], placement.tokens());
         self.tokens.extend(rows);
         self.tokens.push(IMAGE[2]);
-        self.images.push(SequenceImage {
-            placement,
-            image,
-            video: false,
-        });
+        self.images.push(SequenceImage::new(placement, image));
         self
     }
 }

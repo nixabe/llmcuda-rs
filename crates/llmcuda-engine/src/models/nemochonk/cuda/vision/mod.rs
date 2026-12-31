@@ -10,8 +10,7 @@
 //! the merger, whose columns are put in that order as it is loaded, and the
 //! tokens come out in raster order by themselves.
 //!
-//! **Memory.** The tower runs while a request is admitted, never beside a
-//! pass, so it works in the pass's scratch
+//! **Memory.** The tower runs between two steps, never beside a pass, so it works in the pass's scratch
 //! ([`NemoPass::scratch`](super::NemoPass)), and its rows leave for the
 //! host, where the embeddings of a prompt's tokens are too. What it holds
 //! itself is its weights, the blocks' matrices as the file stores them; or,

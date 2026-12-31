@@ -304,6 +304,11 @@ impl ModelRuntime for HyFlashRuntime {
         Ok(resumed as u32)
     }
 
+    fn encode_image(&mut self, image: &SequenceImage) -> Result<Option<Arc<[f32]>>, RuntimeError> {
+        self.place_images(core::slice::from_ref(image), image.placement.end())?;
+        Ok(Some(self.model.encode(&image.image)?))
+    }
+
     fn remove(&mut self, id: RequestId) -> bool {
         match self.sequences.remove(&id) {
             Some(seq) => {

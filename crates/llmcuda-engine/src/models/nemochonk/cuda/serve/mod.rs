@@ -20,7 +20,7 @@
 //! sequence's caches at its admission. A prefill piece never crosses a
 //! retention boundary.
 //!
-//! **Images** are encoded when their request is admitted (`images`), those
+//! **Images** are encoded before their request is admitted (`images`), those
 //! a resumed sequence has read left out: a kept sequence is taken over only
 //! as far as its pictures are the request's.
 //!

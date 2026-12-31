@@ -159,6 +159,12 @@ impl ModelRuntime for MuseGlimmerRuntime {
         Ok(prefilled as u32)
     }
 
+    fn encode_image(&mut self, image: &SequenceImage) -> Result<Option<Arc<[f32]>>, RuntimeError> {
+        let vision = self.vision.as_mut();
+        let vision = vision.ok_or(RuntimeError::VisionNotEnabled)?;
+        vision.encode_ahead(&self.stream, image)
+    }
+
     fn remove(&mut self, id: RequestId) -> bool {
         match self.sequences.remove(&id) {
             Some(seq) => {

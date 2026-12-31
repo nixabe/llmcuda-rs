@@ -4,7 +4,7 @@
 //! It answers the same commands — admit, remove, execute a scheduler step —
 //! and returns the same step record, so the scheduler, the pager and the
 //! engine above it are unchanged: prefix snapshots are retained and resumed
-//! as there, images are encoded at admission and their rows stand in the
+//! as there, images are encoded before admission and their rows stand in the
 //! prompt, and the n-gram drafters are verified in the decode step itself.
 //! It has no decision requests and no trained drafter. Every token is chosen
 //! on the host from a row of logits, greedy or sampled, grammar applied

@@ -25,7 +25,7 @@
 //! itself, so drafts change how many tokens a step yields and never which.
 //! Sequences beside one another decode without.
 //!
-//! **Images**, with a projector file, are encoded when their request is
+//! **Images**, with a projector file, are encoded before their request is
 //! admitted, on the first card, and wait in host memory for the prompt's
 //! pieces to read them (`images`). Those that a kept sequence has read
 //! already are not encoded again.

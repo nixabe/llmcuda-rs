@@ -261,6 +261,11 @@ impl ModelRuntime for Qwen4ExpRuntime {
             .map(|(_, copied)| copied)
     }
 
+    fn encode_image(&mut self, image: &SequenceImage) -> Result<Option<Arc<[f32]>>, RuntimeError> {
+        let tower = self.tower.as_mut().ok_or(RuntimeError::VisionNotEnabled)?;
+        tower.encode_ahead(image)
+    }
+
     fn remove(&mut self, id: RequestId) -> bool {
         match self.sequences.remove(&id) {
             Some(seq) => {

@@ -8,7 +8,7 @@ use smallvec::SmallVec;
 
 use super::super::NemoPass;
 use super::drafted::DRAFTS;
-use super::images::ImageRows;
+use super::images::{self, ImageRows};
 use super::load::{NemoRuntime, Sequence};
 use super::refuse;
 use crate::cache::residents::{NoRoom, log_resume};
@@ -174,7 +174,7 @@ impl ModelRuntime for NemoRuntime {
         // undo.
         let resumed = resume.map_or(0, |found| found.position);
         let image_rows = match &mut self.tower {
-            Some(tower) => ImageRows::encode(tower, &self.cards, &images, resumed)?,
+            Some(tower) => ImageRows::read(tower, &self.cards, &images, resumed)?,
             None => ImageRows::default(),
         };
         let (state, checkpoints) = match resume {
@@ -222,6 +222,11 @@ impl ModelRuntime for NemoRuntime {
             },
         );
         Ok(prefilled as u32)
+    }
+
+    fn encode_image(&mut self, image: &SequenceImage) -> Result<Option<Arc<[f32]>>, RuntimeError> {
+        let tower = self.tower.as_mut().ok_or(RuntimeError::VisionNotEnabled)?;
+        images::encode(tower, &self.cards, image).map(Some)
     }
 
     fn remove(&mut self, id: RequestId) -> bool {

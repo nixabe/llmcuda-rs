@@ -28,6 +28,9 @@ fn failed(e: impl core::fmt::Display) -> RuntimeError {
 /// the pass.
 pub(crate) struct MuseImages {
     encoder: MuseVisionForward,
+    /// Whether its weights are on the card only while a request's images are
+    /// encoded.
+    on_demand: bool,
     scratch: CudaSlice<f32>,
 }
 
@@ -89,11 +92,50 @@ impl MuseImages {
                 ""
             },
         );
-        Ok((Self { encoder, scratch }, what))
+        let images = Self {
+            encoder,
+            on_demand,
+            scratch,
+        };
+        Ok((images, what))
     }
 
-    /// Encode the images a prefill from `prefilled` reads, rows in prompt
-    /// order. `None` if it reads none.
+    /// The rows of `image` in host memory, `[tokens][hidden]`, from an
+    /// encoder that is resident. The binary16 they were made in is widened,
+    /// which loses nothing.
+    pub(crate) fn encode_ahead(
+        &mut self,
+        _stream: &Arc<CudaStream>,
+        image: &SequenceImage,
+    ) -> Result<Option<Arc<[f32]>>, RuntimeError> {
+        if self.on_demand {
+            return Ok(None);
+        }
+        let pre = self.patches_of(image)?;
+        let rows = self.encoder.encode_to_host(&pre).map_err(failed)?;
+        Ok(Some(rows.into()))
+    }
+
+    /// `image`'s patches as the encoder takes them, which must be of as many
+    /// tokens as its placement.
+    fn patches_of(&self, image: &SequenceImage) -> Result<PreprocessedMuseImage, RuntimeError> {
+        let pre = PreprocessedMuseImage {
+            patches: image.image.patches.clone(),
+            grid_w: image.image.grid_w,
+            grid_h: image.image.grid_h,
+            video: image.video,
+        };
+        let (tokens, made) = (image.placement.tokens(), pre.tokens(self.encoder.config()));
+        if made != tokens {
+            return Err(RuntimeError::ImagePlacement(format!(
+                "a placement of {tokens} tokens for an input of {made}"
+            )));
+        }
+        Ok(pre)
+    }
+
+    /// The rows of the images a prefill from `prefilled` reads, in prompt
+    /// order, encoded where they were not before. `None` if it reads none.
     pub(crate) fn encode(
         &mut self,
         stream: &Arc<CudaStream>,
@@ -107,28 +149,22 @@ impl MuseImages {
         if needed.is_empty() {
             return Ok(None);
         }
-        let cfg = *self.encoder.config();
-        let hidden = cfg.projection_dim as usize;
+        let hidden = self.encoder.config().projection_dim as usize;
         let total: usize = needed.iter().map(|i| i.placement.tokens()).sum();
         let mut rows = Cuda::alloc_zeros::<f16>(stream, total * hidden)?;
         let mut spans = SmallVec::new();
         let mut row = 0usize;
         for image in needed {
-            let pre = PreprocessedMuseImage {
-                patches: image.image.patches.clone(),
-                grid_w: image.image.grid_w,
-                grid_h: image.image.grid_h,
-                video: image.video,
-            };
             let tokens = image.placement.tokens();
-            if pre.tokens(&cfg) != tokens {
-                return Err(RuntimeError::ImagePlacement(format!(
-                    "a placement of {tokens} tokens for an input of {}",
-                    pre.tokens(&cfg)
-                )));
+            if let Some(known) = &image.rows {
+                // They were binary16 before they were kept: the same again.
+                let half: Vec<f16> = known.iter().map(|&v| f16::from_f32(v)).collect();
+                Cuda::copy_from_host(stream, &half, &mut rows, row * hidden)?;
+            } else {
+                let pre = self.patches_of(image)?;
+                let out = self.encoder.encode_half(&pre).map_err(failed)?;
+                Cuda::copy(stream, out, 0, &mut rows, row * hidden, tokens * hidden)?;
             }
-            let out = self.encoder.encode_half(&pre).map_err(failed)?;
-            Cuda::copy(stream, out, 0, &mut rows, row * hidden, tokens * hidden)?;
             spans.push((image.placement.start, tokens, row));
             row += tokens;
         }

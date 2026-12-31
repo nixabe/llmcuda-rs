@@ -23,7 +23,7 @@ pub(crate) struct MuseImages {
 /// A request's encoded images still to prefill: each one's first prompt
 /// position and its rows, `[tokens][hidden]`.
 pub(crate) struct EncodedImages {
-    images: Vec<(usize, Vec<f32>)>,
+    images: Vec<(usize, Arc<[f32]>)>,
     hidden: usize,
 }
 
@@ -65,8 +65,31 @@ impl MuseImages {
         Ok((Self { tower }, what))
     }
 
-    /// Encode the images a prefill from `prefilled` reads. `None` if it
-    /// reads none.
+    /// The rows of `image`, `[tokens][hidden]`.
+    pub(crate) fn encode_ahead(
+        &mut self,
+        stream: &Arc<HipStream>,
+        image: &SequenceImage,
+    ) -> Result<Option<Arc<[f32]>>, RuntimeError> {
+        if image.video {
+            return Err(RuntimeError::Vision(
+                "video on the HIP forward, whose tower takes images only".into(),
+            ));
+        }
+        let (tokens, hidden) = (image.placement.tokens(), self.tower.config().out);
+        let mut rows = Vec::new();
+        self.tower.encode(stream, &image.image, &mut rows)?;
+        if rows.len() != tokens * hidden {
+            return Err(RuntimeError::ImagePlacement(format!(
+                "a placement of {tokens} tokens for an image of {} rows",
+                rows.len() / hidden
+            )));
+        }
+        Ok(Some(rows.into()))
+    }
+
+    /// The rows of the images a prefill from `prefilled` reads, encoded where
+    /// they were not before. `None` if it reads none.
     pub(crate) fn encode(
         &mut self,
         stream: &Arc<HipStream>,
@@ -75,25 +98,12 @@ impl MuseImages {
     ) -> Result<Option<EncodedImages>, RuntimeError> {
         let hidden = self.tower.config().out;
         let mut encoded = Vec::new();
-        for image in images {
-            if image.placement.end() <= prefilled {
-                continue;
-            }
-            if image.video {
-                return Err(RuntimeError::Vision(
-                    "video on the HIP forward, whose tower takes images only".into(),
-                ));
-            }
-            let tokens = image.placement.tokens();
-            let mut rows = Vec::new();
-            self.tower.encode(stream, &image.image, &mut rows)?;
-            if rows.len() != tokens * hidden {
-                return Err(RuntimeError::ImagePlacement(format!(
-                    "a placement of {tokens} tokens for an image of {} rows",
-                    rows.len() / hidden
-                )));
-            }
-            encoded.push((image.placement.start, rows));
+        for image in images.iter().filter(|i| i.is_read_from(prefilled)) {
+            let rows = match &image.rows {
+                Some(known) => Some(Arc::clone(known)),
+                None => self.encode_ahead(stream, image)?,
+            };
+            encoded.extend(rows.map(|rows| (image.placement.start, rows)));
         }
         Ok((!encoded.is_empty()).then_some(EncodedImages {
             images: encoded,

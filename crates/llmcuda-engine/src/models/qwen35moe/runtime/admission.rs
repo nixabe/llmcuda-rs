@@ -142,6 +142,13 @@ impl ModelRuntime for Qwen35MoeRuntime {
         Ok(0)
     }
 
+    fn encode_image(&mut self, image: &SequenceImage) -> Result<Option<Arc<[f32]>>, RuntimeError> {
+        let vision = self.vision.as_mut().ok_or(RuntimeError::VisionNotEnabled)?;
+        let rows = vision.encode_to_host(&image.image);
+        let rows = rows.map_err(|e| RuntimeError::Vision(e.to_string()))?;
+        Ok(Some(rows.into()))
+    }
+
     /// Admit with a prefix restored from pinned host memory.
     ///
     /// A snapshot covering the *entire* prompt hands the sequence its first

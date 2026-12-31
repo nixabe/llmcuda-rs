@@ -54,6 +54,8 @@ struct Served {
     sampling: SamplingParams,
     /// The steps the engine has taken.
     steps: usize,
+    /// How much of its prompt the last request to begin had computed.
+    resumed: u32,
 }
 
 impl Served {
@@ -107,6 +109,7 @@ impl Served {
             next: 0,
             sampling: SamplingParams::GREEDY,
             steps: 0,
+            resumed: 0,
         }
     }
 
@@ -167,6 +170,9 @@ impl Served {
                     tokens.entry(id.0).or_default().push(token);
                 }
                 done += step.completed.len();
+                if let Some(&(_, resumed)) = step.begun.last() {
+                    self.resumed = resumed;
+                }
             }
         }
         self.steps += steps;
@@ -207,11 +213,7 @@ fn picture(prompt: &mut Vec<i32>, images: &mut Vec<SequenceImage>, colour: usize
         prompt.push(12);
     }
     *prompt.last_mut().expect("rows") = 13;
-    images.push(SequenceImage {
-        placement,
-        image,
-        video: false,
-    });
+    images.push(SequenceImage::new(placement, image));
 }
 
 /// The settings of a low effort and `[INST]`.
@@ -259,7 +261,10 @@ fn images(s: &mut Served) {
         s.serve_asked(&[(&tokens, &images)], 4);
         let (tokens, images) = pictures(ask.0, ask.1);
         let (again, steps) = s.serve_asked(&[(&tokens, &images)], 12);
-        assert_eq!(steps == 1, resumes, "pictures {ask:?} after (0, 1)");
+        assert_eq!(s.resumed > 0, resumes, "pictures {ask:?} after (0, 1)");
+        // The picture behind the checkpoint is not encoded again: one step for
+        // the other, and one for the rest of the prompt.
+        assert_eq!(steps == 2, resumes, "pictures {ask:?} after (0, 1)");
         assert_eq!(&again, want, "pictures {ask:?} after (0, 1)");
     }
     // Beside a text, which says what it says alone.

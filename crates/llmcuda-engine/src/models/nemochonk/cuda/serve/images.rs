@@ -1,5 +1,7 @@
-//! A request's images: through the tower at admission, then in place of
+//! A request's images: through the tower before admission, then in place of
 //! their placeholders' embeddings as the prompt is read.
+
+use std::sync::Arc;
 
 use smallvec::SmallVec;
 
@@ -19,7 +21,29 @@ struct Encoded {
     /// Tokens of the image in one row of its grid.
     columns: usize,
     /// `[grid rows * columns][hidden]`.
-    rows: Vec<f32>,
+    rows: Arc<[f32]>,
+}
+
+/// The rows of `image`, worked out over what the last pass left in its
+/// scratch.
+pub(super) fn encode(
+    tower: &mut NemoVision,
+    cards: &NemoCards,
+    image: &SequenceImage,
+) -> Result<Arc<[f32]>, RuntimeError> {
+    let (at, grid) = (&image.placement, &image.image);
+    if (at.grid_h, at.grid_w) != (grid.grid_h / 2, grid.grid_w / 2 + 1) || image.video {
+        return Err(RuntimeError::ImagePlacement(format!(
+            "{} rows of {} tokens for {} x {} patches",
+            at.grid_h, at.grid_w, grid.grid_w, grid.grid_h
+        )));
+    }
+    // The tower is on the card its rows enter by.
+    let card = cards.first();
+    let (stream, kernels) = (&card.stream, &card.model.muse_kernels);
+    let rows = tower.encode(stream, kernels, card.pass.scratch(), grid);
+    let rows = rows.map_err(|why| RuntimeError::Vision(why.to_string()))?;
+    Ok(rows.into())
 }
 
 /// The images a sequence's prefill has still to read, in prompt order.
@@ -29,31 +53,24 @@ pub(super) struct ImageRows {
 }
 
 impl ImageRows {
-    /// Encode those of `images` that a prefill from `prefilled` reads, over
-    /// what the last pass left in its scratch.
-    pub(super) fn encode(
+    /// The rows of those of `images` that a prefill from `prefilled` reads,
+    /// encoded where they were not before.
+    pub(super) fn read(
         tower: &mut NemoVision,
         cards: &NemoCards,
         images: &[SequenceImage],
         prefilled: usize,
     ) -> Result<Self, RuntimeError> {
-        // The tower is on the card its rows enter by.
-        let card = cards.first();
-        let (stream, kernels) = (&card.stream, &card.model.muse_kernels);
         let needed = images.iter().filter(|i| i.is_read_from(prefilled));
         let encoded = needed.map(|image| {
-            let (at, grid) = (&image.placement, &image.image);
-            if (at.grid_h, at.grid_w) != (grid.grid_h / 2, grid.grid_w / 2 + 1) || image.video {
-                return Err(RuntimeError::ImagePlacement(format!(
-                    "{} rows of {} tokens for {} x {} patches",
-                    at.grid_h, at.grid_w, grid.grid_w, grid.grid_h
-                )));
-            }
-            let rows = tower.encode(stream, kernels, card.pass.scratch(), grid);
-            Ok(Encoded {
-                start: at.start,
-                columns: at.grid_w as usize - 1,
-                rows: rows.map_err(|why| RuntimeError::Vision(why.to_string()))?,
+            let rows = match &image.rows {
+                Some(rows) => Arc::clone(rows),
+                None => encode(tower, cards, image)?,
+            };
+            Ok::<_, RuntimeError>(Encoded {
+                start: image.placement.start,
+                columns: image.placement.grid_w as usize - 1,
+                rows,
             })
         });
         Ok(Self {

@@ -76,6 +76,9 @@ fn serve(runtime: &mut dyn ModelRuntime, commands: &Receiver<RuntimeCommand>) {
                 };
                 let _ = reply.send(result);
             }
+            RuntimeCommand::Encode { image, reply } => {
+                let _ = reply.send(runtime.encode_image(&image));
+            }
             RuntimeCommand::Remove { id, reply } => {
                 let _ = reply.send(runtime.remove(id));
             }
@@ -114,6 +117,10 @@ enum RuntimeCommand {
         constraint: Option<Box<ToolConstraint>>,
         decision: Option<DecisionSpans>,
         reply: SyncSender<Result<Admitted, RuntimeError>>,
+    },
+    Encode {
+        image: SequenceImage,
+        reply: SyncSender<Result<Option<Arc<[f32]>>, RuntimeError>>,
     },
     Remove {
         id: RequestId,
@@ -290,6 +297,15 @@ impl DeviceRuntimeHandle {
             reply,
         })?
         .map(|admitted| admitted.copied)
+    }
+
+    /// The rows of an image whose request is not admitted yet; `None` where
+    /// it is encoded as that is.
+    pub(crate) fn encode_image(
+        &self,
+        image: SequenceImage,
+    ) -> Result<Option<Arc<[f32]>>, RuntimeError> {
+        self.request(|reply| RuntimeCommand::Encode { image, reply })?
     }
 
     pub fn remove(&self, id: RequestId) -> Result<bool, RuntimeError> {

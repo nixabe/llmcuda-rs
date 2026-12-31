@@ -6,6 +6,7 @@ use llmcuda_sched::request::{NewRequest, RequestId};
 
 use super::error::WorkerExecutionError;
 use super::host::{PendingSequence, Worker};
+use super::images::Encoding;
 use crate::cache::snapshots::SequenceSnapshot;
 use crate::sampling::SamplingParams;
 use crate::serving::runtime::RuntimeError;
@@ -51,6 +52,7 @@ impl Worker {
                 sampling,
                 constraint,
                 decision: None,
+                encoding: Encoding::new(),
             },
         );
         self.post();
@@ -80,6 +82,7 @@ impl Worker {
                 sampling: SamplingParams::GREEDY,
                 constraint: None,
                 decision: Some(spans),
+                encoding: Encoding::new(),
             },
         );
         self.post();
@@ -111,6 +114,7 @@ impl Worker {
                 sampling,
                 constraint,
                 decision: None,
+                encoding: Encoding::new(),
             },
         );
         self.post();

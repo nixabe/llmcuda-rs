@@ -259,11 +259,7 @@ pub(crate) fn expand_images_with(
                         content_hash: content_hash(&preprocessed),
                     };
                     expanded.extend(std::iter::repeat_n(vision.image_pad, placement.tokens()));
-                    sequence_images.push(SequenceImage {
-                        placement,
-                        image: preprocessed,
-                        video: true,
-                    });
+                    sequence_images.push(SequenceImage::frames(placement, preprocessed));
                 }
                 expanded.push(markup.end);
                 continue;
@@ -303,11 +299,7 @@ pub(crate) fn expand_images_with(
         if let Some((_, end)) = vision.wrap {
             expanded.push(end);
         }
-        sequence_images.push(SequenceImage {
-            placement,
-            image: preprocessed,
-            video: false,
-        });
+        sequence_images.push(SequenceImage::new(placement, preprocessed));
     }
     // An image whose placeholder never reached the token stream would be
     // left out of the prompt without a word: the template did not render

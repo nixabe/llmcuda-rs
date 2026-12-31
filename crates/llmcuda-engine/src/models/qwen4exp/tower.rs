@@ -75,9 +75,23 @@ impl Tower {
         }
     }
 
+    /// The rows of `image` in host memory, `[tokens][projection]`, from a
+    /// tower that is resident.
+    pub(super) fn encode_ahead(
+        &mut self,
+        image: &SequenceImage,
+    ) -> Result<Option<Arc<[f32]>>, RuntimeError> {
+        let Self::Resident(tower) = self else {
+            return Ok(None);
+        };
+        check(image, tower.config().spatial_merge)?;
+        let rows = tower.encode_to_host(&image.image).map_err(failed)?;
+        Ok(Some(rows.into()))
+    }
+
     /// The rows of those of `images` that a prefill from `read` reads, end to
-    /// end in order in one device buffer, `[tokens][projection]`. `None` if it
-    /// reads none.
+    /// end in order in one device buffer, `[tokens][projection]`, encoded
+    /// where they were not before. `None` if it reads none.
     pub(super) fn encode(
         &mut self,
         ctx: &Arc<Context>,
@@ -109,8 +123,13 @@ impl Tower {
         for image in needed() {
             check(image, merge)?;
             let tokens = image.placement.tokens();
-            let out = tower.encode(&image.image).map_err(failed)?;
-            Device::copy(stream, out, 0, &mut rows, row * hidden, tokens * hidden)?;
+            match &image.rows {
+                Some(known) => Device::copy_from_host(stream, known, &mut rows, row * hidden)?,
+                None => {
+                    let out = tower.encode(&image.image).map_err(failed)?;
+                    Device::copy(stream, out, 0, &mut rows, row * hidden, tokens * hidden)?;
+                }
+            }
             row += tokens;
         }
         // The rows are whole before an on-demand tower's buffers go.

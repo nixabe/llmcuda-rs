@@ -12,8 +12,9 @@
 //! DFlash2 drafter.
 //!
 //! **Images**, and video on CUDA, with `--mmproj` (`MuseImages`, the
-//! forward's own): a request's images and frame pairs are encoded at its
-//! admission into rows it holds, and each prefill piece takes them in
+//! forward's own): a request's images and frame pairs are encoded before its
+//! admission, or with an encoder on demand at it, into rows it holds, and
+//! each prefill piece takes them in
 //! place of the placeholder tokens' embeddings. The positions are plain
 //! (llama.cpp's `MTMD_POS_TYPE_NORMAL` for this model). A kept
 //! sequence is resumed only as far as its images are the request's

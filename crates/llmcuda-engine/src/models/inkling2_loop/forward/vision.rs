@@ -331,6 +331,11 @@ impl InklingVisionForward {
         }
     }
 
+    /// Whether it keeps what it holds on the device between images.
+    pub fn is_resident(&self) -> bool {
+        self.host.is_none()
+    }
+
     /// The tower's configuration.
     pub fn config(&self) -> &InklingVisionConfig {
         &self.cfg

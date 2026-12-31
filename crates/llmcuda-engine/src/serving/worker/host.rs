@@ -19,6 +19,7 @@ use llmcuda_sched::spec::SelfSpecConfig;
 use smallvec::SmallVec;
 
 use super::config::{Devices, ServingConfig, Speculation, WorkerId};
+use super::images::Encoding;
 use crate::cache::snapshots::SnapshotSlots;
 use crate::sampling::SamplingParams;
 use crate::serving::DeviceRuntimeHandle;
@@ -67,6 +68,7 @@ pub(super) struct PendingSequence {
     pub(super) sampling: SamplingParams,
     pub(super) constraint: Option<Box<ToolConstraint>>,
     pub(super) decision: Option<crate::serving::decision::DecisionSpans>,
+    pub(super) encoding: Encoding,
 }
 
 impl Worker {

@@ -20,6 +20,9 @@ mod ahead_tests;
 mod config;
 mod error;
 mod host;
+mod images;
+#[cfg(test)]
+mod images_tests;
 mod step;
 #[cfg(test)]
 mod tests;

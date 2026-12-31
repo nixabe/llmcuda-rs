@@ -6,6 +6,10 @@
 //! *mean*: which image, what merged grid, and a content hash that makes the
 //! prefix cache image-aware (see the `prefix` module).
 
+use std::sync::Arc;
+
+use llmcuda_kernels::vision::PreprocessedImage;
+
 /// One image's placement inside a prompt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ImagePlacement {
@@ -56,20 +60,43 @@ impl ImagePlacement {
 
 /// One image ready for admission: its placement plus its preprocessed
 /// pixels. The patches travel to the runtime, which encodes them through
-/// the vision tower at admit time; only the embeddings survive after that.
+/// the vision tower before its prompt is read; only the embeddings survive
+/// after that.
 #[derive(Debug, Clone)]
 pub struct SequenceImage {
     /// Where the image's tokens sit in the prompt.
     pub placement: ImagePlacement,
-    /// Normalized patches in cell order (see `llmcuda_kernels::vision`).
-    pub image: llmcuda_kernels::vision::PreprocessedImage,
+    /// Normalized patches in cell order (see `llmcuda_kernels::vision`),
+    /// shared with whoever keeps them for the next time the image comes.
+    pub image: Arc<PreprocessedImage>,
     /// Whether `image` is two consecutive video frames rather than one
     /// image: their patches one frame after the other, `grid_h × grid_w`
     /// each. Only `muse-glimmer`'s encoder takes frame pairs.
     pub video: bool,
+    /// What the tower made of it, `[tokens][hidden]`, if that is known: a
+    /// runtime then reads these and does not encode it.
+    pub rows: Option<Arc<[f32]>>,
 }
 
 impl SequenceImage {
+    /// An image at `placement`, still to encode.
+    pub fn new(placement: ImagePlacement, image: impl Into<Arc<PreprocessedImage>>) -> Self {
+        Self {
+            placement,
+            image: image.into(),
+            video: false,
+            rows: None,
+        }
+    }
+
+    /// Two frames of a video at `placement`, still to encode.
+    pub fn frames(placement: ImagePlacement, image: impl Into<Arc<PreprocessedImage>>) -> Self {
+        Self {
+            video: true,
+            ..Self::new(placement, image)
+        }
+    }
+
     /// Whether a prefill that begins at prompt position `read` reads any of
     /// its rows.
     pub fn is_read_from(&self, read: usize) -> bool {

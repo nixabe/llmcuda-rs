@@ -98,7 +98,8 @@ pub(super) fn prefill_pass_in<'a>(
 
 impl Qwen35MoeRuntime {
     /// The embeddings of a request's images in one device buffer,
-    /// concatenated in placement order. Those of an image that ends by position `read`, where the prefill
+    /// concatenated in placement order, encoded where they were not before.
+    /// Those of an image that ends by position `read`, where the prefill
     /// begins, are left as zeros: no pass reads them.
     ///
     /// This is the only per-request device allocation in the engine, and it
@@ -115,7 +116,7 @@ impl Qwen35MoeRuntime {
         let merge = vision.config().spatial_merge;
         let hidden = vision.config().projection_dim as usize;
         let total: usize = images.iter().map(|i| i.placement.tokens()).sum();
-        let embeds = Cuda::alloc_zeros::<f32>(&self.stream, total * hidden)?;
+        let mut embeds = Cuda::alloc_zeros::<f32>(&self.stream, total * hidden)?;
         let mut row = 0usize;
         for img in images {
             if !img.is_read_from(read) {
@@ -128,6 +129,11 @@ impl Qwen35MoeRuntime {
                     "placement grid {}x{} does not match the preprocessed {}x{}",
                     img.placement.grid_h, img.placement.grid_w, mh, mw
                 )));
+            }
+            if let Some(known) = &img.rows {
+                Cuda::copy_from_host(&self.stream, known, &mut embeds, row * hidden)?;
+                row += img.placement.tokens();
+                continue;
             }
             let out = vision
                 .encode(&img.image)

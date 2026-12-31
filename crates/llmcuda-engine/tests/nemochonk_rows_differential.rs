@@ -850,7 +850,14 @@ fn a_wide_recurrent_pass_holds_at_any_size() {
         (7e4, 1.0),
         (1.0, 7e4),
     ];
-    let more = [(6e4, 6e4), (1e6, 1e6), (1e15, 1.0), (1e15, 1e15)];
+    let more = [
+        (6e4, 6e4),
+        (1e6, 1e6),
+        (1e15, 1.0),
+        (1e15, 1e15),
+        (1e30, 1e30),
+        (1e-30, 1e-30),
+    ];
     for (values, held) in sizes.into_iter().chain(more) {
         println!("values of {values:e}, a state of {held:e}");
         let mut x = Recurrent::new(&mut rng, rows, heads);
@@ -859,11 +866,138 @@ fn a_wide_recurrent_pass_holds_at_any_size() {
         x.check_wide_from(&device, &mut rng, &[rows], 0.0, &start, WIDE);
         x.check_wide_from(&device, &mut rng, &[rows - 33, 33], 0.0, &start, WIDE);
     }
-    println!("a large state that is forgotten, and small values behind it");
+}
+
+impl Recurrent {
+    /// The log of a row's decay, one for all heads, none of them above zero.
+    fn decays(&mut self, log: impl Fn(usize) -> f32) {
+        self.dt.fill(0.0);
+        self.a.fill(-1.0);
+        for (row, alpha) in self.alpha.chunks_mut(self.heads).enumerate() {
+            // `softplus` of a large number is that number, and of -200 zero.
+            let log = log(row);
+            assert!(log == 0.0 || log < -20.0);
+            alpha.fill(if log == 0.0 { -200.0 } else { -log });
+        }
+    }
+}
+
+/// A state of ten million, forgotten at once, and one step toward small
+/// values behind it, along a unit key: the state is that step's, whatever it
+/// was before and wherever in a chunk the step is.
+#[test]
+fn a_step_behind_a_forgotten_state_is_its_own() {
+    let Some(device) = device() else {
+        return;
+    };
+    let mut rng = Xorshift64Star::new(64);
+    let (rows, heads) = (32, 1);
+    for at in [0, 1, 9, 15, 16, 31] {
+        let mut x = Recurrent::new(&mut rng, rows, heads);
+        for taps in x.conv.chunks_mut(4) {
+            taps.copy_from_slice(&[0.0, 0.0, 0.0, 1.0]);
+        }
+        x.decays(|row| if row == 0 { -6e4 } else { 0.0 });
+        x.v.fill(1.0);
+        x.beta.fill(-200.0);
+        x.beta[at * DELTA_STEPS] = 0.0;
+        for key in x.k.chunks_mut(DELTA_KEY) {
+            key.fill(0.0);
+            key[0] = 1_000.0;
+        }
+        let start = vec![1e7; DELTA_KEY * DELTA_VALUE];
+        println!("a step at row {at}");
+        let got = x.check_wide_from(&device, &mut rng, &[rows], 0.0, &start, WIDE);
+        for column in got.state.chunks(DELTA_KEY) {
+            assert!(
+                (column[0] / 0.365_529_3 - 1.0).abs() < WIDE.0,
+                "{}",
+                column[0]
+            );
+            assert!(column[1..].iter().all(|&s| s == 0.0));
+        }
+    }
+}
+
+/// States and values that a great decay divides from others of another size:
+/// what is behind it is as exact as if nothing else had been.
+#[test]
+fn what_is_forgotten_leaves_no_error_behind() {
+    let Some(device) = device() else {
+        return;
+    };
+    let mut rng = Xorshift64Star::new(65);
+    let (rows, heads) = (40, 2);
+    let n = heads * DELTA_VALUE;
+    // Of a chunk the first row, the ends of its halves and some between.
+    let places = [0, 3, 7, 8, 14, 15, 16, 21];
+    for (size, log) in [
+        (1e7, -6e4),
+        (1e7, -25.0),
+        (1e15, -40.0),
+        (1e15, -6e4),
+        (1e30, -80.0),
+    ]
+    .into_iter()
+    .chain([(1e30, -6e4), (1e4, -30.0)])
+    {
+        for at in places {
+            println!("{size:e} before row {at}, and a decay of e^{log}");
+            let mut x = Recurrent::new(&mut rng, rows, heads);
+            x.decays(|row| if row == at { log } else { 0.0 });
+            // The values before it are of the state's size, every other time.
+            if at % 2 == 1 {
+                let before = at * DELTA_STEPS * n;
+                x.v[..before].iter_mut().for_each(|v| *v *= size);
+            }
+            // The convolution reads none of the rows before.
+            for taps in x.conv.chunks_mut(4) {
+                taps[..3].fill(0.0);
+            }
+            let start = rng.vec_f32(n * DELTA_KEY, -size, size);
+            let hist = vec![0.0; 3 * heads * DELTA_RECORD];
+            let mut state = start.clone();
+            let (rule, _) = x.reference(rows, 0.0, &hist, &mut state);
+            let got = x.device(&device, (&[rows], false), 0.0, &hist, &start);
+            check_near("output", &got.rule, &rule, WIDE);
+            check_near("state", &got.state, &state, WIDE);
+            let behind = at * n..;
+            check_near("behind it", &got.rule[behind.clone()], &rule[behind], WIDE);
+        }
+    }
+}
+
+/// A decay above one, which the model has none of and the reference takes as
+/// it is: a state that doubles with every token, past all that binary16 holds.
+#[test]
+fn a_state_that_grows_is_the_reference_s() {
+    let Some(device) = device() else {
+        return;
+    };
+    let mut rng = Xorshift64Star::new(66);
+    let (rows, heads) = (60, 2);
+    let state = heads * DELTA_KEY * DELTA_VALUE;
+    for floor in [0.0, -0.05] {
+        println!("decays of two at every token, bounded from below by {floor}");
+        let mut x = Recurrent::new(&mut rng, rows, heads);
+        x.alpha.fill(0.0);
+        x.dt.fill(0.0);
+        x.a.fill(1.0);
+        x.check_wide(&device, &mut rng, &[rows], floor);
+        x.beta.fill(-200.0);
+        let got = x.check_wide_from(&device, &mut rng, &[rows], floor, &vec![1.0; state], WIDE);
+        // A bound from below is one from above too, at a decay of one.
+        let want = if floor < 0.0 {
+            1.0
+        } else {
+            2f32.powi(rows as i32)
+        };
+        assert!(got.state.iter().all(|s| (s / want - 1.0).abs() < 1e-4));
+    }
+    println!("now and then a decay above one among others");
     let mut x = Recurrent::new(&mut rng, rows, heads);
-    x.alpha[..heads].fill(6e4);
-    let start = rng.vec_f32(state, -1e6, 1e6);
-    x.check_wide_from(&device, &mut rng, &[rows], 0.0, &start, WIDE);
+    x.a.copy_from_slice(&[-0.5, 0.5]);
+    x.check_wide(&device, &mut rng, &[rows], 0.0);
 }
 
 /// What does not fit is refused, and nothing has moved.

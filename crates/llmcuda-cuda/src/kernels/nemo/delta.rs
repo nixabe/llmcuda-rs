@@ -82,7 +82,7 @@ pub const DELTA_RECORD: usize = DELTA_KEY + DELTA_STEPS * (DELTA_KEY + DELTA_VAL
 /// Rows that a wide pass takes the rule through at a time, and the words that
 /// a head has of so many. Mirror `NC_T` and `NC_WORDS` of `chunk.cuh`.
 const CHUNK_ROWS: usize = 16;
-const CHUNK_WORDS: usize = 6832;
+const CHUNK_WORDS: usize = 6932;
 /// The most a grid holds along its second axis, which has a pass's chunks.
 const GRID_CHUNKS: usize = 65_535;
 

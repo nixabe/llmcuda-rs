@@ -19,19 +19,123 @@
 // rounded is what is read of it and what is added, once each, and never what
 // it holds.
 //
-// The rule is linear in a column's state and values together. So a warp takes
-// both times one power of two, `by`, and what it leaves times the inverse, and
-// no operand leaves binary16. It is known before the first chunk. A step takes
-// a column's part along a key some of the way to a value and leaves the rest,
-// so it adds no more than that value's square to the square of the column's
-// norm; no decay is above one. Then with the most that a column can be at the
-// start and the largest value of the pass, `top`, none is ever longer than
+// The rule is linear in a column's state and values together, so each may be
+// times a power of two that keeps it within binary16. A chunk has three: of
+// the state as it is read, of the differences and corrections, and of the
+// state as it is left, which is the next one's first. They come from bounds,
+// for there is nothing to look at yet. A step takes a column's part along a
+// key some of the way to a value and leaves the rest, so it adds no more than
+// that value's square to the square of the column's norm. Let `held` be the
+// most that a column's norm can be before a chunk, `top` its largest value and
+// `first` the decay up to its first token. With no decay above one, no
+// difference and no correction is above
 //
-//   start + sqrt(steps) top,
+//   first held + sqrt(steps) top + top.
 //
-// and no value, product, difference or correction is above that and `top`.
-// The bound may be far off: what is 2^-28 of it still has all of its bits.
+// With the chunk's own decay `left`, and `after` the largest value as it has
+// decayed at the end, nothing that is added to the state is above
 //
+//   left held + sqrt(steps) after + after,
+//
+// and no norm above the root of the squares of the first two. So a state that
+// is forgotten takes its power of two with it. What is 2^-28 of a bound still
+// has all of its bits.
+//
+// If the first bound is far above the second, tokens on either side of a
+// great decay share a chunk, and with it the products by `T`, where what is
+// rounded of the ones may be more than there is of the others. Such a chunk is
+// walked, a token at a time in fp32. So is one with a decay above one, where
+// neither bound holds.
+#define NC_BOUND(norm, value) ((norm) + 8.0f * (value))
+#define NC_GROWS 7.0f     // sqrt(NC_T ND_R) = 6.93
+#define NC_APART 1024.0f  // how far is far
+static_assert(NC_T * ND_R <= 49, "NC_GROWS and NC_BOUND");
+
+// What a lane has of a warp's sixteen columns of the state: two, `g` and
+// `g + 8`, and of tile `n`'s eight keys, which are `32 (n / 4) + 8 i + 2 (n % 4)`
+// and the next for `i` of 0 to 3, those of `i = j`. A word of a turn's row has
+// two such keys.
+struct NcColumns {
+    float s[16][4];
+    float held;  // no column's norm is above it
+    int under;   // `s` is the state times two to it
+
+    __device__ __forceinline__ void times(float by) {
+#pragma unroll
+        for (int n = 0; n < 16; ++n)
+#pragma unroll
+            for (int i = 0; i < 4; ++i) s[n][i] *= by;
+    }
+    // From `s` that is the state itself.
+    __device__ __forceinline__ void measure() {
+        float most = 0.0f;
+#pragma unroll
+        for (int n = 0; n < 16; ++n)
+#pragma unroll
+            for (int i = 0; i < 4; ++i) most = fmaxf(most, fabsf(s[n][i]));
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) most = fmaxf(most, __shfl_xor_sync(0xffffffff, most, o));
+        held = 11.32f * most;  // sqrt(ND_K) times
+        under = nc_under(held);
+        times(nc_power(under));
+    }
+    // A chunk's tokens one after another, by the keys that are the chunk's.
+    // `v` are the lane's values, `out` where the first token's output of its
+    // first column goes, and `apart` how far on the next token's.
+    __device__ __forceinline__ void walk(const uint4* in, const unsigned (&v)[2 * ND_R][2],
+                                         float* out, long long apart, int tokens) {
+        const float* own = (const float*)in;
+        const int lane = threadIdx.x & 31, j = lane & 3;
+        times(nc_power(-under));
+        for (int t = 0; t < NC_T; ++t) {
+            const int half = t / NC_HALF, at = t % NC_HALF;
+            times(own[NC_OWN + t]);
+#pragma unroll
+            for (int k = 0; k < NC_TURNS; ++k) {
+                const uint4* row = in + ((2 * k + half) * 4) * 32 + NC_SLOT(at, j);
+                float key[16][2], z[2] = {0.0f, 0.0f};
+#pragma unroll
+                for (int n = 0; n < 16; ++n) {
+                    const unsigned two = ((const unsigned*)(row + (n >> 2) * 32))[n & 3];
+                    key[n][0] = muse_h2f((unsigned short)two);
+                    key[n][1] = muse_h2f((unsigned short)(two >> 16));
+                    z[0] += s[n][0] * key[n][0] + s[n][1] * key[n][1];
+                    z[1] += s[n][2] * key[n][0] + s[n][3] * key[n][1];
+                }
+#pragma unroll
+                for (int o = 2; o > 0; o >>= 1) {
+                    z[0] += __shfl_xor_sync(0xffffffff, z[0], o);
+                    z[1] += __shfl_xor_sync(0xffffffff, z[1], o);
+                }
+                if (k == ND_R) {
+                    if (j == 0 && t < tokens) {
+                        out[t * apart] = z[0] * (1.0f / sqrtf((float)ND_K));
+                        out[t * apart + 8] = z[1] * (1.0f / sqrtf((float)ND_K));
+                    }
+                    break;
+                }
+                // The lane of the four that has the token's values.
+                const int has = (lane & ~3) + (at >> 1);
+                const float back = own[NC_BACK + k * NC_T + t], rate = own[NC_RATE + k * NC_T + t];
+                float d[2];
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    // No index into `v` that is not known here: it would be
+                    // put in memory, for the other chunks too.
+                    const unsigned two = half ? v[2 * k + 1][h] : v[2 * k][h];
+                    const float value = muse_h2f((unsigned short)(two >> (16 * (at & 1))));
+                    d[h] = (__shfl_sync(0xffffffff, value, has) * back - z[h]) * rate;
+                }
+#pragma unroll
+                for (int n = 0; n < 16; ++n)
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) s[n][i] += d[i >> 1] * key[n][i & 1];
+            }
+        }
+        measure();
+    }
+};
+
 // Four more warps bring the next chunk to shared memory while one is worked
 // on, for there is none that would otherwise wait for it. All eight go through
 // one loop, and meet at its end. `state` is `[heads][ND_V][ND_K]`, `out`
@@ -59,8 +163,6 @@ extern "C" __global__ void __launch_bounds__(256) nemo_chain(
             if (n * 128 + i < NC_STAGED / 4) staged[c & 1][n * 128 + i] = x[n];
     };
     const int g = lane >> 2, j = lane & 3, column = (warp & 3) * 16 + g;
-    // Eight keys of the state are a tile: of tile `4 r + m`, keys
-    // `32 r + 8 i + 2 m` and the next, which a word of a turn's row has.
     float4* st = (float4*)(state + ((long long)head * ND_V + column) * ND_K + 8 * j);
     const unsigned* values = mine + NC_VALUE + j * ND_V + column;
     unsigned next[2 * ND_R][2];
@@ -71,7 +173,15 @@ extern "C" __global__ void __launch_bounds__(256) nemo_chain(
             next[p][1] = values[p * 4 * ND_V + 8];
         }
     };
-    float s[16][4], most = 0.0f, top = 0.0f;
+    // The values of the chunk after `c`, or the last one's again: a branch is
+    // something to wait at. While the state is added to there is time for it,
+    // and behind that there is none: it is 30 us of 300.
+    const auto advance = [&](int c) {
+        values += c + 1 < count ? NC_WORDS : 0;
+        ask();
+    };
+    NcColumns my;
+    float(&s)[16][4] = my.s;
     if (brings) {
         bring(0);
     } else {
@@ -83,152 +193,149 @@ extern "C" __global__ void __launch_bounds__(256) nemo_chain(
             s[4 * run + 2 * m][2 * h + 1] = x.y;
             s[4 * run + 2 * m + 1][2 * h] = x.z;
             s[4 * run + 2 * m + 1][2 * h + 1] = x.w;
-            most = fmaxf(most, fmaxf(fmaxf(fabsf(x.x), fabsf(x.y)), fmaxf(fabsf(x.z), fabsf(x.w))));
         }
-        for (int c = lane; c < count; c += 32)
-            top = fmaxf(top, *(const float*)(mine + (long long)c * NC_WORDS + NC_TOP));
-#pragma unroll
-        for (int o = 16; o > 0; o >>= 1) {
-            most = fmaxf(most, __shfl_xor_sync(0xffffffff, most, o));
-            top = fmaxf(top, __shfl_xor_sync(0xffffffff, top, o));
-        }
-    }
-    // A column's norm is at most sqrt(ND_K) times its largest.
-    const float steps = (float)(NC_T * ND_R) * count;
-    const int under = nc_under(11.32f * most + (sqrtf(steps) + 1.0f) * top);
-    const float by = nc_power(under), back = nc_power(-under);
-    if (!brings) {
-#pragma unroll
-        for (int n = 0; n < 16; ++n)
-#pragma unroll
-            for (int i = 0; i < 4; ++i) s[n][i] *= by;
+        my.measure();
         ask();
     }
-    // Where a lane has the one entry of a diagonal that is its own to fill. By
-    // that matrix a product is its operand in fp32.
-    const unsigned diagonal = g >> 1 == j ? 1u << (16 * (g & 1)) : 0;
-    const float scale = back * (1.0f / sqrtf((float)ND_K));
+    // The unit matrix, by which a product is its operand in fp32.
+    const unsigned one = nc_pack(g == 2 * j ? 1.0f : 0.0f, g == 2 * j + 1 ? 1.0f : 0.0f);
     __syncthreads();
     for (int c = 0; c < count; ++c) {
+        const uint4* in = staged[c & 1];
+        const float* own = (const float*)in;
+        float* to = out + ((long long)c * NC_T * heads + head) * ND_V + column;
+        const long long apart = (long long)heads * ND_V;
+        const int tokens = rows - c * NC_T;
         if (brings) {
             if (c + 1 < count) bring(c + 1);
         } else {
-            const uint4* in = staged[c & 1];
-            const float* own = (const float*)in;
-            unsigned one[2 * ND_R];
+            const float left = own[NC_LEFT];
+            const float first = NC_BOUND(own[NC_FROM] * my.held, own[NC_TOP]);
+            const float then = NC_BOUND(left * my.held, own[NC_AFTER]);
+            // Not a number is not under either.
+            if (own[NC_MOST] <= 1.0f && first <= NC_APART * then && first < 1e36f) {
+                float x[2 * NC_TURNS][4] = {};
+                {
+                    unsigned h[16][2];
 #pragma unroll
-            for (int p = 0; p < 2 * ND_R; ++p)
-                one[p] = muse_f2h(own[NC_BACK + p * 2 + (j >> 1)] * by) * diagonal;
-            float x[2 * NC_TURNS][4] = {};
-            {
-                unsigned h[16][2];
+                    for (int n = 0; n < 16; ++n) {
+                        h[n][0] = nc_pack(s[n][0], s[n][1]);
+                        h[n][1] = nc_pack(s[n][2], s[n][3]);
+                    }
 #pragma unroll
-                for (int n = 0; n < 16; ++n) {
-                    h[n][0] = nc_pack(s[n][0], s[n][1]);
-                    h[n][1] = nc_pack(s[n][2], s[n][3]);
-                }
-#pragma unroll
-                for (int run = 0; run < 4; ++run) {
-                    uint4 b[2 * NC_TURNS];
-#pragma unroll
-                    for (int p = 0; p < 2 * NC_TURNS; ++p)
-                        b[p] = in[(p * 4 + run) * 32 + NC_SLOT(g, j)];
-#pragma unroll
-                    for (int m = 0; m < 4; ++m)
+                    for (int run = 0; run < 4; ++run) {
+                        uint4 b[2 * NC_TURNS];
 #pragma unroll
                         for (int p = 0; p < 2 * NC_TURNS; ++p)
-                            na_mma(x[p], h[4 * run + m][0], h[4 * run + m][1], NC_WORD(b[p], m));
-                }
-            }
-            const unsigned* tri = (const unsigned*)in + NC_TRI + lane;
-            unsigned d[2 * ND_R][2];
-            float o[2][4], y[ND_R][4];
+                            b[p] = in[(p * 4 + run) * 32 + NC_SLOT(g, j)];
 #pragma unroll
-            for (int half = 0; half < 2; ++half) {
-                const int t = NC_HALF * half + 2 * j;
-                const float f0 = own[NC_FROM + t], f1 = own[NC_FROM + t + 1];
+                        for (int m = 0; m < 4; ++m)
 #pragma unroll
-                for (int k = 0; k < ND_R; ++k) {
-                    const int p = 2 * k + half;
-                    x[p][0] *= -f0;
-                    x[p][1] *= -f1;
-                    x[p][2] *= -f0;
-                    x[p][3] *= -f1;
-                    na_mma(x[p], next[p][0], next[p][1], one[p]);
+                            for (int p = 0; p < 2 * NC_TURNS; ++p)
+                                na_mma(x[p], h[4 * run + m][0], h[4 * run + m][1],
+                                       NC_WORD(b[p], m));
+                    }
                 }
-                const float(&read)[4] = x[2 * ND_R + half];
-                o[half][0] = read[0] * f0;
-                o[half][1] = read[1] * f1;
-                o[half][2] = read[2] * f0;
-                o[half][3] = read[3] * f1;
-                // Three turns' sums and the read's, of eight steps of a kind.
-                const auto solve = [&](const float(&z)[4], const unsigned* of, float(&r0)[4],
-                                       float(&r1)[4], float(&r2)[4]) {
-                    const unsigned a0 = nc_pack(z[0], z[1]), a1 = nc_pack(z[2], z[3]);
-                    na_mma(r0, a0, a1, of[0]);
-                    na_mma(r1, a0, a1, of[ND_R * 32]);
-                    na_mma(r2, a0, a1, of[2 * ND_R * 32]);
-                    na_mma(o[half], a0, a1, of[3 * ND_R * 32]);
-                };
-                if (half)
+                // From the state's power to the corrections', from that to the
+                // next state's: always out of the one and then into the other.
+                const int works = nc_under(first), leaves = nc_under(then);
+                const float in0 = nc_power(-my.under), in1 = nc_power(works);
+                const float out0 = nc_power(-works), out1 = nc_power(leaves);
+                const unsigned* tri = (const unsigned*)in + NC_TRI + lane;
+                unsigned d[2 * ND_R][2];
+                float o[2][4], y[ND_R][4];
+#pragma unroll
+                for (int half = 0; half < 2; ++half) {
+                    const int t = NC_HALF * half + 2 * j;
+                    const float f0 = own[NC_FROM + t] * in0 * in1;
+                    const float f1 = own[NC_FROM + t + 1] * in0 * in1;
+#pragma unroll
+                    for (int k = 0; k < ND_R; ++k) {
+                        const int p = 2 * k + half;
+                        const float* back = own + NC_BACK + k * NC_T + t;
+                        const float b0 = back[0] * in1, b1 = back[1] * in1;
+                        float z[4] = {};
+                        na_mma(z, next[p][0], next[p][1], one);
+                        x[p][0] = z[0] * b0 - x[p][0] * f0;
+                        x[p][1] = z[1] * b1 - x[p][1] * f1;
+                        x[p][2] = z[2] * b0 - x[p][2] * f0;
+                        x[p][3] = z[3] * b1 - x[p][3] * f1;
+                    }
+                    const float(&read)[4] = x[2 * ND_R + half];
+                    o[half][0] = read[0] * f0;
+                    o[half][1] = read[1] * f1;
+                    o[half][2] = read[2] * f0;
+                    o[half][3] = read[3] * f1;
+                    // Three turns' sums and the read's, of eight steps of a kind.
+                    const auto solve = [&](const float(&z)[4], const unsigned* of, float(&r0)[4],
+                                           float(&r1)[4], float(&r2)[4]) {
+                        const unsigned a0 = nc_pack(z[0], z[1]), a1 = nc_pack(z[2], z[3]);
+                        na_mma(r0, a0, a1, of[0]);
+                        na_mma(r1, a0, a1, of[ND_R * 32]);
+                        na_mma(r2, a0, a1, of[2 * ND_R * 32]);
+                        na_mma(o[half], a0, a1, of[3 * ND_R * 32]);
+                    };
+                    if (half)
+#pragma unroll
+                        for (int k = 0; k < ND_R; ++k)
+                            solve(y[k], tri + (NC_TURNS * ND_R + k) * 32, x[1], x[3], x[5]);
+#pragma unroll
+                    for (int n = 0; n < ND_R; ++n) y[n][0] = y[n][1] = y[n][2] = y[n][3] = 0.0f;
 #pragma unroll
                     for (int k = 0; k < ND_R; ++k)
-                        solve(y[k], tri + (NC_TURNS * ND_R + k) * 32, x[1], x[3], x[5]);
+                        solve(x[2 * k + half], tri + (half * 2 * NC_TURNS * ND_R + k) * 32, y[0],
+                              y[1], y[2]);
+                    const float t0 = own[NC_TO + t] * out0 * out1;
+                    const float t1 = own[NC_TO + t + 1] * out0 * out1;
 #pragma unroll
-                for (int n = 0; n < ND_R; ++n) y[n][0] = y[n][1] = y[n][2] = y[n][3] = 0.0f;
-#pragma unroll
-                for (int k = 0; k < ND_R; ++k)
-                    solve(x[2 * k + half], tri + (half * 2 * NC_TURNS * ND_R + k) * 32, y[0], y[1],
-                          y[2]);
-                const float t0 = own[NC_TO + t], t1 = own[NC_TO + t + 1];
-#pragma unroll
-                for (int k = 0; k < ND_R; ++k) {
-                    d[2 * k + half][0] = nc_pack(y[k][0] * t0, y[k][1] * t1);
-                    d[2 * k + half][1] = nc_pack(y[k][2] * t0, y[k][3] * t1);
+                    for (int k = 0; k < ND_R; ++k) {
+                        d[2 * k + half][0] = nc_pack(y[k][0] * t0, y[k][1] * t1);
+                        d[2 * k + half][1] = nc_pack(y[k][2] * t0, y[k][3] * t1);
+                    }
                 }
+                advance(c);
+                my.times(left * in0 * out1);
+                // Of two steps' words of two keys, both steps' halves of a lane's
+                // key.
+                const unsigned halves = g & 1 ? 0x7632 : 0x5410;
+#pragma unroll
+                for (int p = 0; p < 2 * ND_R; ++p)
+#pragma unroll
+                    for (int run = 0; run < 4; ++run) {
+                        const uint4* row = in + (p * 4 + run) * 32;
+                        const uint4 b0 = row[NC_SLOT(2 * j, g >> 1)],
+                                    b1 = row[NC_SLOT(2 * j + 1, g >> 1)];
+#pragma unroll
+                        for (int m = 0; m < 4; ++m)
+                            na_mma(s[4 * run + m], d[p][0], d[p][1],
+                                   __byte_perm(NC_WORD(b0, m), NC_WORD(b1, m), halves));
+                    }
+                const float stays = left * my.held * out1, grows = NC_GROWS * own[NC_AFTER] * out1;
+                my.held = sqrtf(stays * stays + grows * grows) * nc_power(-leaves);
+                my.under = leaves;
+                const float scale = out0 * (1.0f / sqrtf((float)ND_K));
+#pragma unroll
+                for (int half = 0; half < 2; ++half)
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const int t = NC_HALF * half + 2 * j + (i & 1);
+                        if (t < tokens) to[t * apart + 8 * (i >> 1)] = o[half][i] * scale;
+                    }
+            } else {
+                my.walk(in, next, to, apart, tokens);
+                advance(c);
             }
-            // The next chunk's, or the last one's again: a branch here is
-            // something to wait at.
-            values += c + 1 < count ? NC_WORDS : 0;
-            ask();
-            const float left = own[NC_LEFT];
-#pragma unroll
-            for (int n = 0; n < 16; ++n)
-#pragma unroll
-                for (int i = 0; i < 4; ++i) s[n][i] *= left;
-            // Of two steps' words of two keys, both steps' halves of a lane's key.
-            const unsigned halves = g & 1 ? 0x7632 : 0x5410;
-#pragma unroll
-            for (int p = 0; p < 2 * ND_R; ++p)
-#pragma unroll
-                for (int run = 0; run < 4; ++run) {
-                    const uint4* row = in + (p * 4 + run) * 32;
-                    const uint4 b0 = row[NC_SLOT(2 * j, g >> 1)],
-                                b1 = row[NC_SLOT(2 * j + 1, g >> 1)];
-#pragma unroll
-                    for (int m = 0; m < 4; ++m)
-                        na_mma(s[4 * run + m], d[p][0], d[p][1],
-                               __byte_perm(NC_WORD(b0, m), NC_WORD(b1, m), halves));
-                }
-#pragma unroll
-            for (int half = 0; half < 2; ++half)
-#pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    const int r = c * NC_T + NC_HALF * half + 2 * j + (i & 1);
-                    if (r < rows)
-                        out[((long long)r * heads + head) * ND_V + column + 8 * (i >> 1)] =
-                            o[half][i] * scale;
-                }
         }
         // The chunk that was brought is there, and the one before is read.
         __syncthreads();
     }
     if (brings) return;
+    my.times(nc_power(-my.under));
 #pragma unroll
     for (int i = 0; i < 16; ++i) {
         const int run = i >> 2, m = (i >> 1) & 1, h = i & 1;
-        st[8 * run + m + h * 2 * ND_K] = make_float4(
-            s[4 * run + 2 * m][2 * h] * back, s[4 * run + 2 * m][2 * h + 1] * back,
-            s[4 * run + 2 * m + 1][2 * h] * back, s[4 * run + 2 * m + 1][2 * h + 1] * back);
+        st[8 * run + m + h * 2 * ND_K] =
+            make_float4(s[4 * run + 2 * m][2 * h], s[4 * run + 2 * m][2 * h + 1],
+                        s[4 * run + 2 * m + 1][2 * h], s[4 * run + 2 * m + 1][2 * h + 1]);
     }
 }

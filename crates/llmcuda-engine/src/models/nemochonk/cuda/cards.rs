@@ -453,6 +453,12 @@ impl NemoCards {
 
     /// The likeliest token of each of the first `rows` rows of logits.
     pub fn greedy(&mut self, rows: usize) -> Res<Chosen> {
+        let live = self.last().pass.logits_rows();
+        if rows > live {
+            return Err(err(format!(
+                "asked for {rows} greedy rows, and the last pass left {live}"
+            )));
+        }
         let NemoCard {
             stream,
             model,
@@ -468,8 +474,8 @@ impl NemoCards {
         let logits = pass.logits(stream);
         let vocab = self.vocab();
         let held = pass.logits_rows().saturating_mul(vocab).min(logits.len());
-        let at = row_at(row, vocab, held, into.len());
-        let copied = at.and_then(|at| Cuda::copy_to_host(stream, &logits, at, into).map_err(err));
+        let at = row_at(row, vocab, held, into.len())?;
+        let copied = Cuda::copy_to_host(stream, &logits, at, into).map_err(err);
         self.settled(copied)
     }
 
@@ -490,14 +496,13 @@ impl NemoCards {
         let logits = pass.logits(stream);
         let (to, vocab) = (&mut into.0, self.vocab());
         let held = pass.logits_rows().saturating_mul(vocab).min(logits.len());
-        let there = row_at(row, vocab, held, Cuda::host_len(to)).and_then(|at| {
-            Cuda::copy_to_pinned(stream, &logits, at, to, 0, vocab)
-                // For the stream and not for the buffer, which puts the
-                // thread to sleep: a step is over before it has woken up.
-                .and_then(|()| Cuda::synchronize(stream))
-                .and_then(|()| Cuda::host_slice_mut(to))
-                .map_err(err)
-        });
+        let at = row_at(row, vocab, held, Cuda::host_len(to))?;
+        let there = Cuda::copy_to_pinned(stream, &logits, at, to, 0, vocab)
+            // For the stream and not for the buffer, which puts the
+            // thread to sleep: a step is over before it has woken up.
+            .and_then(|()| Cuda::synchronize(stream))
+            .and_then(|()| Cuda::host_slice_mut(to))
+            .map_err(err);
         self.settled(there)
     }
 

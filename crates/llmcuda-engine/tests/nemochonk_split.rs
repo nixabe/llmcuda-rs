@@ -469,9 +469,35 @@ fn read_both_ways(cards: &mut NemoCards) -> Vec<Vec<f32>> {
     assert!(cards.greedy(2).is_err());
     let unread = tokens(3, WIDTH);
     cards.read(&mut sequence, &unread).unwrap();
+    // Invalid readbacks right after an async cache-only pass must fail without
+    // halting or resetting the cards' in-flight work.
     assert!(cards.logits(0, &mut own).is_err());
     assert!(cards.logits_on_host(0, &mut room).is_err());
     assert!(cards.greedy(1).is_err());
+    let next = tokens(4, 1);
+    cards.run(&mut sequence, &next, 1, None).unwrap();
+    cards.logits(0, &mut own).unwrap();
+    let after = own.clone();
+    let there = cards.logits_on_host(0, &mut room).unwrap();
+    assert!(
+        same(there, &after),
+        "decode after rejected cache-only reads"
+    );
+
+    // An uninterrupted control sequence over the exact same tokens must match
+    // bit for bit.
+    let mut control = (cards.sequence(CAPACITY, KvCacheType::F16, false)).unwrap();
+    for piece in core::iter::once(wide).chain(narrow.chunks(ROWS)) {
+        cards.run(&mut control, piece, ROWS, None).unwrap();
+    }
+    cards.run(&mut control, &one, 1, None).unwrap();
+    cards.read(&mut control, &unread).unwrap();
+    cards.run(&mut control, &next, 1, None).unwrap();
+    cards.logits(0, &mut own).unwrap();
+    assert!(
+        same(&after, &own),
+        "rejected readbacks must not disturb an in-flight cache-only pass"
+    );
     seen
 }
 

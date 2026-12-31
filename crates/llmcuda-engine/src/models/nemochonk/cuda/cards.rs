@@ -64,6 +64,9 @@ impl Drop for NemoCards {
     }
 }
 
+/// A row of logits on the host, in page-locked memory.
+pub struct HostRow(<Cuda as Backend>::HostBuffer<f32>);
+
 /// Which rows a pass over several sequences has: so many of each, one's
 /// after another's.
 pub(super) struct Rows<'a, 'b> {
@@ -426,6 +429,29 @@ impl NemoCards {
         let at = row * self.vocab();
         let copied = Cuda::copy_to_host(stream, &pass.logits(stream), at, into);
         self.settled(copied.map_err(err))
+    }
+
+    /// Room on the host for a row of logits, to be had once and used again.
+    pub fn host_row(&self) -> Res<HostRow> {
+        let device = Cuda::stream_device(&self.last().stream);
+        // SAFETY: any bits are a float, and nobody is given the row before
+        // `logits_on_host` has filled it.
+        let row = unsafe { Cuda::alloc_host::<f32>(device, self.vocab()) };
+        Ok(HostRow(row.map_err(err)?))
+    }
+
+    /// [`Self::logits`] by way of page-locked memory: from there a sampler or
+    /// a grammar reads it, and nothing is copied twice.
+    pub fn logits_on_host<'a>(&self, row: usize, into: &'a mut HostRow) -> Res<&'a mut [f32]> {
+        let NemoCard { stream, pass, .. } = self.last();
+        let (from, len) = (row * self.vocab(), self.vocab());
+        let to = &mut into.0;
+        let copied = Cuda::copy_to_pinned(stream, &pass.logits(stream), from, to, 0, len);
+        // For the stream and not for the buffer, which puts the thread to
+        // sleep: a step is over before it has woken up.
+        let copied = copied.and_then(|()| Cuda::synchronize(stream));
+        let there = copied.and_then(|()| Cuda::host_slice_mut(to));
+        self.settled(there.map_err(err))
     }
 
     /// The head's input of every row of the last pass, and in a wide pass

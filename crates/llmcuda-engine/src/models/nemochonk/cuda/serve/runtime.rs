@@ -40,8 +40,8 @@ impl NemoRuntime {
         } else if seq.picker.greedy() {
             Some(self.cards.greedy(1)?[0])
         } else {
-            self.cards.logits(0, &mut self.host_logits)?;
-            Some(seq.picker.pick(&mut self.host_logits, &mut self.scratch))
+            let logits = self.cards.logits_on_host(0, &mut self.host_logits)?;
+            Some(seq.picker.pick(logits, &mut self.scratch))
         };
         if let Some(drafting) = &self.drafting {
             let rows = self.pass_tokens.len();

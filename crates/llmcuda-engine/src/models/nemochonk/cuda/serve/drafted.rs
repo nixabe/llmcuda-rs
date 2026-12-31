@@ -211,8 +211,8 @@ impl NemoRuntime {
             let chosen = if seq.picker.greedy() {
                 greedy[from + row]
             } else {
-                self.cards.logits(from + row, &mut self.host_logits)?;
-                seq.picker.pick(&mut self.host_logits, &mut self.scratch)
+                let logits = (self.cards).logits_on_host(from + row, &mut self.host_logits)?;
+                seq.picker.pick(logits, &mut self.scratch)
             };
             next.get_or_insert(chosen);
             seq.output.emit(&self.eos, id, chosen, generated, stopped);

@@ -41,6 +41,28 @@ fn tokens(seed: usize, len: usize) -> Vec<u32> {
         .collect()
 }
 
+/// Whether `got` is `want` to the bit, and all of it numbers: `==` takes one
+/// zero for the other, and an infinity for what a pass should make.
+fn same(got: &[f32], want: &[f32]) -> bool {
+    let bits = |(got, want): (&f32, &f32)| got.is_finite() && got.to_bits() == want.to_bits();
+    got.len() == want.len() && got.iter().zip(want).all(bits)
+}
+
+/// [`same`], of every row.
+fn same_rows(got: &[Vec<f32>], want: &[Vec<f32>]) -> bool {
+    got.len() == want.len() && got.iter().zip(want).all(|(got, want)| same(got, want))
+}
+
+/// Drafts, how likely each is by its bits.
+fn bits(drafts: &[(u32, f32)]) -> Vec<(u32, u32)> {
+    let mut likely = drafts.iter().map(|&(_, likely)| likely);
+    assert!(likely.all(f32::is_finite));
+    drafts
+        .iter()
+        .map(|&(t, likely)| (t, likely.to_bits()))
+        .collect()
+}
+
 struct Rig {
     cards: NemoCards,
     mtp: Option<NemoMtp>,
@@ -211,13 +233,11 @@ const AGAIN: Range<usize> = {
     before..before + 4
 };
 
-/// Everything over the layers `ranges`, one card's after another's: the logits
-/// and the drafts.
-fn by_layer(
-    streams: &[Arc<CudaStream>],
-    file: &GgufFile,
-    ranges: &[Range<usize>],
-) -> (Vec<Vec<f32>>, Vec<(u32, f32)>) {
+/// The rows of logits that a [`Rig`] left, and its drafts.
+type Written = (Vec<Vec<f32>>, Vec<(u32, f32)>);
+
+/// Everything over the layers `ranges`, one card's after another's.
+fn by_layer(streams: &[Arc<CudaStream>], file: &GgufFile, ranges: &[Range<usize>]) -> Written {
     let mut rig = Rig::new(streams, file, ranges);
     rig.everything();
     (rig.logits, rig.drafts)
@@ -265,7 +285,7 @@ fn halves_of_the_layers_are_one_model_whoever_makes_the_head() {
     };
     let layers = ModelConfig::from_gguf(&file).expect("it parses").num_layers as usize;
     let (want, _) = by_layer(&streams, &file, &[0..layers / 2, layers / 2..layers]);
-    let mut alone = None;
+    let mut alone: Option<Written> = None;
     for shared in [false, true] {
         let cards = NemoCards::load_halves(&streams, &file, WIDTH, CAPACITY, true);
         let mut rig = Rig::of(cards.expect("the halves load"));
@@ -283,13 +303,13 @@ fn halves_of_the_layers_are_one_model_whoever_makes_the_head() {
         // come out at 0.9984 with the prompt cut into other pieces.
         assert!(near > 0.995, "a layer split's logits at {near}");
         for row in &rig.logits[AGAIN] {
-            assert!(*row == rig.logits[AGAIN.start], "a pass run again");
+            assert!(same(row, &rig.logits[AGAIN.start]), "a pass run again");
         }
         if let Some((logits, drafts)) = &alone {
             for (row, (got, want)) in rig.logits.iter().zip(logits).enumerate() {
-                assert!(got == want, "a shared head's row {row}");
+                assert!(same(got, want), "a shared head's row {row}");
             }
-            assert_eq!(rig.drafts, *drafts);
+            assert_eq!(bits(&rig.drafts), bits(drafts));
         }
         println!(
             "shared {shared}: {} rows of logits and {} drafts",
@@ -359,7 +379,10 @@ fn a_pass_whose_rows_are_divided_is_the_same_pass() {
     for divide in [false, true] {
         cards.divide_rows(divide);
         let [want, got] = [true, false].map(|whole| behind(&mut cards, &[WIDE, 300, 5], whole));
-        assert!(got == want, "read for the caches, divided {divide}");
+        assert!(
+            same_rows(&got, &want),
+            "read for the caches, divided {divide}"
+        );
     }
     // A matrix kept in binary16 is the one a pass makes of it: some of them,
     // and then all.
@@ -367,7 +390,10 @@ fn a_pass_whose_rows_are_divided_is_the_same_pass() {
         let taken = cards.keep_halves(&[room; 2]).unwrap();
         println!("{taken:?} bytes of matrices in binary16");
         assert!(taken.iter().all(|&taken| 0 < taken && taken <= room));
-        assert!(ends(&mut cards, true) == got, "with matrices kept");
+        assert!(
+            same_rows(&ends(&mut cards, true), &got),
+            "with matrices kept"
+        );
     }
     assert_eq!(cards.keep_halves(&[usize::MAX; 2]).unwrap(), [0, 0]);
     for (cache, drafted) in [(KvCacheType::F16, true), (KvCacheType::Q8_0, false)] {
@@ -397,7 +423,7 @@ fn a_piece_read_for_its_caches_leaves_the_same() {
         let mut cards = cards.expect("the layers load");
         let pieces = [WIDTH, WIDTH, WIDTH, 300, 5, WIDTH];
         let [want, got] = [true, false].map(|whole| behind(&mut cards, &pieces, whole));
-        assert!(got == want, "layers {ranges:?}");
+        assert!(same_rows(&got, &want), "layers {ranges:?}");
         println!("layers {ranges:?}: the same logits");
     }
 }
@@ -418,11 +444,14 @@ fn where_the_layers_are_divided_changes_no_bit() {
         }
         split.everything();
         for (row, (got, want)) in split.logits.iter().zip(&want).enumerate() {
-            assert!(want.iter().all(|v| v.is_finite()));
-            assert!(got == want, "cut at {cut}, shared {shared}: row {row}");
+            assert!(same(got, want), "cut at {cut}, shared {shared}: row {row}");
         }
         assert_eq!(split.logits.len(), want.len());
-        assert_eq!(split.drafts, drafts, "cut at {cut}, shared {shared}");
+        assert_eq!(
+            bits(&split.drafts),
+            bits(&drafts),
+            "cut at {cut}, shared {shared}"
+        );
         println!(
             "cut at {cut}, shared {shared}: {} rows of logits and {} drafts the same",
             want.len(),

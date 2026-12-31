@@ -140,7 +140,7 @@ fn stop_sequence(finish: &Finish) -> Value {
 
 /// Turn a request into an admitted generation, shared by the streaming and
 /// non-streaming paths so they cannot drift.
-fn start(state: &AppState, request: &MessagesRequest) -> Result<Generation, ApiError> {
+async fn start(state: &AppState, request: &MessagesRequest) -> Result<Generation, ApiError> {
     let max_tokens = request
         .max_tokens
         .ok_or_else(|| ApiError::bad_request(DIALECT, "max_tokens: field required"))?;
@@ -152,12 +152,8 @@ fn start(state: &AppState, request: &MessagesRequest) -> Result<Generation, ApiE
         .prompts
         .encode(&prompt)
         .map_err(|error| ApiError::bad_request(DIALECT, error.to_string()))?;
-    let (prompt, images) = super::vision::expand_images(
-        state.vision.as_deref(),
-        DIALECT,
-        prompt,
-        &conversation.images,
-    )?;
+    let (vision, images) = (state.vision.clone(), conversation.images);
+    let (prompt, images) = super::vision::expand(vision, DIALECT, prompt, images).await?;
     let spec = GenerationSpec {
         prompt,
         images,
@@ -186,7 +182,7 @@ pub(crate) async fn messages(
 ) -> Result<Response, ApiError> {
     let request: MessagesRequest = parse_body(&body, DIALECT)?;
     request.check()?;
-    let mut generation = start(&state, &request)?;
+    let mut generation = start(&state, &request).await?;
     let id = format!("msg_{}", generation.key());
     let model = state.model_name(request.model.clone());
 

@@ -205,12 +205,8 @@ pub(crate) async fn chat_completions(
         .prompts
         .encode(&prompt)
         .map_err(|error| ApiError::bad_request(DIALECT, error.to_string()))?;
-    let (prompt, images) = vision::expand_images(
-        state.vision.as_deref(),
-        DIALECT,
-        prompt,
-        &conversation.images,
-    )?;
+    let (vision, images) = (state.vision.clone(), conversation.images);
+    let (prompt, images) = vision::expand(vision, DIALECT, prompt, images).await?;
     let spec = GenerationSpec {
         prompt,
         images,

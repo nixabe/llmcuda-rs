@@ -75,13 +75,9 @@ impl llmcuda_server::agent::Model for McpModel {
             .prompts
             .encode(&prompt)
             .map_err(|e| e.to_string())?;
-        let (prompt, images) = super::super::vision::expand_images(
-            self.state.vision.as_deref(),
-            DIALECT,
-            prompt,
-            &self.conversation.images,
-        )
-        .map_err(|e| self.failed(e))?;
+        let (vision, images) = (self.state.vision.clone(), self.conversation.images.clone());
+        let expanded = super::super::vision::expand(vision, DIALECT, prompt, images).await;
+        let (prompt, images) = expanded.map_err(|e| self.failed(e))?;
         let (tool_parser, constraint) = self
             .state
             .tool_calls(&self.conversation.tools, self.thinking);

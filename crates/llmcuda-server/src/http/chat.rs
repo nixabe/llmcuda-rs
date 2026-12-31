@@ -26,7 +26,7 @@ use tracing::warn;
 use super::error::{ApiError, Dialect};
 use super::tools::{ParsedToolCall, ToolDefinition};
 use super::video::{VIDEO_MARKER, decode_video_url};
-use super::vision::{DecodedImage, IMAGE_MARKER, decode_base64_image, decode_image_url};
+use super::vision::{EncodedImage, IMAGE_MARKER, decode_base64_image, decode_image_url};
 
 const IM_START: &str = "<|im_start|>";
 const IM_END: &str = "<|im_end|>";
@@ -161,7 +161,7 @@ pub(crate) struct ImageSource {
 }
 
 impl ImageSource {
-    fn decode(&self) -> Result<DecodedImage, String> {
+    fn decode(&self) -> Result<EncodedImage, String> {
         match self.kind.as_str() {
             "base64" => decode_base64_image(
                 self.data
@@ -207,7 +207,7 @@ pub(crate) struct FoldedContent {
     /// The id of each of `tool_calls`, where the block had one.
     pub(crate) call_ids: Vec<Option<String>>,
     pub(crate) tool_results: Vec<ToolResult>,
-    pub(crate) images: Vec<DecodedImage>,
+    pub(crate) images: Vec<EncodedImage>,
 }
 
 /// One tool result, folded to what its `<tool_response>` block renders.
@@ -220,7 +220,7 @@ pub(crate) struct FoldedContent {
 #[derive(Debug, Default)]
 pub(crate) struct ToolResult {
     pub(crate) text: String,
-    pub(crate) images: Vec<DecodedImage>,
+    pub(crate) images: Vec<EncodedImage>,
     /// The id of the call it answers.
     pub(crate) call_id: Option<String>,
 }
@@ -389,7 +389,7 @@ impl Content {
             ) => {
                 folded
                     .images
-                    .push(DecodedImage::video(decode_video_url(field.url()?)?));
+                    .push(EncodedImage::video(decode_video_url(field.url()?)?));
                 (&mut folded.text, VIDEO_MARKER)
             }
             Part::Other(value) => {
@@ -551,7 +551,7 @@ pub(crate) struct Conversation {
     pub(crate) tools: Vec<ToolDefinition>,
     /// Decoded images, in the order their markers appear across the user
     /// turns — the order `expand_images` zips them back to their pads in.
-    pub(crate) images: Vec<DecodedImage>,
+    pub(crate) images: Vec<EncodedImage>,
     /// The caller's ids of the calls of an assistant turn, and of the calls
     /// that a turn of results answers, each beside the turn's index and in
     /// the turn's order. See [`Self::ids_of`].

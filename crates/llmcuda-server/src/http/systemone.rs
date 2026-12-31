@@ -23,6 +23,8 @@
 //!
 //! The response body follows the same file's `systemone_answer`.
 
+use std::sync::Arc;
+
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
@@ -35,7 +37,8 @@ use super::AppState;
 use super::error::{ApiError, Dialect};
 
 use super::vision::{
-    DecodedImage, IMAGE_MARKER, VisionServing, decode_image_url, expand_images_with,
+    EncodedImage, IMAGE_MARKER, Sizing, VisionServing, decode_image_url, expand_images,
+    off_the_connections,
 };
 
 const DIALECT: Dialect = Dialect::OpenAi;
@@ -192,7 +195,7 @@ fn tokens(tokenizer: &Tokenizer, text: &str) -> Result<Vec<i32>, String> {
 /// `images` is an array of base64 `data:` URLs. `videos` is refused, and so
 /// is `media_kwargs` alongside images — the reference hands it to its
 /// processor, so ignoring it would answer a different question.
-pub(crate) fn request_images(request: &Map<String, Value>) -> Result<Vec<DecodedImage>, String> {
+pub(crate) fn request_images(request: &Map<String, Value>) -> Result<Vec<EncodedImage>, String> {
     let present = |key: &str| {
         request
             .get(key)
@@ -235,7 +238,7 @@ pub(crate) fn request_images(request: &Map<String, Value>) -> Result<Vec<Decoded
 pub(crate) fn media(
     tokenizer: &Tokenizer,
     vision: Option<&VisionServing>,
-    images: &[DecodedImage],
+    images: &[EncodedImage],
 ) -> Result<(Vec<i32>, Vec<SequenceImage>), ApiError> {
     if images.is_empty() {
         return Ok((Vec::new(), Vec::new()));
@@ -244,20 +247,8 @@ pub(crate) fn media(
     let encoding = tokenizer
         .encode(text, false)
         .map_err(|e| ApiError::internal(DIALECT, format!("tokenizer: {e}")))?;
-    let (tokens, images) = expand_images_with(
-        vision,
-        DIALECT,
-        encoding.get_ids().to_vec(),
-        images,
-        |vision, image| {
-            vision.images.preprocess_for_decision(
-                &image.rgb,
-                image.width,
-                image.height,
-                vision.max_tokens,
-            )
-        },
-    )?;
+    let tokens = encoding.get_ids().to_vec();
+    let (tokens, images) = expand_images(vision, DIALECT, tokens, images, Sizing::Decision)?;
     Ok((tokens.into_iter().map(|t| t as i32).collect(), images))
 }
 
@@ -501,7 +492,13 @@ async fn systemone_inner(state: &AppState, body: &[u8]) -> Result<Value, ApiErro
         ));
     };
     let images = request_images(&request).map_err(|e| ApiError::bad_request(DIALECT, e))?;
-    let (media, mut images) = media(&state.tokenizer, state.vision.as_deref(), &images)?;
+    let (media, mut images) = if images.is_empty() {
+        (Vec::new(), Vec::new())
+    } else {
+        let (tokenizer, vision) = (Arc::clone(&state.tokenizer), state.vision.clone());
+        let work = move || media(&tokenizer, vision.as_deref(), &images);
+        off_the_connections(DIALECT, work).await?
+    };
     let record = encode(
         &state.tokenizer,
         &request,

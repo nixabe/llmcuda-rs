@@ -453,7 +453,8 @@ encoded — a 512×512 image costs 256. Two models end each line of an image wit
 a token of its own beside that bound: on `hy_v4_flash` a 512×512 image costs
 272, and on `nemochonk`, whose cells are smaller, 28 pixels, 380, and one of
 640×480 432. Those tokens count toward context and admission like any others,
-and `/v1/messages/count_tokens` prices them without running the encoder.
+and `/v1/messages/count_tokens` prices them by the size in their headers, without
+decoding a pixel or running the encoder.
 
 Without `--mmproj`, an image part is refused with a 400 that names the flag.
 

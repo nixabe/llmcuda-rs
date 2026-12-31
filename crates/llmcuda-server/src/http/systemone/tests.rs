@@ -1,4 +1,5 @@
 use super::*;
+use crate::http::vision::tests::gray;
 const IMAGE_PAD: &str = "<|image_pad|>";
 const VISION_START: &str = "<|vision_start|>";
 const VISION_END: &str = "<|vision_end|>";
@@ -7,7 +8,7 @@ const VISION_END: &str = "<|vision_end|>";
 const PNG_1X1: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ\
                            AAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
 
-fn images_of(request: Value) -> Result<Vec<DecodedImage>, String> {
+fn images_of(request: Value) -> Result<Vec<EncodedImage>, String> {
     request_images(request.as_object().unwrap())
 }
 
@@ -33,15 +34,6 @@ fn images_are_data_urls_and_unserved_media_is_refused() {
     );
     assert!(images_of(json!({"media_kwargs": {"max_pixels": 1}})).is_ok());
     assert!(images_of(json!({"images": [PNG_1X1], "media_kwargs": {}})).is_ok());
-}
-
-fn gray(width: u32, height: u32) -> DecodedImage {
-    DecodedImage {
-        rgb: vec![128u8; (width * height * 3) as usize],
-        width,
-        height,
-        video: None,
-    }
 }
 
 /// The layout `encode_record` gives a record with images, on the real

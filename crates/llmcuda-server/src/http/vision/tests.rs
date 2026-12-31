@@ -36,7 +36,7 @@ fn a_muse_image_is_its_rows_between_its_start_and_end() {
     // 22): 345 rows.
     let serving = muse();
     let image = gray(640, 420);
-    let (tokens, images) = expand_images(
+    let (tokens, images) = expanded(
         Some(&serving),
         Dialect::OpenAi,
         vec![1, 7, 2],
@@ -68,7 +68,7 @@ fn a_hy4_image_has_a_column_of_newlines() {
     };
     // 640 x 420 is 13 x 20 cells of 32 pixels.
     let image = gray(640, 420);
-    let (tokens, images) = expand_images(
+    let (tokens, images) = expanded(
         Some(&serving),
         Dialect::OpenAi,
         vec![1, 7, 2],
@@ -85,7 +85,7 @@ fn a_hy4_image_has_a_column_of_newlines() {
         tokens.len()
     );
     // The server's bound is on cells: 1,024, and a newline for each row.
-    let (tokens, images) = expand_images(
+    let (tokens, images) = expanded(
         Some(&serving),
         Dialect::OpenAi,
         vec![7],
@@ -112,7 +112,7 @@ fn a_pixtral_image_ends_each_row_of_its_grid() {
         video: None,
     };
     let image = gray(80, 56);
-    let (tokens, images) = expand_images(
+    let (tokens, images) = expanded(
         Some(&serving),
         Dialect::OpenAi,
         vec![1, 7, 2, 7],
@@ -133,20 +133,82 @@ fn a_pixtral_image_ends_each_row_of_its_grid() {
     );
 }
 
-fn gray(width: u32, height: u32) -> DecodedImage {
-    DecodedImage {
-        rgb: vec![128u8; (width * height * 3) as usize],
-        width,
-        height,
-        video: None,
+/// `rgb` as a file.
+fn png(width: u32, height: u32, rgb: Vec<u8>) -> Vec<u8> {
+    let image = image::RgbImage::from_raw(width, height, rgb).expect("as many pixels");
+    let mut file = Cursor::new(Vec::new());
+    let written = image.write_to(&mut file, image::ImageFormat::Png);
+    written.expect("a PNG is written");
+    file.into_inner()
+}
+
+pub(crate) fn gray(width: u32, height: u32) -> EncodedImage {
+    let rgb = vec![128u8; (width * height * 3) as usize];
+    EncodedImage::new(png(width, height, rgb)).expect("it reads back")
+}
+
+fn expanded(
+    vision: Option<&VisionServing>,
+    dialect: Dialect,
+    tokens: Vec<u32>,
+    images: &[EncodedImage],
+) -> Result<(Vec<u32>, Vec<SequenceImage>), ApiError> {
+    expand_images(vision, dialect, tokens, images, Sizing::Generation)
+}
+
+#[test]
+fn many_images_are_read_in_their_order() {
+    let serving = serving();
+    let images: Vec<EncodedImage> = (1..=20).map(|n| gray(64, 32 * n)).collect();
+    let (_, read) = expanded(Some(&serving), Dialect::OpenAi, vec![7; 20], &images).unwrap();
+    let one_by_one = |image| expanded(Some(&serving), Dialect::OpenAi, vec![7], &[image]);
+    for (read, image) in read.iter().zip(images) {
+        let alone = &one_by_one(image).unwrap().1[0];
+        assert_eq!(read.image, alone.image);
     }
+}
+
+#[test]
+fn a_damaged_image_is_refused_by_its_number() {
+    let serving = serving();
+    let mut file = png(96, 96, vec![128; 96 * 96 * 3]);
+    // The header is whole, and what follows is not.
+    file.truncate(60);
+    let damaged = EncodedImage::new(file).expect("its size can be read");
+    assert_eq!((damaged.width, damaged.height), (96, 96));
+    let images = [gray(96, 96), damaged];
+    let refused = expanded(Some(&serving), Dialect::OpenAi, vec![7, 7], &images);
+    let refused = refused.expect_err("it cannot be decoded");
+    let said = refused.message();
+    assert!(said.starts_with("image 1: the image could not"), "{said}");
+}
+
+#[test]
+fn an_image_over_the_pixel_limit_is_refused_by_its_header() {
+    // A header that claims 16384 x 16384, and no such pixels.
+    let mut file = png(1, 1, vec![0; 3]);
+    file[16..20].copy_from_slice(&16384u32.to_be_bytes());
+    file[20..24].copy_from_slice(&16384u32.to_be_bytes());
+    let crc = crc32(&file[12..29]);
+    file[29..33].copy_from_slice(&crc.to_be_bytes());
+    let refused = EncodedImage::new(file).expect_err("too large");
+    assert!(refused.contains("pixel limit"), "{refused}");
+}
+
+/// PNG's checksum of a chunk.
+fn crc32(bytes: &[u8]) -> u32 {
+    !bytes.iter().fold(!0u32, |crc, &byte| {
+        (0..8).fold(crc ^ u32::from(byte), |crc, _| {
+            (crc >> 1) ^ (0xEDB8_8320 & (crc & 1).wrapping_neg())
+        })
+    })
 }
 
 #[test]
 fn expansion_replaces_one_pad_with_the_merged_token_span() {
     let serving = serving();
     // 96x96 -> 6x6 patches -> 3x3 merged tokens.
-    let (tokens, images) = expand_images(
+    let (tokens, images) = expanded(
         Some(&serving),
         Dialect::OpenAi,
         vec![1, 2, 7, 3],
@@ -164,7 +226,7 @@ fn expansion_replaces_one_pad_with_the_merged_token_span() {
 #[test]
 fn two_identical_images_hash_identically_and_two_different_do_not() {
     let serving = serving();
-    let (_, images) = expand_images(
+    let (_, images) = expanded(
         Some(&serving),
         Dialect::OpenAi,
         vec![7, 0, 7],
@@ -175,11 +237,9 @@ fn two_identical_images_hash_identically_and_two_different_do_not() {
         images[0].placement.content_hash,
         images[1].placement.content_hash
     );
-    let mut red = gray(96, 96);
-    for pixel in red.rgb.as_chunks_mut::<3>().0 {
-        pixel[0] = 255;
-    }
-    let (_, unequal) = expand_images(
+    let red = png(96, 96, [255, 128, 128].repeat(96 * 96));
+    let red = EncodedImage::new(red).unwrap();
+    let (_, unequal) = expanded(
         Some(&serving),
         Dialect::OpenAi,
         vec![7, 0, 7],
@@ -194,7 +254,7 @@ fn two_identical_images_hash_identically_and_two_different_do_not() {
 
 #[test]
 fn images_without_a_vision_tower_are_refused() {
-    let refused = expand_images(None, Dialect::OpenAi, vec![7], &[gray(96, 96)])
+    let refused = expanded(None, Dialect::OpenAi, vec![7], &[gray(96, 96)])
         .expect_err("no --mmproj means no images");
     assert!(refused.message().contains("--mmproj"), "{refused:?}");
     assert!(
@@ -206,7 +266,7 @@ fn images_without_a_vision_tower_are_refused() {
 #[test]
 fn a_literal_pad_beyond_the_sent_images_is_refused() {
     let serving = serving();
-    let refused = expand_images(Some(&serving), Dialect::OpenAi, vec![7, 7], &[gray(96, 96)])
+    let refused = expanded(Some(&serving), Dialect::OpenAi, vec![7, 7], &[gray(96, 96)])
         .expect_err("two markers, one image");
     assert!(refused.message().contains("more"), "{refused:?}");
 }
@@ -216,7 +276,7 @@ fn no_images_passes_tokens_through_even_with_pads_present() {
     // Literal marker text in a text-only request is just text; nothing
     // expands and nothing is refused, with or without a tower.
     let (tokens, images) =
-        expand_images(None, Dialect::OpenAi, vec![7, 7], &[]).expect("no images, no work");
+        expanded(None, Dialect::OpenAi, vec![7, 7], &[]).expect("no images, no work");
     assert_eq!(tokens, vec![7, 7]);
     assert!(images.is_empty());
 }
@@ -225,7 +285,7 @@ fn no_images_passes_tokens_through_even_with_pads_present() {
 fn the_count_matches_a_real_expansion() {
     let serving = serving();
     let images = [gray(96, 96), gray(640, 480)];
-    let (expanded, _) = expand_images(
+    let (expanded, _) = expanded(
         Some(&serving),
         Dialect::OpenAi,
         vec![1, 7, 2, 7, 3],
@@ -244,7 +304,7 @@ fn the_token_ceiling_bounds_every_expansion() {
         max_tokens: 64,
         ..serving()
     };
-    let (_, images) = expand_images(
+    let (_, images) = expanded(
         Some(&serving),
         Dialect::OpenAi,
         vec![7],
@@ -266,7 +326,6 @@ fn data_uris_decode_and_remote_urls_are_refused() {
     let image =
         decode_image_url(&format!("data:image/png;base64,{PNG_1X1}")).expect("a data URI decodes");
     assert_eq!((image.width, image.height), (1, 1));
-    assert_eq!(image.rgb.len(), 3);
 
     let refused =
         decode_image_url("https://example.com/cat.png").expect_err("remote fetch is refused");

@@ -1,14 +1,20 @@
-//! The serving side of image input: decoding what the wire carries,
+//! The serving side of image input: reading what the wire carries,
 //! preprocessing it, and expanding image markers into the token spans the
 //! engine consumes.
 //!
 //! Images arrive as base64 — an OpenAI `image_url` data URI, an Anthropic
 //! `image` source block, or a Responses `input_image` — and every dialect
-//! folds them into the same [`DecodedImage`]. Rendering inserts one
-//! [`IMAGE_MARKER`] per image into the prompt text; after tokenization,
-//! [`expand_images`] preprocesses each image, replaces its single
-//! `<|image_pad|>` token with one pad per merged patch, and derives the
-//! [`ImagePlacement`]s the engine's M-RoPE and prefix cache need.
+//! folds them into the same [`EncodedImage`], of which only the header has
+//! been read. Rendering inserts one [`IMAGE_MARKER`] per image into the
+//! prompt text; after tokenization, [`expand_images`] decodes and
+//! preprocesses each image, replaces its single `<|image_pad|>` token with
+//! one pad per merged patch, and derives the [`ImagePlacement`]s the engine's
+//! M-RoPE and prefix cache need.
+//!
+//! **What a picture costs here** is some tens of milliseconds of one core —
+//! 1920 × 1080 as PNG about 80 — and a conversation sends all of its
+//! pictures again with every turn. So they are read several at once, off the
+//! threads that serve connections ([`expand`]).
 //!
 //! Everything here is gated on `--mmproj`: without it, a request that
 //! carries images is refused with a 400 that names the flag, and a request
@@ -17,10 +23,15 @@
 
 use base64::Engine as _;
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::io::Cursor;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 use llmcuda_engine::image::{ImagePlacement, SequenceImage};
 use llmcuda_engine::models::images::{ImageInput, PreprocessedImage, VideoInput};
+
+use tracing::info;
 
 use super::error::{ApiError, Dialect};
 use super::video::{self, EncodedVideo};
@@ -35,6 +46,10 @@ const IMAGE_PAD: &str = "<|image_pad|>";
 /// Decoded pixels cap. A compressed image expands ~3 bytes per pixel here;
 /// this bounds a small upload from decompressing into gigabytes of RGB.
 const MAX_DECODED_PIXELS: u64 = 8192 * 8192;
+
+/// The most images of one request read at once: each takes a core, and the
+/// host has other requests.
+const READERS: usize = 8;
 
 /// What `--mmproj` and `--image-max-tokens` configure, before the tokenizer
 /// exists.
@@ -88,60 +103,129 @@ pub(crate) struct VisionServing {
     pub(crate) video: Option<VideoMarkup>,
 }
 
-/// An image decoded to interleaved RGB8, dialect differences already gone;
-/// or a video, still encoded (`video`, and no pixels here), which is
-/// decoded when it is expanded, where the tower that sizes its frames is
-/// known.
+/// Whose rule an image's size follows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Sizing {
+    /// The projector's, as llama.cpp has it.
+    Generation,
+    /// The reference processor of a decision model
+    /// (`llmcuda_kernels::vision::preprocess_hf`).
+    Decision,
+}
+
+/// An image as its tower takes it.
+#[derive(Debug)]
+pub(crate) struct ReadImage {
+    image: Arc<PreprocessedImage>,
+    content_hash: u64,
+}
+
+/// An image as it was sent, dialect differences already gone, and its size by
+/// its header; or a video (`video`, and nothing else here). Either is decoded
+/// when it is expanded, where the tower that sizes it is known.
 #[derive(Debug, Clone)]
-pub(crate) struct DecodedImage {
-    pub(crate) rgb: Vec<u8>,
+pub(crate) struct EncodedImage {
+    bytes: Arc<[u8]>,
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) video: Option<EncodedVideo>,
 }
 
-impl DecodedImage {
+impl EncodedImage {
+    /// An image file, of a format this server reads and no larger than it
+    /// takes. The rest of the file may still turn out to be damaged.
+    pub(crate) fn new(bytes: Vec<u8>) -> Result<Self, String> {
+        let undecodable = |why| format!("the image could not be decoded: {why}");
+        let header = image::ImageReader::new(Cursor::new(&bytes)).with_guessed_format();
+        let header = header.map_err(|why| undecodable(why.into()))?;
+        let (width, height) = header.into_dimensions().map_err(undecodable)?;
+        if u64::from(width) * u64::from(height) > MAX_DECODED_PIXELS {
+            return Err(format!(
+                "the image decodes to {width}x{height} pixels, over the {MAX_DECODED_PIXELS} \
+                 pixel limit"
+            ));
+        }
+        Ok(Self {
+            bytes: bytes.into(),
+            width,
+            height,
+            video: None,
+        })
+    }
+
     /// A video part.
     pub(crate) fn video(video: EncodedVideo) -> Self {
         Self {
-            rgb: Vec::new(),
+            bytes: Arc::new([]),
             width: 0,
             height: 0,
             video: Some(video),
         }
     }
-}
 
-fn decode_bytes(bytes: &[u8]) -> Result<DecodedImage, String> {
-    let decoded = image::load_from_memory(bytes)
-        .map_err(|failure| format!("the image could not be decoded: {failure}"))?;
-    let (width, height) = (decoded.width(), decoded.height());
-    if u64::from(width) * u64::from(height) > MAX_DECODED_PIXELS {
-        return Err(format!(
-            "the image decodes to {width}x{height} pixels, over the {MAX_DECODED_PIXELS} \
-             pixel limit"
-        ));
+    /// Decode it and cut it as `vision`'s tower takes it.
+    fn read(&self, vision: &VisionServing, sizing: Sizing) -> Result<ReadImage, String> {
+        let decoded = image::load_from_memory(&self.bytes)
+            .map_err(|why| format!("the image could not be decoded: {why}"))?;
+        let rgb = decoded.into_rgb8();
+        let (width, height) = rgb.dimensions();
+        let (images, most) = (&vision.images, vision.max_tokens);
+        let image = match sizing {
+            Sizing::Generation => images.preprocess(&rgb, width, height, most),
+            Sizing::Decision => images.preprocess_for_decision(&rgb, width, height, most),
+        }?;
+        Ok(ReadImage {
+            content_hash: content_hash(&image),
+            image: Arc::new(image),
+        })
     }
-    let rgb = decoded.into_rgb8();
-    Ok(DecodedImage {
-        rgb: rgb.into_raw(),
-        width,
-        height,
-        video: None,
-    })
 }
 
-/// Decode a base64 payload, as Anthropic's `source.data` carries it.
-pub(crate) fn decode_base64_image(data: &str) -> Result<DecodedImage, String> {
+/// Every image of `images`, read, several at once. A video has nothing here.
+fn read_all(
+    vision: &VisionServing,
+    images: &[EncodedImage],
+    sizing: Sizing,
+) -> Vec<OnceLock<Result<ReadImage, String>>> {
+    let started = Instant::now();
+    let read: Vec<OnceLock<_>> = images.iter().map(|_| OnceLock::new()).collect();
+    let stills = images.iter().enumerate();
+    let stills = stills.filter(|(_, image)| image.video.is_none());
+    let left: Vec<usize> = stills.map(|(at, _)| at).collect();
+    let next = AtomicUsize::new(0);
+    let work = || {
+        while let Some(&at) = left.get(next.fetch_add(1, Ordering::Relaxed)) {
+            // Each is one thread's.
+            let _ = read[at].set(images[at].read(vision, sizing));
+        }
+    };
+    let cores = std::thread::available_parallelism().map_or(1, usize::from);
+    std::thread::scope(|scope| {
+        for _ in 1..left.len().min(cores).min(READERS) {
+            scope.spawn(work);
+        }
+        work();
+    });
+    info!(
+        "images: {} read in {} ms",
+        left.len(),
+        started.elapsed().as_millis()
+    );
+    read
+}
+
+/// Decode a base64 payload, as Anthropic's `source.data` carries it, to the
+/// file it is of.
+pub(crate) fn decode_base64_image(data: &str) -> Result<EncodedImage, String> {
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(data.trim())
         .map_err(|failure| format!("the image payload is not valid base64: {failure}"))?;
-    decode_bytes(&bytes)
+    EncodedImage::new(bytes)
 }
 
 /// Decode an image URL. Only `data:` URIs are accepted: this server does
 /// not fetch remote content on a caller's behalf.
-pub(crate) fn decode_image_url(url: &str) -> Result<DecodedImage, String> {
+pub(crate) fn decode_image_url(url: &str) -> Result<EncodedImage, String> {
     let Some(rest) = url.strip_prefix("data:") else {
         let scheme = url.split(':').next().unwrap_or("").to_owned();
         return Err(format!(
@@ -191,29 +275,15 @@ fn content_hash(image: &llmcuda_kernels::vision::PreprocessedImage) -> u64 {
 /// positionally. A pad without an image means the caller typed the literal
 /// marker into a message that also carries real images — refused, because
 /// guessing which pad is decorative would misplace every span after it.
+///
+/// `sizing` says how large each is made. A refusal is a 400 naming the
+/// image's index.
 pub(crate) fn expand_images(
     vision: Option<&VisionServing>,
     dialect: Dialect,
     tokens: Vec<u32>,
-    images: &[DecodedImage],
-) -> Result<(Vec<u32>, Vec<SequenceImage>), ApiError> {
-    expand_images_with(vision, dialect, tokens, images, |vision, image| {
-        vision
-            .images
-            .preprocess(&image.rgb, image.width, image.height, vision.max_tokens)
-    })
-}
-
-/// [`expand_images`] with the preprocessing chosen by the caller — the
-/// decision endpoint sizes images as its model's reference processor does
-/// (`llmcuda_kernels::vision::preprocess_hf`). A refusal is a 400 naming the
-/// image's index.
-pub(crate) fn expand_images_with(
-    vision: Option<&VisionServing>,
-    dialect: Dialect,
-    tokens: Vec<u32>,
-    images: &[DecodedImage],
-    preprocess: impl Fn(&VisionServing, &DecodedImage) -> Result<PreprocessedImage, String>,
+    images: &[EncodedImage],
+    sizing: Sizing,
 ) -> Result<(Vec<u32>, Vec<SequenceImage>), ApiError> {
     if images.is_empty() {
         return Ok((tokens, Vec::new()));
@@ -222,6 +292,7 @@ pub(crate) fn expand_images_with(
         return Err(vision_disabled(dialect));
     };
     let video_markup = video_markup(vision, dialect, images)?;
+    let mut read = read_all(vision, images, sizing).into_iter();
     let mut expanded = Vec::with_capacity(tokens.len());
     let mut sequence_images = Vec::with_capacity(images.len());
     let mut next = 0usize;
@@ -231,7 +302,7 @@ pub(crate) fn expand_images_with(
             expanded.push(token);
             continue;
         }
-        let Some(image) = images.get(next) else {
+        let (Some(image), Some(read)) = (images.get(next), read.next()) else {
             return Err(ApiError::bad_request(
                 dialect,
                 format!(
@@ -273,7 +344,12 @@ pub(crate) fn expand_images_with(
                 ));
             }
         }
-        let preprocessed = preprocess(vision, image)
+        let ReadImage {
+            image: preprocessed,
+            content_hash,
+        } = read
+            .into_inner()
+            .expect("every image was read")
             .map_err(|e| ApiError::bad_request(dialect, format!("image {next}: {e}")))?;
         next += 1;
         let (grid_h, grid_w) = vision
@@ -286,7 +362,7 @@ pub(crate) fn expand_images_with(
             start: expanded.len(),
             grid_h,
             grid_w,
-            content_hash: content_hash(&preprocessed),
+            content_hash,
         };
         expanded.extend(std::iter::repeat_n(token, placement.tokens()));
         if let Some((between, end)) = vision.row_ends {
@@ -316,13 +392,45 @@ pub(crate) fn expand_images_with(
     Ok((expanded, sequence_images))
 }
 
+/// [`expand_images`] for a request that generates, off the threads that serve
+/// connections. One without images does not leave them.
+pub(crate) async fn expand(
+    vision: Option<Arc<VisionServing>>,
+    dialect: Dialect,
+    tokens: Vec<u32>,
+    images: Vec<EncodedImage>,
+) -> Result<(Vec<u32>, Vec<SequenceImage>), ApiError> {
+    if images.is_empty() {
+        return Ok((tokens, Vec::new()));
+    }
+    let work = move || {
+        let vision = vision.as_deref();
+        expand_images(vision, dialect, tokens, &images, Sizing::Generation)
+    };
+    off_the_connections(dialect, work).await
+}
+
+/// Do `work` on a thread that may be kept busy.
+pub(crate) async fn off_the_connections<T: Send + 'static>(
+    dialect: Dialect,
+    work: impl FnOnce() -> Result<T, ApiError> + Send + 'static,
+) -> Result<T, ApiError> {
+    let done = tokio::task::spawn_blocking(work).await;
+    done.unwrap_or_else(|why| {
+        Err(ApiError::internal(
+            dialect,
+            format!("the images could not be read: {why}"),
+        ))
+    })
+}
+
 /// The video markup and encoder geometry of a request that carries a
 /// video; `None` for one that carries none. A video on a tower that does
 /// not take video is a 400.
 fn video_markup<'a>(
     vision: &'a VisionServing,
     dialect: Dialect,
-    images: &[DecodedImage],
+    images: &[EncodedImage],
 ) -> Result<Option<(&'a VideoMarkup, &'a dyn VideoInput)>, ApiError> {
     if images.iter().all(|image| image.video.is_none()) {
         return Ok(None);
@@ -337,14 +445,14 @@ fn video_markup<'a>(
     }
 }
 
-/// The token count [`expand_images`] would produce, without preprocessing
-/// any pixels — what `count_tokens` prices a prompt with. A video is
+/// The token count [`expand_images`] would produce, without decoding any
+/// pixels — what `count_tokens` prices a prompt with. A video is
 /// probed (`ffprobe`), not decoded.
 pub(crate) fn expanded_token_count(
     vision: Option<&VisionServing>,
     dialect: Dialect,
     token_count: usize,
-    images: &[DecodedImage],
+    images: &[EncodedImage],
 ) -> Result<usize, ApiError> {
     if images.is_empty() {
         return Ok(token_count);
@@ -377,4 +485,4 @@ pub(crate) fn expanded_token_count(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

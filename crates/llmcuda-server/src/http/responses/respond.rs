@@ -253,12 +253,8 @@ pub(crate) async fn create(
         .prompts
         .encode(&prompt)
         .map_err(|error| ApiError::bad_request(DIALECT, error.to_string()))?;
-    let (prompt, images) = vision::expand_images(
-        state.vision.as_deref(),
-        DIALECT,
-        prompt,
-        &conversation.images,
-    )?;
+    let (vision, images) = (state.vision.clone(), conversation.images);
+    let (prompt, images) = vision::expand(vision, DIALECT, prompt, images).await?;
     // `parallel_tool_calls` is true where the caller omits it, as it is in
     // the API: several calls in one turn is a shape this server does serve.
     let parallel = request.parallel_tool_calls.unwrap_or(true);

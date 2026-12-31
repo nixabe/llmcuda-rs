@@ -25,8 +25,9 @@ const TOKENS: usize = 16;
 /// What an encode takes, and a step that decodes.
 const ENCODING: Duration = Duration::from_millis(12);
 const DECODING: Duration = Duration::from_millis(3);
-/// An image that cannot be encoded.
+/// An image that cannot be encoded, and one with rows that are not numbers.
 const BROKEN: u64 = 666;
+const NOT_NUMBERS: u64 = 667;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Asked {
@@ -105,7 +106,11 @@ impl ModelRuntime for StandIn {
             return Err(self.refuse("the image"));
         }
         std::thread::sleep(ENCODING);
-        Ok(Some(vec![content as f32; TOKENS].into()))
+        let mut rows = vec![content as f32; TOKENS];
+        if content == NOT_NUMBERS {
+            rows[TOKENS / 2] = f32::NAN;
+        }
+        Ok(Some(rows.into()))
     }
 
     fn remove(&mut self, id: RequestId) -> bool {
@@ -316,16 +321,22 @@ fn a_tower_that_is_there_at_admission_alone_is_asked_once() {
 
 #[test]
 fn a_request_whose_image_fails_ends_and_nobody_elses() {
-    let (mut worker, _) = worker(true, 0, 0);
+    let (mut worker, log) = worker(true, 0, 1 << 20);
     let writes = ask(&mut worker, 1, &[], 900);
     worker.step_device().unwrap();
-    let fails = ask(&mut worker, 2, &[7, BROKEN], 1);
-    let steps = until(&mut worker, fails);
-    let refused = &steps.last().unwrap().refused;
-    assert_eq!((refused.len(), refused[0].0), (1, fails));
-    assert!(worker.scheduler.is_running(writes) && !worker.scheduler.is_running(fails));
-    let step = worker.step_device().unwrap();
-    assert_eq!(step.generated.as_slice(), [(writes, 1)]);
+    // The last again: what is no use is not kept either.
+    for (id, content) in [(2, BROKEN), (3, NOT_NUMBERS), (4, NOT_NUMBERS)] {
+        let fails = ask(&mut worker, id, &[7, content], 1);
+        let steps = until(&mut worker, fails);
+        let refused = &steps.last().unwrap().refused;
+        assert_eq!((refused.len(), refused[0].0), (1, fails));
+        assert!(worker.scheduler.is_running(writes) && !worker.scheduler.is_running(fails));
+        let step = worker.step_device().unwrap();
+        assert_eq!(step.generated.as_slice(), [(writes, 1)]);
+    }
+    let log = log.lock().unwrap();
+    let encodes = |of| log.iter().filter(|a| **a == Asked::Encode(of)).count();
+    assert_eq!((encodes(7), encodes(NOT_NUMBERS)), (1, 2));
 }
 
 #[test]

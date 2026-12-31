@@ -149,6 +149,11 @@ impl Worker {
                 encoding.at_admission = true;
                 return Ok(None);
             };
+            // In a prompt they would leave it without a likeliest token.
+            if !rows.iter().all(|value| value.is_finite()) {
+                let why = "an image came out of it with values that are not numbers";
+                return Err(RuntimeError::Vision(why.to_owned()));
+            }
             let bytes = size_of_val(&*rows);
             self.image_rows.lock().keep(key, Arc::clone(&rows), bytes);
             image.rows = Some(rows);

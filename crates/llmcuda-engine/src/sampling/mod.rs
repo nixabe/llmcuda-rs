@@ -43,6 +43,8 @@
 
 #[cfg(feature = "device")]
 pub(crate) mod picker;
+#[cfg(feature = "device")]
+pub use picker::TokenPicker;
 mod whole;
 
 /// What a request asked the sampler to do.

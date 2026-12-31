@@ -26,13 +26,14 @@ pub(crate) fn argmax(logits: &[f32]) -> i32 {
 }
 
 /// One sequence's sampler and grammar, either of which it may lack.
-pub(crate) struct TokenPicker {
+pub struct TokenPicker {
     sampler: Option<Sampler>,
     constraint: Option<Box<ToolConstraint>>,
 }
 
 impl TokenPicker {
-    pub(crate) fn new(sampling: SamplingParams, constraint: Option<Box<ToolConstraint>>) -> Self {
+    /// Of a sequence that has written nothing yet.
+    pub fn new(sampling: SamplingParams, constraint: Option<Box<ToolConstraint>>) -> Self {
         Self {
             sampler: (!sampling.is_greedy()).then(|| Sampler::new(sampling)),
             constraint,
@@ -59,7 +60,7 @@ impl TokenPicker {
 
     /// Pick a token from a row of logits, the grammar applied first, and
     /// advance the grammar over it.
-    pub(crate) fn pick(&mut self, logits: &mut [f32], scratch: &mut Vec<(f32, u32)>) -> i32 {
+    pub fn pick(&mut self, logits: &mut [f32], scratch: &mut Vec<(f32, u32)>) -> i32 {
         if let Some(constraint) = self.constraint.as_mut() {
             constraint.mask(logits);
         }

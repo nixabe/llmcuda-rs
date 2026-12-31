@@ -46,14 +46,25 @@ extern "C" __global__ void __launch_bounds__(256) pixtral_rope(
     }
 }
 
-// `silu(gu[:, :n]) * gu[:, n:] * scale` a row, `gu` `[rows][2 n]`, as
-// binary16. The last blocks' products pass what binary16 holds.
-extern "C" __global__ void pixtral_swiglu(const float* __restrict__ gu,
-                                          unsigned short* __restrict__ out, int rows, int n,
+// `silu(gu[:, :n]) * gu[:, n:] * scale` a row, `gu` `[rows][2 n]`, both in
+// binary16, `n` even. The last blocks' products pass what binary16 holds.
+// A thread takes a pair of columns, of `PX_SWIGLU_ROWS` rows.
+// grid: (ceil(n / 512), ceil(rows / PX_SWIGLU_ROWS)).
+#define PX_SWIGLU_ROWS 16
+__device__ __forceinline__ float px_swish(float g, float u) { return g / (1.0f + expf(-g)) * u; }
+
+extern "C" __global__ void pixtral_swiglu(const unsigned* __restrict__ gu,
+                                          unsigned* __restrict__ out, int rows, int n,
                                           float scale) {
-    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= (long long)rows * n) return;
-    const long long r = i / n, c = i - r * n;
-    const float g = gu[r * 2 * n + c], u = gu[r * 2 * n + n + c];
-    out[i] = muse_f2h((g / (1.0f + expf(-g))) * u * scale);
+    const int pair = blockIdx.x * blockDim.x + threadIdx.x, pairs = n >> 1;
+    if (pair >= pairs) return;
+    const int first = blockIdx.y * PX_SWIGLU_ROWS, end = min(first + PX_SWIGLU_ROWS, rows);
+    for (int r = first; r < end; ++r) {
+        const unsigned g = gu[(long long)r * n + pair], u = gu[(long long)r * n + pairs + pair];
+        const float lo = px_swish(muse_h2f((unsigned short)g), muse_h2f((unsigned short)u));
+        const float hi = px_swish(muse_h2f((unsigned short)(g >> 16)),
+                                  muse_h2f((unsigned short)(u >> 16)));
+        out[(long long)r * pairs + pair] =
+            (unsigned)muse_f2h(lo * scale) | ((unsigned)muse_f2h(hi * scale) << 16);
+    }
 }

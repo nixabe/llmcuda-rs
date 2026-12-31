@@ -38,8 +38,6 @@ use super::{Res, err};
 use crate::cache::buffer::Home;
 use weights::Weights;
 
-/// Rows the feed-forward block takes at a time.
-const RUN: usize = 1024;
 /// Scratch offered to the library.
 const WORKSPACE_BYTES: usize = 4 << 20;
 
@@ -61,9 +59,9 @@ struct Parts {
     /// `[patches][queries, keys, values]`, and the attention's output.
     qkv: Part<f16>,
     mixed: Part<f16>,
-    /// `[RUN][gate, up]`, and what comes of them.
-    gated: Part<f32>,
-    inner: Part<u16>,
+    /// `[patches][gate, up]`, and what comes of them.
+    gated: Part<f16>,
+    inner: Part<f16>,
     /// The merger's rows, the adapter's inner ones and its output.
     merged: Part<u16>,
     adapted: Part<f16>,
@@ -74,7 +72,7 @@ impl Parts {
     fn new(to: &mut Layout, cfg: &PixtralConfig, patches: usize, staged: usize) -> Self {
         let (h, f) = (cfg.hidden_size as usize, cfg.ffn_size as usize);
         let p = cfg.projection_dim as usize;
-        let (cells, run) = (patches / 4, patches.min(RUN));
+        let cells = patches / 4;
         let (x, normed) = (to.part(patches * h), to.part(patches * h));
         let halves = [to.part((3 * h).max(2 * f) * h), to.part(h.max(f) * h)];
         let staged = to.part(staged);
@@ -83,7 +81,7 @@ impl Parts {
             (to.part(patches * elems), to.part(patches * h))
         });
         let (qkv, mixed) = to.over(|to| (to.part(patches * 3 * h), to.part(patches * h)));
-        let (gated, inner) = to.over(|to| (to.part(run * 2 * f), to.part(run * f)));
+        let (gated, inner) = to.over(|to| (to.part(patches * 2 * f), to.part(patches * f)));
         let (merged, adapted, out) =
             to.over(|to| (to.part(cells * h), to.part(cells * p), to.part(cells * p)));
         Self {

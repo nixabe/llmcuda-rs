@@ -14,7 +14,7 @@ use llmcuda_kernels::vision::PreprocessedImage;
 use super::super::scratch::Scratch;
 use super::super::{Res, err};
 use super::weights::Matrix;
-use super::{NemoVision, RUN, Workspace};
+use super::{NemoVision, Workspace};
 use crate::cache::buffer::Buffer;
 
 /// Plans kept before they are all made again: more shapes than a server's
@@ -266,8 +266,10 @@ impl NemoVision {
         self.gemm(stream, out, w, at(stream, &mixed, 0), x)
     }
 
-    /// `x += down(silu(gate(normed)) * up(normed))` of block `l`, some rows
-    /// at a time.
+    /// `x += down(silu(gate(normed)) * up(normed))` of block `l`.
+    ///
+    /// All rows in one product, whose output is binary16: a wide one is what
+    /// the library is fast at.
     fn feed_forward(
         &mut self,
         stream: &Arc<CudaStream>,
@@ -283,17 +285,13 @@ impl NemoVision {
         let mut inner = scratch.get(stream, &self.parts.inner);
         let both_w = self.halved(stream, scratch, l, both_w, 0)?;
         let down_w = self.halved(stream, scratch, l, down_w, 1)?;
-        for from in (0..n).step_by(RUN) {
-            let run = RUN.min(n - from);
-            let both = Product::projection(2 * f, run, h, Into::Full);
-            let (some, to) = (at(stream, &normed, from * h), at(stream, &gated, 0));
-            self.gemm(stream, both, both_w, some, to)?;
-            self.kernels.swiglu(stream, &gated, &mut inner, run, f)?;
-            let down = Product::projection(h, run, f, Into::SumOfUnits);
-            let (some, to) = (at(stream, &inner, 0), at(stream, &x, from * h));
-            self.gemm(stream, down, down_w, some, to)?;
-        }
-        Ok(())
+        let both = Product::projection(2 * f, n, h, Into::Half);
+        let to = at(stream, &gated, 0);
+        self.gemm(stream, both, both_w, at(stream, &normed, 0), to)?;
+        self.kernels.swiglu(stream, &gated, &mut inner, n, f)?;
+        let down = Product::projection(h, n, f, Into::SumOfUnits);
+        let to = at(stream, &x, 0);
+        self.gemm(stream, down, down_w, at(stream, &inner, 0), to)
     }
 
     /// The merger and the adapter over `cells` cells, and their rows on the

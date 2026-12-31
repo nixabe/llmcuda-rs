@@ -172,12 +172,15 @@ fn the_kernels_match_the_reference() {
 
     // Activations past what binary16 holds, as the last blocks have them, and
     // small ones.
-    let (rows, n) = (5, 96);
+    let (rows, n) = (37, 1028);
     let of = |i: usize| ((i * 7919) % 2003) as f32 / 1001.0 - 1.0;
     let scale = |i: usize| [1.0f32, 30.0, 900.0, 1500.0][i % 4];
-    let gu: Vec<f32> = (0..rows * 2 * n).map(|i| of(i) * scale(i)).collect();
-    let mut out = Cuda::alloc_zeros::<u16>(&stream, rows * n).unwrap();
-    let held = Cuda::upload(&stream, &gu).unwrap();
+    let halves: Vec<f16> = (0..rows * 2 * n)
+        .map(|i| f16::from_f32(of(i) * scale(i)))
+        .collect();
+    let gu: Vec<f32> = halves.iter().map(|v| v.to_f32()).collect();
+    let mut out = Cuda::alloc_zeros::<f16>(&stream, rows * n).unwrap();
+    let held = Cuda::upload(&stream, &halves).unwrap();
     kernels.swiglu(&stream, &held, &mut out, rows, n).unwrap();
     let got = Cuda::download(&stream, &out).unwrap();
     let want: Vec<f32> = gu
@@ -187,7 +190,7 @@ fn the_kernels_match_the_reference() {
     let largest = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
     assert!(largest > 4e5, "{largest}: nothing past binary16");
     for (i, (&got, &want)) in got.iter().zip(&want).enumerate() {
-        let got = f16::from_bits(got).to_f32() * SWIGLU_UNIT;
+        let got = got.to_f32() * SWIGLU_UNIT;
         // A step of binary16, or of its subnormals in that unit.
         let near = (want.abs() / 1000.0).max(4e-6);
         assert!(

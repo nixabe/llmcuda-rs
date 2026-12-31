@@ -32,6 +32,9 @@ const BLOCK: (usize, usize) = (32, 34);
 /// nothing but what is under 0.004, which keeps steps of 4e-6.
 pub const SWIGLU_UNIT: f32 = 64.0;
 
+/// Rows a block of the activation takes.
+const SWIGLU_ROWS: usize = 16;
+
 /// The tower's kernels.
 pub struct PixtralKernels {
     q8_half: CudaFunction,
@@ -110,15 +113,18 @@ impl PixtralKernels {
     }
 
     /// `silu(gu[:, :n]) * gu[:, n:]` a row in units of [`SWIGLU_UNIT`], `gu`
-    /// `[rows][2 n]`, as binary16.
+    /// `[rows][2 n]`, both in binary16; `n` even.
     pub fn swiglu(
         &self,
         stream: &Arc<CudaStream>,
-        gu: &CudaSlice<f32>,
-        out: &mut CudaSlice<u16>,
+        gu: &CudaSlice<f16>,
+        out: &mut CudaSlice<f16>,
         rows: usize,
         n: usize,
     ) -> Result<(), InklingError> {
+        if !n.is_multiple_of(2) {
+            return Err(InklingError::Shape("an even number of columns"));
+        }
         need("pixtral swiglu gu", gu.len(), rows * 2 * n)?;
         need("pixtral swiglu out", out.len(), rows * n)?;
         if rows * n == 0 {
@@ -128,9 +134,10 @@ impl PixtralKernels {
         let mut l = Cuda::launch(stream, &self.swiglu);
         l.arg(gu).arg(&mut *out).arg(&rows_i).arg(&n_i);
         l.arg(&scale);
-        // SAFETY: a thread an element below `rows * n`, inside the lengths
-        // checked above.
-        unsafe { l.launch(cfg(((rows * n).div_ceil(256), 1, 1), 256, 0)) }?;
+        let grid = ((n / 2).div_ceil(256), rows.div_ceil(SWIGLU_ROWS), 1);
+        // SAFETY: a thread two columns below `n` of sixteen rows below
+        // `rows`, inside the lengths checked above.
+        unsafe { l.launch(cfg(grid, 256, 0)) }?;
         Ok(())
     }
 }

@@ -2181,7 +2181,9 @@ file), and works in the scratch of a forward pass, which no pass uses while an i
 nothing is reserved for it but its weights; with `--mmproj-on-demand` not even
 those, but 0.06 GiB, the blocks passing through that scratch from page-locked
 host memory. Either way gives the same bits. The last blocks carry activations
-of up to 76,000 and amplify any difference in arithmetic: the residual stays
+of up to 363,000 in the pictures seen, past binary16's 65,504, so what goes
+between the feed-forward's two matrices is held in units of 64. They amplify any
+difference in arithmetic: the residual stays
 within 8.2e-6 of `1 - cosine` of an fp32 reference and the output within
 2.5e-4, where llama.cpp's eight-bit rounding turns it by up to 1.6e-2
 ([ORACLE.md](ORACLE.md#its-image-tower)).

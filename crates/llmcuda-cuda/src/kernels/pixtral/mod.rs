@@ -1,6 +1,7 @@
 //! What the `pixtral` vision tower needs beside [`super::vision`]'s
 //! attention and [`super::muse`]'s norms: its Q8_0 weights as binary16 for a
-//! library GEMM, straight from the file's layout, and its rotary.
+//! library GEMM, straight from the file's layout, its rotary, and its
+//! feed-forward's activation in a unit that binary16 holds.
 //!
 //! CUDA only, as `nemochonk`, whose tower it is.
 
@@ -23,10 +24,18 @@ pub const HEAD_DIM: usize = 128;
 /// Weights a Q8_0 block, and its bytes as the file stores it.
 const BLOCK: (usize, usize) = (32, 34);
 
+/// What [`PixtralKernels::swiglu`] divides by, for the product after it to
+/// multiply by. A noisy screenshot's largest activations in the last block are
+/// past binary16's 65,504, and one infinity there is a prompt without a
+/// likeliest token. This leaves room to 4.2 million, and a power of two costs
+/// nothing but what is under 0.004, which keeps steps of 4e-6.
+pub const SWIGLU_UNIT: f32 = 64.0;
+
 /// The tower's kernels.
 pub struct PixtralKernels {
     q8_half: CudaFunction,
     rope: CudaFunction,
+    swiglu: CudaFunction,
 }
 
 impl PixtralKernels {
@@ -40,6 +49,7 @@ impl PixtralKernels {
         Ok(Self {
             q8_half: Cuda::kernel(&m, "pixtral_q8_half")?,
             rope: Cuda::kernel(&m, "pixtral_rope")?,
+            swiglu: Cuda::kernel(&m, "pixtral_swiglu")?,
         })
     }
 
@@ -95,6 +105,31 @@ impl PixtralKernels {
         // SAFETY: a block a row below `rows`, reading and writing its own
         // queries and keys, inside the length checked above.
         unsafe { l.launch(cfg((rows, 1, 1), 256, 0)) }?;
+        Ok(())
+    }
+
+    /// `silu(gu[:, :n]) * gu[:, n:]` a row in units of [`SWIGLU_UNIT`], `gu`
+    /// `[rows][2 n]`, as binary16.
+    pub fn swiglu(
+        &self,
+        stream: &Arc<CudaStream>,
+        gu: &CudaSlice<f32>,
+        out: &mut CudaSlice<u16>,
+        rows: usize,
+        n: usize,
+    ) -> Result<(), InklingError> {
+        need("pixtral swiglu gu", gu.len(), rows * 2 * n)?;
+        need("pixtral swiglu out", out.len(), rows * n)?;
+        if rows * n == 0 {
+            return Ok(());
+        }
+        let (rows_i, n_i, scale) = (rows as i32, n as i32, 1.0 / SWIGLU_UNIT);
+        let mut l = Cuda::launch(stream, &self.swiglu);
+        l.arg(gu).arg(&mut *out).arg(&rows_i).arg(&n_i);
+        l.arg(&scale);
+        // SAFETY: a thread an element below `rows * n`, inside the lengths
+        // checked above.
+        unsafe { l.launch(cfg(((rows * n).div_ceil(256), 1, 1), 256, 0)) }?;
         Ok(())
     }
 }

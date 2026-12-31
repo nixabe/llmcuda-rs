@@ -1,6 +1,7 @@
 // The `pixtral` vision tower's own kernels. CPU references:
-// `llmcuda_kernels::quant::dequantize_row_q8_0` and
-// `llmcuda_kernels::pixtral_vision::rope_rows`.
+// `llmcuda_kernels::quant::dequantize_row_q8_0`,
+// `llmcuda_kernels::pixtral_vision::rope_rows` and
+// `llmcuda_kernels::norm::swiglu`.
 
 // A Q8_0 matrix as the file stores it, blocks of 34 bytes (a binary16 scale,
 // then 32 codes), as binary16: each product rounded once. A warp a block.
@@ -43,4 +44,16 @@ extern "C" __global__ void __launch_bounds__(256) pixtral_rope(
         const float c = cs[p & 63], s = sn[p & 63];
         pairs[p] = (unsigned)muse_f2h(a * c - b * s) | ((unsigned)muse_f2h(a * s + b * c) << 16);
     }
+}
+
+// `silu(gu[:, :n]) * gu[:, n:] * scale` a row, `gu` `[rows][2 n]`, as
+// binary16. The last blocks' products pass what binary16 holds.
+extern "C" __global__ void pixtral_swiglu(const float* __restrict__ gu,
+                                          unsigned short* __restrict__ out, int rows, int n,
+                                          float scale) {
+    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long long)rows * n) return;
+    const long long r = i / n, c = i - r * n;
+    const float g = gu[r * 2 * n + c], u = gu[r * 2 * n + n + c];
+    out[i] = muse_f2h((g / (1.0f + expf(-g))) * u * scale);
 }

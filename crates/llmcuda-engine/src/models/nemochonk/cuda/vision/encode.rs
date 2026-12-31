@@ -7,6 +7,7 @@ use half::f16;
 use llmcuda_backend::{Backend, DType, DeviceAddress, Element, Gemm, GemmOperand, GemmSpec};
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::kernels::muse::MuseKernels;
+use llmcuda_cuda::kernels::pixtral::SWIGLU_UNIT;
 use llmcuda_kernels::vision::PreprocessedImage;
 
 use super::super::scratch::Scratch;
@@ -42,6 +43,8 @@ enum Into {
     Full,
     /// Added to what is there.
     Sum,
+    /// The same, of a `B` in units of [`SWIGLU_UNIT`].
+    SumOfUnits,
 }
 
 impl Product {
@@ -151,7 +154,7 @@ impl NemoVision {
             self.attention(stream, scratch, l, n, gw, d)?;
             let w = &self.weights.blocks[l].norms[1];
             norms.norm(stream, &x, w, Some(&mut normed), None, n, h, eps)?;
-            self.feed_forward(stream, norms, scratch, l, n)?;
+            self.feed_forward(stream, scratch, l, n)?;
         }
         if blocks.is_some() {
             let mut host = vec![0.0; n * h];
@@ -193,14 +196,18 @@ impl NemoVision {
                 b: operand(false, shape.ldb),
                 c_dtype: match shape.into {
                     Into::Half | Into::Scores => DType::F16,
-                    Into::Full | Into::Sum => DType::F32,
+                    Into::Full | Into::Sum | Into::SumOfUnits => DType::F32,
                 },
                 c_leading_dim: shape.ldc,
                 alpha: match shape.into {
                     Into::Scores => 1.0 / (shape.k as f32).sqrt(),
+                    Into::SumOfUnits => SWIGLU_UNIT,
                     _ => 1.0,
                 },
-                beta: if shape.into == Into::Sum { 1.0 } else { 0.0 },
+                beta: match shape.into {
+                    Into::Sum | Into::SumOfUnits => 1.0,
+                    _ => 0.0,
+                },
             };
             let plan = Cuda::gemm_plan(&self.library, &spec).map_err(err)?;
             self.plans.insert(shape, plan);
@@ -317,7 +324,6 @@ impl NemoVision {
     fn feed_forward(
         &mut self,
         stream: &Arc<CudaStream>,
-        rows: &MuseKernels,
         scratch: &Scratch,
         l: usize,
         n: usize,
@@ -335,8 +341,8 @@ impl NemoVision {
             let both = Product::projection(2 * f, run, h, Into::Full);
             let (some, to) = (at(stream, &normed, from * h), at(stream, &gated, 0));
             self.gemm(stream, both, both_w, some, to)?;
-            rows.swiglu(stream, &gated, Some(&mut inner), None, None, run, f)?;
-            let down = Product::projection(h, run, f, Into::Sum);
+            self.kernels.swiglu(stream, &gated, &mut inner, run, f)?;
+            let down = Product::projection(h, run, f, Into::SumOfUnits);
             let (some, to) = (at(stream, &inner, 0), at(stream, &x, from * h));
             self.gemm(stream, down, down_w, some, to)?;
         }

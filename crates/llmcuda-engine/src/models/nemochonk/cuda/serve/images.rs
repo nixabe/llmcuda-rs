@@ -40,7 +40,7 @@ impl ImageRows {
         // The tower is on the card its rows enter by.
         let card = cards.first();
         let (stream, kernels) = (&card.stream, &card.model.muse_kernels);
-        let needed = images.iter().filter(|i| i.placement.end() > prefilled);
+        let needed = images.iter().filter(|i| i.is_read_from(prefilled));
         let encoded = needed.map(|image| {
             let (at, grid) = (&image.placement, &image.image);
             if (at.grid_h, at.grid_w) != (grid.grid_h / 2, grid.grid_w / 2 + 1) || image.video {

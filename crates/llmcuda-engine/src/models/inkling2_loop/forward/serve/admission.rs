@@ -41,7 +41,7 @@ impl Inkling2LoopRuntime {
             return Err(RuntimeError::DuplicateRequest(req.id));
         }
         check_prompt(&req, &prompt, self.vocab)?;
-        let (spans, image_rows) = self.encode_images(&images, prompt.len())?;
+        let (spans, image_rows) = self.encode_images(&images, prompt.len(), prefix)?;
         // The whole sequence's cache, reserved for its whole life, and room
         // past its end for the drafts of its last step.
         let drafts = self
@@ -117,14 +117,16 @@ impl Inkling2LoopRuntime {
         Ok(())
     }
 
-    /// Encode a request's images into one device buffer, rows in placement
-    /// order, and say where each span sits. The one device allocation a
-    /// request makes, at admission.
+    /// The rows of those of a request's images that a prefill from `read`
+    /// reads, in one device buffer in placement order, and where each span
+    /// sits. The one device allocation
+    /// a request makes, at admission.
     #[allow(clippy::type_complexity)]
     fn encode_images(
         &mut self,
         images: &[SequenceImage],
         prompt_len: usize,
+        read: usize,
     ) -> Result<(SmallVec<[(usize, usize, usize); 2]>, Option<Buffer<f32>>), RuntimeError> {
         let mut spans = SmallVec::new();
         if images.is_empty() {
@@ -135,10 +137,14 @@ impl Inkling2LoopRuntime {
         validate_placements(&placements, prompt_len).map_err(RuntimeError::ImagePlacement)?;
         let merge = vision.config().spatial_merge;
         let hidden = vision.config().projection_dim as usize;
-        let total: usize = images.iter().map(|i| i.placement.tokens()).sum();
+        let needed = || images.iter().filter(|i| i.is_read_from(read));
+        let total: usize = needed().map(|i| i.placement.tokens()).sum();
+        if total == 0 {
+            return Ok((spans, None));
+        }
         let rows = Device::alloc_zeros::<f32>(&self.stream, total * hidden)?;
         let mut row = 0usize;
-        for image in images {
+        for image in needed() {
             let (mh, mw) = (image.image.grid_h / merge, image.image.grid_w / merge);
             if (image.placement.grid_h, image.placement.grid_w) != (mh, mw) {
                 return Err(RuntimeError::ImagePlacement(format!(
@@ -146,16 +152,10 @@ impl Inkling2LoopRuntime {
                     image.placement.grid_h, image.placement.grid_w
                 )));
             }
-            // The server preprocessed for this tower: raster patches.
-            let pre = PreprocessedInklingImage {
-                patches: image.image.patches.clone(),
-                grid_w: image.image.grid_w,
-                grid_h: image.image.grid_h,
-            };
-            let out = vision
-                .encode(&pre)
-                .map_err(|e| RuntimeError::Vision(e.to_string()))?;
             let tokens = image.placement.tokens();
+            let out = vision
+                .encode(&patches_of(image))
+                .map_err(|e| RuntimeError::Vision(e.to_string()))?;
             // SAFETY: both views lie inside their buffers.
             let src = unsafe { subslice(&self.stream, out, 0, tokens * hidden) };
             let mut dst = unsafe { subslice(&self.stream, &rows, row * hidden, tokens * hidden) };
@@ -166,6 +166,16 @@ impl Inkling2LoopRuntime {
         Device::synchronize(&self.stream)?;
         vision.release();
         Ok((spans, Some(rows)))
+    }
+}
+
+/// `image` as the tower takes it: the server preprocessed for this one, whose
+/// patches are in raster order.
+fn patches_of(image: &SequenceImage) -> PreprocessedInklingImage {
+    PreprocessedInklingImage {
+        patches: image.image.patches.clone(),
+        grid_w: image.image.grid_w,
+        grid_h: image.image.grid_h,
     }
 }
 

@@ -42,10 +42,10 @@ impl Qwen4ExpRuntime {
         }
         check_prompt(&req, &prompt, self.vocab)?;
         let placements: Vec<ImagePlacement> = images.iter().map(|i| i.placement).collect();
-        let image_rows = if images.is_empty() {
-            None
-        } else {
-            let tower = self.tower.as_mut().ok_or(RuntimeError::VisionNotEnabled)?;
+        if !images.is_empty() {
+            if self.tower.is_none() {
+                return Err(RuntimeError::VisionNotEnabled);
+            }
             validate_placements(&placements, prompt.len()).map_err(RuntimeError::ImagePlacement)?;
             // The n-gram embedding reads an image position as the token
             // the prompt holds there, which has to be the one it was
@@ -66,8 +66,7 @@ impl Qwen4ExpRuntime {
                     "an image's positions do not hold the model's image token".into(),
                 ));
             }
-            Some(tower.encode(&self.ctx, &self.stream, &images)?)
-        };
+        }
         // The whole sequence's cache, reserved for its whole life.
         let full = req.full_seq_len() as usize;
         let asked = Prompt {
@@ -84,12 +83,28 @@ impl Qwen4ExpRuntime {
                 prompt: prompt.len(),
             });
         }
+        let found = match &snapshot {
+            Some(_) => None,
+            None => self.residents.find(asked, full),
+        };
+        // What the prefill has still to read of the images, before any cache
+        // is taken or made: a tower on demand needs the room, and a refusal
+        // here has nothing to undo.
+        let read = match (&snapshot, &found) {
+            (Some(snapshot), _) => snapshot.position(),
+            (None, Some(found)) => found.position,
+            (None, None) => 0,
+        };
+        let image_rows = match &mut self.tower {
+            Some(tower) => tower.encode(&self.ctx, &self.stream, &images, read)?,
+            None => None,
+        };
         let kept = match &snapshot {
             Some(snapshot) => self
                 .residents
                 .take_sharing(asked, snapshot.position(), full)
                 .map(|resident| (snapshot.position(), resident)),
-            None => match self.residents.find(asked, full) {
+            None => match found {
                 Some(found) => {
                     let at = found.position;
                     Some((at, self.residents.take(found, &self.stream)?))
@@ -156,15 +171,17 @@ impl Qwen4ExpRuntime {
             }
             trail.resume(snapshot);
         }
-        match image_rows {
-            Some(rows) => state.set_images(
+        if placements.is_empty() {
+            state.clear_images();
+        } else {
+            state.set_images(
                 &self.stream,
                 &self.model,
                 placements.clone(),
-                rows,
+                read,
+                image_rows,
                 self.passes[0].0,
-            )?,
-            None => state.clear_images(),
+            )?;
         }
         let prefilled = state.position();
         let prompt_len = prompt.len();

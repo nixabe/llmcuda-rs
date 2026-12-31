@@ -22,25 +22,19 @@ use crate::serving::ModelRuntime;
 use crate::serving::decision::DecisionSpans;
 use crate::serving::runtime::{RuntimeError, RuntimeStep};
 
-impl ModelRuntime for Qwen35MoeRuntime {
-    /// Never asked: this runtime serves every kind of request, a decision
-    /// by a model without a decision head refused by name.
-    fn refuse(&self, what: &str) -> RuntimeError {
-        RuntimeError::Schema(format!("this model does not serve {what}"))
-    }
-
-    fn slots(&self) -> SnapshotSlots {
-        self.snapshot_arena.slots()
-    }
-
-    fn admit(
+impl Qwen35MoeRuntime {
+    /// Admit a sequence that will resume at `prefix`: what its images are
+    /// read from.
+    #[allow(clippy::too_many_arguments)]
+    fn begin(
         &mut self,
         req: NewRequest,
         prompt: Vec<i32>,
         images: Vec<SequenceImage>,
         sampling: SamplingParams,
         constraint: Option<Box<ToolConstraint>>,
-    ) -> Result<u32, RuntimeError> {
+        prefix: usize,
+    ) -> Result<(), RuntimeError> {
         if self.sequences.contains_key(&req.id) {
             return Err(RuntimeError::DuplicateRequest(req.id));
         }
@@ -61,7 +55,7 @@ impl ModelRuntime for Qwen35MoeRuntime {
         }
         let placements: Vec<ImagePlacement> = images.iter().map(|i| i.placement).collect();
         validate_placements(&placements, prompt.len()).map_err(RuntimeError::ImagePlacement)?;
-        let image_embeds = self.encode_images(&images)?;
+        let image_embeds = self.encode_images(&images, prefix)?;
         // The batched verify writes its whole fixed window of K/V rows
         // before acceptance decides anything, so a drafting engine needs
         // scratch slots past the last real token: a sequence one emission
@@ -121,6 +115,30 @@ impl ModelRuntime for Qwen35MoeRuntime {
                 decision: None,
             },
         );
+        Ok(())
+    }
+}
+
+impl ModelRuntime for Qwen35MoeRuntime {
+    /// Never asked: this runtime serves every kind of request, a decision
+    /// by a model without a decision head refused by name.
+    fn refuse(&self, what: &str) -> RuntimeError {
+        RuntimeError::Schema(format!("this model does not serve {what}"))
+    }
+
+    fn slots(&self) -> SnapshotSlots {
+        self.snapshot_arena.slots()
+    }
+
+    fn admit(
+        &mut self,
+        req: NewRequest,
+        prompt: Vec<i32>,
+        images: Vec<SequenceImage>,
+        sampling: SamplingParams,
+        constraint: Option<Box<ToolConstraint>>,
+    ) -> Result<u32, RuntimeError> {
+        self.begin(req, prompt, images, sampling, constraint, 0)?;
         Ok(0)
     }
 
@@ -147,7 +165,7 @@ impl ModelRuntime for Qwen35MoeRuntime {
                 prompt: prompt.len(),
             });
         }
-        self.admit(req, prompt, images, sampling, constraint)?;
+        self.begin(req, prompt, images, sampling, constraint, prefix)?;
         let seq = self
             .sequences
             .get_mut(&req.id)

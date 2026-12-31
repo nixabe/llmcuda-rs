@@ -16,15 +16,17 @@ pub(super) const SECTIONS: [u32; 3] = QWEN3_6_SECTIONS;
 
 impl Qwen4State {
     /// Check images for this sequence against `model`: `placements`, and
-    /// `rows` floats of the vision tower's output for them. Whether there
-    /// are any; when there are, the MTP block is retired from the
-    /// sequence, which is not given image rows.
+    /// `rows` floats of the vision tower's output for those of them that end
+    /// after position `read`, the first of which is returned. `None` without
+    /// a placement; with one, the MTP block is retired from the sequence,
+    /// which is not given image rows.
     pub(super) fn accept_images(
         &mut self,
         model: &Qwen4Model,
         placements: &[ImagePlacement],
+        read: usize,
         rows: usize,
-    ) -> Result<bool, Qwen4Error> {
+    ) -> Result<Option<usize>, Qwen4Error> {
         let pairs = SECTIONS.iter().sum::<u32>() as usize;
         let (attention, indexer) = (
             model.config().attention.rope_dim as usize,
@@ -36,7 +38,9 @@ impl Qwen4State {
                  and the indexer {indexer}"
             )));
         }
-        let tokens: usize = placements.iter().map(ImagePlacement::tokens).sum();
+        let first = placements.partition_point(|image| image.end() <= read);
+        let unread = placements[first..].iter();
+        let tokens: usize = unread.map(ImagePlacement::tokens).sum();
         let hidden = model.streams().hidden;
         if rows != tokens * hidden {
             return Err(err(format!(
@@ -44,9 +48,9 @@ impl Qwen4State {
             )));
         }
         if placements.is_empty() {
-            return Ok(false);
+            return Ok(None);
         }
         self.retire_mtp();
-        Ok(true)
+        Ok(Some(first))
     }
 }

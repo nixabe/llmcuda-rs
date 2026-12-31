@@ -102,7 +102,7 @@ impl MuseImages {
     ) -> Result<Option<EncodedImages>, RuntimeError> {
         let needed: SmallVec<[&SequenceImage; 2]> = images
             .iter()
-            .filter(|image| image.placement.end() > prefilled)
+            .filter(|image| image.is_read_from(prefilled))
             .collect();
         if needed.is_empty() {
             return Ok(None);

@@ -46,10 +46,11 @@ pub(super) struct Sequence {
     pub(super) draft_seconds: f64,
     /// The tokens drafted for the step in flight.
     pub(super) draft: Vec<i32>,
-    /// The prompt's image spans, in order: first position, rows, and the
+    /// The spans of the prompt's images still to read, in order: first
+    /// position, rows, and the
     /// first row of `image_rows` that holds them.
     pub(super) images: SmallVec<[(usize, usize, usize); 2]>,
-    /// Every image's rows from the vision tower, encoded at admission.
+    /// Their rows from the vision tower.
     pub(super) image_rows: Option<Buffer<f32>>,
 }
 

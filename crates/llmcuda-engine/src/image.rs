@@ -69,6 +69,14 @@ pub struct SequenceImage {
     pub video: bool,
 }
 
+impl SequenceImage {
+    /// Whether a prefill that begins at prompt position `read` reads any of
+    /// its rows.
+    pub fn is_read_from(&self, read: usize) -> bool {
+        self.placement.end() > read
+    }
+}
+
 /// The rotary-base offset in force at prompt position `pos`.
 ///
 /// Every image span before `pos` advances rope "time" by `max(grid_h,

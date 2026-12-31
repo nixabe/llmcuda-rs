@@ -31,8 +31,11 @@ use crate::image::{ImagePlacement, fill_mrope_triples};
 /// One sequence's images.
 pub(super) struct Images {
     placements: Vec<ImagePlacement>,
-    /// Their rows end to end in placement order, `[tokens][hidden]`.
-    rows: CudaSlice<f32>,
+    /// Which of them is the first with rows: those before it were read.
+    first: usize,
+    /// The rows of the rest end to end in placement order,
+    /// `[tokens][hidden]`; none if they were all read.
+    rows: Option<CudaSlice<f32>>,
     /// The running pass's rows' triples, `[widest][3]`.
     pub(super) d_rows: CudaSlice<i32>,
     /// The triples of the blocks the running pass completes, each its
@@ -48,7 +51,8 @@ pub(super) struct Images {
 
 impl Qwen4State {
     /// Give the sequence its images: `rows` holds the vision tower's
-    /// output for each of `placements` in order, `[tokens][hidden]`.
+    /// output for each of `placements` that ends after position `read`, in
+    /// order, `[tokens][hidden]`; the sequence runs nothing before `read`.
     /// `widest` is the most positions a pass of this sequence runs. Before
     /// any position an image or anything after it is at; a sequence taken
     /// back to a checkpoint is given them again.
@@ -57,16 +61,19 @@ impl Qwen4State {
         stream: &Arc<CudaStream>,
         model: &Qwen4Model,
         placements: Vec<ImagePlacement>,
-        rows: CudaSlice<f32>,
+        read: usize,
+        rows: Option<CudaSlice<f32>>,
         widest: usize,
     ) -> Result<(), Qwen4Error> {
-        if !self.accept_images(model, &placements, rows.len())? {
+        let floats = rows.as_ref().map_or(0, |rows| rows.len());
+        let Some(first) = self.accept_images(model, &placements, read, floats)? else {
             self.images = None;
             return Ok(());
-        }
+        };
         let blocks_most = widest / model.indexer.block + 1;
         self.images = Some(Images {
             placements,
+            first,
             rows,
             d_rows: Cuda::alloc_zeros::<i32>(stream, 3 * widest).map_err(err)?,
             d_blocks: Cuda::alloc_zeros::<i32>(stream, 3 * blocks_most).map_err(err)?,
@@ -131,13 +138,16 @@ impl Images {
         t: usize,
         hidden: usize,
     ) -> Result<(), Qwen4Error> {
+        let Some(rows) = &self.rows else {
+            return Ok(());
+        };
         let mut first_row = 0usize;
-        for image in &self.placements {
+        for image in &self.placements[self.first..] {
             let (from, to) = (image.start.max(at), image.end().min(at + t));
             if from < to {
                 Cuda::copy(
                     stream,
-                    &self.rows,
+                    rows,
                     (first_row + from - image.start) * hidden,
                     embedding,
                     (from - at) * hidden,

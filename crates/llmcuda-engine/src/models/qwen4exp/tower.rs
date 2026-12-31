@@ -75,14 +75,21 @@ impl Tower {
         }
     }
 
-    /// Encode `images` into one device buffer, their rows end to end in
-    /// order, `[tokens][projection]`.
+    /// The rows of those of `images` that a prefill from `read` reads, end to
+    /// end in order in one device buffer, `[tokens][projection]`. `None` if it
+    /// reads none.
     pub(super) fn encode(
         &mut self,
         ctx: &Arc<Context>,
         stream: &Arc<Stream>,
         images: &[SequenceImage],
-    ) -> Result<Buffer<f32>, RuntimeError> {
+        read: usize,
+    ) -> Result<Option<Buffer<f32>>, RuntimeError> {
+        let needed = || images.iter().filter(|i| i.is_read_from(read));
+        let total: usize = needed().map(|i| i.placement.tokens()).sum();
+        if total == 0 {
+            return Ok(None);
+        }
         let mut built;
         let tower = match self {
             Self::Resident(tower) => &mut **tower,
@@ -97,24 +104,29 @@ impl Tower {
         };
         let merge = tower.config().spatial_merge;
         let hidden = tower.config().projection_dim as usize;
-        let total: usize = images.iter().map(|i| i.placement.tokens()).sum();
         let mut rows = Device::alloc_zeros::<f32>(stream, total * hidden)?;
         let mut row = 0usize;
-        for image in images {
-            let (mh, mw) = (image.image.grid_h / merge, image.image.grid_w / merge);
-            if (image.placement.grid_h, image.placement.grid_w) != (mh, mw) {
-                return Err(RuntimeError::ImagePlacement(format!(
-                    "placement grid {}x{} does not match the preprocessed {mh}x{mw}",
-                    image.placement.grid_h, image.placement.grid_w
-                )));
-            }
-            let out = tower.encode(&image.image).map_err(failed)?;
+        for image in needed() {
+            check(image, merge)?;
             let tokens = image.placement.tokens();
+            let out = tower.encode(&image.image).map_err(failed)?;
             Device::copy(stream, out, 0, &mut rows, row * hidden, tokens * hidden)?;
             row += tokens;
         }
         // The rows are whole before an on-demand tower's buffers go.
         Device::synchronize(stream)?;
-        Ok(rows)
+        Ok(Some(rows))
     }
+}
+
+/// That `image` has the place its patches make, `merge` to a token's edge.
+fn check(image: &SequenceImage, merge: u32) -> Result<(), RuntimeError> {
+    let (mh, mw) = (image.image.grid_h / merge, image.image.grid_w / merge);
+    if (image.placement.grid_h, image.placement.grid_w) != (mh, mw) {
+        return Err(RuntimeError::ImagePlacement(format!(
+            "placement grid {}x{} does not match the preprocessed {mh}x{mw}",
+            image.placement.grid_h, image.placement.grid_w
+        )));
+    }
+    Ok(())
 }

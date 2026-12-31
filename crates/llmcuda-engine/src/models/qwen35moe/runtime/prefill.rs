@@ -97,14 +97,16 @@ pub(super) fn prefill_pass_in<'a>(
 }
 
 impl Qwen35MoeRuntime {
-    /// Encode a request's images through the vision tower into one device
-    /// buffer, embeddings concatenated in placement order.
+    /// The embeddings of a request's images in one device buffer,
+    /// concatenated in placement order. Those of an image that ends by position `read`, where the prefill
+    /// begins, are left as zeros: no pass reads them.
     ///
     /// This is the only per-request device allocation in the engine, and it
     /// happens at admission — never on the per-step path rule 6 governs.
     pub(super) fn encode_images(
         &mut self,
         images: &[SequenceImage],
+        read: usize,
     ) -> Result<Option<cudarc::driver::CudaSlice<f32>>, RuntimeError> {
         if images.is_empty() {
             return Ok(None);
@@ -116,6 +118,10 @@ impl Qwen35MoeRuntime {
         let embeds = Cuda::alloc_zeros::<f32>(&self.stream, total * hidden)?;
         let mut row = 0usize;
         for img in images {
+            if !img.is_read_from(read) {
+                row += img.placement.tokens();
+                continue;
+            }
             let (mh, mw) = (img.image.grid_h / merge, img.image.grid_w / merge);
             if (img.placement.grid_h, img.placement.grid_w) != (mh, mw) {
                 return Err(RuntimeError::ImagePlacement(format!(

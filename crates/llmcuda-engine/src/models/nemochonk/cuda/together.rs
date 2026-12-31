@@ -12,7 +12,7 @@ use smallvec::SmallVec;
 
 use super::layer::Turn;
 use super::model::NemoModel;
-use super::pass::NemoPass;
+use super::pass::{NemoPass, Wanted};
 use super::state::NemoState;
 use super::{Res, err};
 
@@ -44,7 +44,7 @@ impl NemoPass {
             &mut turns,
             tokens,
             &[],
-            rows,
+            Wanted::Rows(rows),
             None,
             false,
             None,

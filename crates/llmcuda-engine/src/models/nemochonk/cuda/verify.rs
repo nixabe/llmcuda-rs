@@ -16,7 +16,7 @@ use smallvec::SmallVec;
 
 use super::layer::Turn;
 use super::model::NemoModel;
-use super::pass::NemoPass;
+use super::pass::{NemoPass, Wanted};
 use super::state::{NemoCheckpoint, NemoState};
 use super::weights::is_narrow;
 use super::{Res, err};
@@ -111,14 +111,14 @@ impl NemoPass {
         let turns = states.iter_mut().zip(rows);
         let turns = turns.map(|(state, &rows)| Turn { state, rows });
         let mut turns: SmallVec<[Turn<'_>; GEMV_MAX_ROWS]> = turns.collect();
-        let logits = tokens.len();
+        let wanted = Wanted::Rows(tokens.len());
         self.advance(
             stream,
             model,
             &mut turns,
             tokens,
             &[],
-            logits,
+            wanted,
             None,
             true,
             None,

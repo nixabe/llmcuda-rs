@@ -44,6 +44,24 @@ pub(in crate::models::nemochonk) struct Given<'a> {
 /// A token for each row of a narrow pass.
 pub type Chosen = SmallVec<[i32; GEMV_MAX_ROWS]>;
 
+/// What is wanted of a pass's rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Wanted {
+    /// What the ones after them read of them: the caches and the states.
+    Cache,
+    /// The head's input of each too, and the logits of the last so many.
+    Rows(usize),
+}
+
+impl Wanted {
+    pub(super) const fn logits(self) -> usize {
+        match self {
+            Self::Cache => 0,
+            Self::Rows(logits) => logits,
+        }
+    }
+}
+
 /// The memory of passes of up to a width, and the last one's results.
 pub struct NemoPass {
     pub(super) width: usize,
@@ -118,8 +136,9 @@ impl NemoPass {
     ) -> Res<()> {
         let rows = tokens.len();
         let turns = &mut [Turn { state, rows }];
+        let wanted = Wanted::Rows(logits);
         self.advance(
-            stream, model, turns, tokens, given, logits, tap, false, None,
+            stream, model, turns, tokens, given, wanted, tap, false, None,
         )
     }
 
@@ -135,12 +154,12 @@ impl NemoPass {
         turns: &mut [Turn<'_>],
         tokens: &[u32],
         given: &[Given<'_>],
-        logits: usize,
+        wanted: Wanted,
         mut tap: Option<Tap<'_>>,
         keep: bool,
         mut aid: Option<Aid<'_>>,
     ) -> Res<()> {
-        let rows = tokens.len();
+        let (rows, logits) = (tokens.len(), wanted.logits());
         self.open(model, turns, tokens, logits)?;
         self.embed(model, tokens, given)?;
         let embeddings = core::mem::take(&mut self.embeddings);
@@ -150,7 +169,7 @@ impl NemoPass {
         self.enter(stream, model, 0, rows, aid.as_mut())?;
         let mut at = 0;
         for l in 0..model.layers.len() {
-            let run = Run::of_turns(model, turns, l, keep.then_some(at));
+            let run = Run::of_turns(model, turns, l, keep.then_some(at), wanted);
             at += run.recurrent_floats();
             self.layer(stream, model, run, rows, &mut tap, aid.as_mut())?;
         }

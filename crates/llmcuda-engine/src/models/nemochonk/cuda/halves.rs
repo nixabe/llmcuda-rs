@@ -30,7 +30,7 @@ use smallvec::{SmallVec, smallvec};
 use super::cards::{NemoCards, Rows, one_and_other};
 use super::layer::{Phase, Run, Share, Then, Turn};
 use super::model::NemoModel;
-use super::pass::{Given, NemoPass};
+use super::pass::{Given, NemoPass, Wanted};
 use super::sequence::NemoSequence;
 use super::{Res, err};
 
@@ -96,11 +96,11 @@ impl NemoCards {
         rows: Rows<'_, '_>,
         tokens: &[u32],
         given: &[Given<'_>],
-        logits: usize,
+        wanted: Wanted,
         keep: bool,
         shared: bool,
     ) -> Res<()> {
-        let count = tokens.len();
+        let (count, logits) = (tokens.len(), wanted.logits());
         let mut turns: SmallVec<[SmallVec<[Turn<'_>; GEMV_MAX_ROWS]>; 2]> = SmallVec::new();
         turns.resize_with(self.cards.len(), SmallVec::new);
         for (sequence, &rows) in rows.sequences.iter_mut().zip(rows.each) {
@@ -131,7 +131,7 @@ impl NemoCards {
                 stream: &card.stream,
                 model: &card.model,
                 pass: &mut card.pass,
-                run: Run::of_turns(&card.model, turns, l, kept),
+                run: Run::of_turns(&card.model, turns, l, kept, wanted),
             });
             let mut halves: SmallVec<[_; 2]> = halves.collect();
             at += halves[0].run.recurrent_floats();

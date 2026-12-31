@@ -32,7 +32,11 @@ impl NemoRuntime {
         let (tokens, rows, state) = (&self.pass_tokens, usize::from(pick), &mut seq.state);
         let (from, hidden) = (state.position(), self.cards.hidden());
         let given = seq.image_rows.within(from, tokens.len(), hidden);
-        self.cards.run_given(state, tokens, &given, rows, None)?;
+        // The block goes over the trunk's rows, picked from or not.
+        match pick || self.drafting.is_some() {
+            true => self.cards.run_given(state, tokens, &given, rows, None)?,
+            false => self.cards.read_given(state, tokens, &given)?,
+        }
         drop(given);
         seq.image_rows.keep_from(from + tokens.len(), hidden);
         let chosen = if !pick {

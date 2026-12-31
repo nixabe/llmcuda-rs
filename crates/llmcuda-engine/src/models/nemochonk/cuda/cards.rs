@@ -28,7 +28,7 @@ use super::joint::Joints;
 use super::layer::Turn;
 use super::model::NemoModel;
 use super::mtp::NemoMtp;
-use super::pass::{Chosen, Given, NemoPass, Tap};
+use super::pass::{Chosen, Given, NemoPass, Tap, Wanted};
 use super::sequence::NemoSequence;
 use super::share::{Aid, Sharing};
 use super::verify::DRAFTED_TOGETHER;
@@ -238,7 +238,28 @@ impl NemoCards {
             sequences: &mut [sequence],
             each: &[tokens.len()],
         };
-        self.advance(rows, tokens, given, logits, tap, false)
+        self.advance(rows, tokens, given, Wanted::Rows(logits), tap, false)
+    }
+
+    /// Run `tokens`, a piece of a prompt, at the next positions of `sequence`
+    /// for nothing but what the ones after them read. Neither
+    /// [`Self::hidden_rows`] nor [`Self::follow`] has anything of them then.
+    pub fn read(&mut self, sequence: &mut NemoSequence, tokens: &[u32]) -> Res<()> {
+        self.read_given(sequence, tokens, &[])
+    }
+
+    /// [`Self::read`] with some rows' embeddings `given`.
+    pub(super) fn read_given(
+        &mut self,
+        sequence: &mut NemoSequence,
+        tokens: &[u32],
+        given: &[Given<'_>],
+    ) -> Res<()> {
+        let rows = Rows {
+            sequences: &mut [sequence],
+            each: &[tokens.len()],
+        };
+        self.advance(rows, tokens, given, Wanted::Cache, None, false)
     }
 
     /// Run the next token of each of `sequences`, at most
@@ -249,7 +270,8 @@ impl NemoCards {
         let each = each.get(..sequences.len());
         let each = each.ok_or_else(|| err(format!("{} sequences together", sequences.len())))?;
         let rows = Rows { sequences, each };
-        self.advance(rows, tokens, &[], tokens.len(), None, false)
+        let wanted = Wanted::Rows(tokens.len());
+        self.advance(rows, tokens, &[], wanted, None, false)
     }
 
     /// Run `tokens`, `each` so many of `sequences`, and leave every row's
@@ -268,7 +290,8 @@ impl NemoCards {
             return Err(err("a pass that keeps no rows' states"));
         }
         let rows = Rows { sequences, each };
-        self.advance(rows, tokens, &[], tokens.len(), None, true)
+        let wanted = Wanted::Rows(tokens.len());
+        self.advance(rows, tokens, &[], wanted, None, true)
     }
 
     /// Whether a narrow pass that begins now is to be shared: a card in the
@@ -347,14 +370,15 @@ impl NemoCards {
         rows: Rows<'_, '_>,
         tokens: &[u32],
         given: &[Given<'_>],
-        logits: usize,
+        wanted: Wanted,
         mut tap: Option<Tap<'_>>,
         keep: bool,
     ) -> Res<()> {
         let narrow = tokens.len() <= GEMV_MAX_ROWS;
-        let shared = narrow && logits == tokens.len() && tap.is_none() && self.shares();
+        let all = wanted.logits() == tokens.len();
+        let shared = narrow && all && tap.is_none() && self.shares();
         if self.joints.is_some() {
-            let done = self.advance_halves(rows, tokens, given, logits, keep, shared);
+            let done = self.advance_halves(rows, tokens, given, wanted, keep, shared);
             return self.passed(done, narrow);
         }
         for i in 0..self.cards.len() {
@@ -373,7 +397,7 @@ impl NemoCards {
                 .zip(other)
                 .map(|(sharing, other)| sharing.aid(i, other, tokens.len()));
             let done = (card.pass).advance(
-                stream, model, &mut turns, tokens, given, logits, tap, keep, aid,
+                stream, model, &mut turns, tokens, given, wanted, tap, keep, aid,
             );
             if shared && done.is_err() {
                 return self.settled(done);

@@ -24,10 +24,12 @@ use llmcuda_cuda::Cuda;
 use llmcuda_engine::cache::buffer::Home;
 use llmcuda_engine::models::nemochonk::cuda::{NemoCards, NemoMtp, NemoSave, NemoSequence};
 use llmcuda_gguf::GgufFile;
-use llmcuda_model::{KvCacheType, ModelConfig};
+use llmcuda_model::{KvCacheType, ModelConfig, NemoConfig};
 
 /// Attention, a dense block, mixers alone and routed experts.
 const LAYERS: usize = 10;
+/// So many of them end with one that attends.
+const ATTENDS: usize = 8;
 const WIDTH: usize = 512;
 /// Past the positions an attention row reads.
 const PROMPT: usize = 2500;
@@ -221,6 +223,33 @@ fn by_layer(
     (rig.logits, rig.drafts)
 }
 
+/// The logits of a prompt's last rows, a pass of many and one of two, behind
+/// `pieces` of it that are read whole or for their caches alone.
+fn behind(cards: &mut NemoCards, pieces: &[usize], whole: bool) -> Vec<Vec<f32>> {
+    let prompt = tokens(1, PROMPT);
+    let mut sequence = (cards.sequence(CAPACITY, KvCacheType::F16, false)).unwrap();
+    let mut rest = &prompt[..];
+    for &rows in pieces {
+        let (piece, after) = rest.split_at(rows);
+        match whole {
+            true => cards.run(&mut sequence, piece, 0, None),
+            false => cards.read(&mut sequence, piece),
+        }
+        .unwrap();
+        rest = after;
+    }
+    let (many, two) = rest.split_at(rest.len() - 2);
+    let mut ends = Vec::new();
+    for piece in [many, two] {
+        cards.run(&mut sequence, piece, 1, None).unwrap();
+        let mut logits = vec![0.0; cards.vocab()];
+        cards.logits(0, &mut logits).unwrap();
+        assert!(logits.iter().all(|v| v.is_finite()));
+        ends.push(logits);
+    }
+    ends
+}
+
 fn cosine(a: &[f32], b: &[f32]) -> f64 {
     let dot = |a: &[f32], b: &[f32]| -> f64 {
         let each = a.iter().zip(b).map(|(&a, &b)| f64::from(a) * f64::from(b));
@@ -326,6 +355,12 @@ fn a_pass_whose_rows_are_divided_is_the_same_pass() {
         println!("logits {row}: cosine {near:.7}");
         assert!(near > 0.995, "logits {row} at {near}");
     }
+    // Pieces the cards divide, one too short for the library, a narrow one.
+    for divide in [false, true] {
+        cards.divide_rows(divide);
+        let [want, got] = [true, false].map(|whole| behind(&mut cards, &[WIDE, 300, 5], whole));
+        assert!(got == want, "read for the caches, divided {divide}");
+    }
     // A matrix kept in binary16 is the one a pass makes of it: some of them,
     // and then all.
     for room in [1 << 30, usize::MAX] {
@@ -339,6 +374,31 @@ fn a_pass_whose_rows_are_divided_is_the_same_pass() {
         let made = cards.sequence(CAPACITY, cache, drafted).unwrap();
         let said: usize = cards.sequence_bytes(CAPACITY, cache, drafted).iter().sum();
         assert_eq!(said, made.bytes(), "a sequence's bytes");
+    }
+}
+
+/// What the rows after a piece of a prompt read of it is all there when the
+/// piece ends with the last layer's caches: where that layer attends and where
+/// it is recurrent, on one card and behind another.
+#[test]
+fn a_piece_read_for_its_caches_leaves_the_same() {
+    let Some((file, streams)) = there() else {
+        return;
+    };
+    let config = ModelConfig::from_gguf(&file).expect("it parses");
+    let nemo: &NemoConfig = config.get().expect("a nemochonk configuration");
+    let last = [ATTENDS, LAYERS].map(|end| nemo.is_attention(end as u32 - 1));
+    assert_eq!(last, [true, false], "a layer of either kind at the end");
+    // From one cut to the next on a card.
+    for cuts in [&[0, ATTENDS][..], &[0, LAYERS], &[0, 3, ATTENDS]] {
+        let ranges: Vec<_> = cuts.windows(2).map(|cut| cut[0]..cut[1]).collect();
+        let on = &streams[..ranges.len()];
+        let cards = NemoCards::load(on, &file, &ranges, WIDTH, CAPACITY, false);
+        let mut cards = cards.expect("the layers load");
+        let pieces = [WIDTH, WIDTH, WIDTH, 300, 5, WIDTH];
+        let [want, got] = [true, false].map(|whole| behind(&mut cards, &pieces, whole));
+        assert!(got == want, "layers {ranges:?}");
+        println!("layers {ranges:?}: the same logits");
     }
 }
 

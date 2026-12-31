@@ -88,8 +88,9 @@ pub(super) struct MixerPlan {
 impl MixerPlan {
     /// For passes of up to `width` rows over sequences of up to `capacity`
     /// positions.
-    pub(super) fn new(to: &mut Layout, dims: &Dims, width: usize, capacity: usize) -> Self {
+    pub(super) fn new(to: &mut Layout, dims: &Dims, width: usize, capacity: usize) -> Res<Self> {
         let (h, n, budget) = (dims.heads, dims.hidden, dims.budget);
+        let chunks = NemoKernels::delta_workspace(width, h)?;
         // No list is read, and no score made, while every position is.
         let sparse = capacity > budget;
         let read = to.part(width * OUT_WIDTH);
@@ -101,7 +102,7 @@ impl MixerPlan {
             gate: to.part(width * h * DELTA_VALUE),
             alpha: to.part(width * h),
             beta: to.part(width * h * DELTA_STEPS),
-            chunks: to.part(NemoKernels::delta_workspace(width, h)),
+            chunks: to.part(chunks),
         });
         let (attention, index_in) = to.over(|to| {
             let parts = AttentionParts {
@@ -119,7 +120,7 @@ impl MixerPlan {
             (parts, InputPlan::new(to, width, width, n))
         });
         let pick = if sparse { width.min(PICK_ROWS) } else { 0 };
-        Self {
+        Ok(Self {
             read,
             out,
             recurrent,
@@ -127,7 +128,7 @@ impl MixerPlan {
             index_in,
             selected: if sparse { width * budget } else { 1 },
             pick: NemoKernels::pick_workspace(pick).max(1),
-        }
+        })
     }
 
     /// Bytes allocated beside the layout's.

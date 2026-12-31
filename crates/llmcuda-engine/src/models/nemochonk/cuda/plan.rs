@@ -55,7 +55,7 @@ struct Plan {
 impl Plan {
     /// For passes of up to `width` rows over sequences of up to `capacity`
     /// positions, on a card of `sms` shader modules, `halves` of the layers.
-    fn new(dims: &Dims, width: usize, capacity: usize, sms: usize, halves: bool) -> Self {
+    fn new(dims: &Dims, width: usize, capacity: usize, sms: usize, halves: bool) -> Res<Self> {
         let n = dims.hidden;
         // The library's product computes whole tiles of rows.
         let wide = library::padded(width);
@@ -84,7 +84,7 @@ impl Plan {
             let up = to.part(width * widest);
             (up, InputPlan::new(to, width, 0, widest))
         });
-        let mixer = to.over(|to| MixerPlan::new(to, dims, wide, capacity));
+        let mixer = to.over(|to| MixerPlan::new(to, dims, wide, capacity))?;
         let parts = Kept {
             h,
             out,
@@ -96,7 +96,7 @@ impl Plan {
             up,
             embedded,
         };
-        Self {
+        Ok(Self {
             layout,
             parts,
             mixer,
@@ -105,7 +105,7 @@ impl Plan {
             x,
             routed,
             last,
-        }
+        })
     }
 }
 
@@ -151,7 +151,7 @@ impl NemoPass {
             library.plan_runs(&last).map_err(err)?;
         }
         let sms = model.hgemm.shader_modules();
-        let plan = Plan::new(&dims, width, capacity, sms, halves);
+        let plan = Plan::new(&dims, width, capacity, sms, halves)?;
         Ok(Self {
             width,
             scratch: Scratch::new(stream, plan.layout.bytes().max(least))?,
@@ -187,7 +187,7 @@ impl NemoPass {
         (least, halves): (usize, bool),
     ) -> Res<usize> {
         let dims = Dims::new(config, nemo)?;
-        let plan = Plan::new(&dims, width, capacity, sms, halves);
+        let plan = Plan::new(&dims, width, capacity, sms, halves)?;
         let experts = LowBuffers::bytes_for(&dims.experts, width).map_err(err)?;
         let library = LibraryGemm::bytes(width, &library_shapes(&dims, false)?);
         Ok(plan.layout.bytes().max(least) + plan.mixer.own_bytes() + experts + library)

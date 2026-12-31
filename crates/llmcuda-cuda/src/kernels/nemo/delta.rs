@@ -83,6 +83,60 @@ pub const DELTA_RECORD: usize = DELTA_KEY + DELTA_STEPS * (DELTA_KEY + DELTA_VAL
 /// a head has of so many. Mirror `NC_T` and `NC_WORDS` of `chunk.cuh`.
 const CHUNK_ROWS: usize = 16;
 const CHUNK_WORDS: usize = 6832;
+/// The most a grid holds along its second axis, which has a pass's chunks.
+const GRID_CHUNKS: usize = 65_535;
+
+/// A pass's rows and heads, once they are known to fit what counts them: the
+/// kernels count rows, a row's channels and a pass's heads in `i32`, and a
+/// chunk is a row of the grid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Extent {
+    rows: i32,
+    heads: i32,
+    chunks: usize,
+    /// Words of all of its chunks.
+    words: usize,
+}
+
+impl Extent {
+    fn of(rows: usize, heads: usize) -> Result<Self, InklingError> {
+        let counted = |n: usize, by: usize| n.checked_mul(by).and_then(|n| i32::try_from(n).ok());
+        let chunks = rows.div_ceil(CHUNK_ROWS);
+        if chunks > GRID_CHUNKS {
+            return Err(InklingError::Shape(
+                "a recurrent pass of over 1,048,560 rows",
+            ));
+        }
+        if counted(heads, DELTA_RECORD).is_none() || counted(rows, heads).is_none() {
+            return Err(InklingError::Shape(
+                "more recurrent heads than an i32 counts",
+            ));
+        }
+        let words = chunks
+            .checked_mul(heads)
+            .and_then(|n| n.checked_mul(CHUNK_WORDS))
+            .ok_or(InklingError::Shape("a recurrent pass past what memory has"))?;
+        Ok(Self {
+            rows: rows as i32,
+            heads: heads as i32,
+            chunks,
+            words,
+        })
+    }
+
+    /// What [`NemoKernels::delta_chain`] reads and writes.
+    fn check_chain(
+        self,
+        chunks: &CudaSlice<f32>,
+        state: &CudaSlice<f32>,
+        out: &CudaSlice<f32>,
+    ) -> Result<(), InklingError> {
+        let (rows, heads) = (self.rows as usize, self.heads as usize);
+        need("delta chunks", chunks.len(), self.words)?;
+        need("delta state", state.len(), heads * DELTA_KEY * DELTA_VALUE)?;
+        need("delta out", out.len(), rows * heads * DELTA_VALUE)
+    }
+}
 
 /// The three projections of a pass's rows, as computed: the queries
 /// `[rows][heads * 128]`, the keys and the values `[rows][3][heads][..]`.
@@ -149,9 +203,10 @@ fn check(
 }
 
 impl NemoKernels {
-    /// Floats [`Self::delta`] works in for `rows` rows.
-    pub fn delta_workspace(rows: usize, heads: usize) -> usize {
-        rows.div_ceil(CHUNK_ROWS) * heads * CHUNK_WORDS
+    /// Floats [`Self::delta`] works in for `rows` rows, or that it does not
+    /// take so many.
+    pub fn delta_workspace(rows: usize, heads: usize) -> Result<usize, InklingError> {
+        Ok(Extent::of(rows, heads)?.words)
     }
 
     /// The recurrent layer from its projections to its output projection's
@@ -163,10 +218,12 @@ impl NemoKernels {
     /// The rule's products are on the tensor cores, their operands rounded to
     /// binary16 and their sums in fp32, and so are the state it leaves and
     /// the output. How the rows are cut into passes changes their last bits.
+    /// Values and a state that binary16 does not hold are taken times a power
+    /// of two that brings them within it.
     ///
     /// `chunks` is scratch of [`Self::delta_workspace`] floats and `out` of
     /// `rows * heads *` [`DELTA_VALUE`], which is left holding the rule's own
-    /// output.
+    /// output. What does not fit is refused before the history moves.
     #[allow(clippy::too_many_arguments)]
     pub fn delta(
         &self,
@@ -181,6 +238,7 @@ impl NemoKernels {
         heads: usize,
     ) -> Result<(), InklingError> {
         let DeltaCarried { hist, state } = of;
+        Extent::of(rows, heads)?.check_chain(chunks, state, out)?;
         self.delta_chunks(stream, x, r, w, hist, chunks, rows, heads)?;
         self.delta_chain(stream, chunks, state, out, rows, heads)
     }
@@ -200,18 +258,14 @@ impl NemoKernels {
         rows: usize,
         heads: usize,
     ) -> Result<(), InklingError> {
+        let extent = Extent::of(rows, heads)?;
         let channels = heads * DELTA_RECORD;
         check(x, r, w, rows, heads)?;
         need("delta history", hist.len(), 3 * channels)?;
-        need(
-            "delta chunks",
-            chunks.len(),
-            Self::delta_workspace(rows, heads),
-        )?;
-        if rows == 0 {
+        need("delta chunks", chunks.len(), extent.words)?;
+        if extent.words == 0 {
             return Ok(());
         }
-        let (heads_i, rows_i) = (heads as i32, rows as i32);
         let mut l = Cuda::launch(stream, &self.chunk);
         l.arg(x.q)
             .arg(x.k)
@@ -223,19 +277,19 @@ impl NemoKernels {
             .arg(w.dt)
             .arg(w.a)
             .arg(chunks)
-            .arg(&heads_i)
-            .arg(&rows_i)
+            .arg(&extent.heads)
+            .arg(&extent.rows)
             .arg(&w.decay_min);
         // SAFETY: a block a head's chunk, which is its own; lengths checked
         // above.
-        unsafe { l.launch(cfg((heads, rows.div_ceil(CHUNK_ROWS), 1), 256, 0)) }?;
+        unsafe { l.launch(cfg((heads, extent.chunks, 1), 256, 0)) }?;
         let mut l = Cuda::launch(stream, &self.carry);
         l.arg(x.q)
             .arg(x.k)
             .arg(x.v)
             .arg(&mut *hist)
-            .arg(&heads_i)
-            .arg(&rows_i);
+            .arg(&extent.heads)
+            .arg(&extent.rows);
         // SAFETY: a thread a channel, after the convolution on `stream`.
         unsafe { l.launch(cfg((channels.div_ceil(256), 1, 1), 256, 0)) }?;
         Ok(())
@@ -256,19 +310,14 @@ impl NemoKernels {
         rows: usize,
         heads: usize,
     ) -> Result<(), InklingError> {
-        need(
-            "delta chunks",
-            chunks.len(),
-            Self::delta_workspace(rows, heads),
-        )?;
-        need("delta state", state.len(), heads * DELTA_KEY * DELTA_VALUE)?;
-        need("delta out", out.len(), rows * heads * DELTA_VALUE)?;
-        if rows == 0 {
+        let extent = Extent::of(rows, heads)?;
+        extent.check_chain(chunks, state, out)?;
+        if extent.words == 0 {
             return Ok(());
         }
-        let (heads_i, rows_i) = (heads as i32, rows as i32);
         let mut l = Cuda::launch(stream, &self.chain);
-        l.arg(chunks).arg(state).arg(out).arg(&heads_i).arg(&rows_i);
+        l.arg(chunks).arg(state).arg(out);
+        l.arg(&extent.heads).arg(&extent.rows);
         // SAFETY: a block a head, which has its own state and columns of the
         // output; every length checked above.
         unsafe { l.launch(cfg((heads, 1, 1), 256, 0)) }?;
@@ -289,6 +338,7 @@ impl NemoKernels {
         rows: usize,
         heads: usize,
     ) -> Result<(), InklingError> {
+        let extent = Extent::of(rows, heads)?;
         let n = heads * DELTA_VALUE;
         need("gated norm x", x.len(), rows * n)?;
         g.check(rows, heads)?;
@@ -306,11 +356,11 @@ impl NemoKernels {
             address(out16.as_deref(), stream),
             address(out32.as_deref(), stream),
         );
-        let (heads_i, rows_i, null) = (heads as i32, rows as i32, 0u64);
+        let null = 0u64;
         let mut l = Cuda::launch(stream, &self.gated_norm);
         l.arg(x).arg(g.gate).arg(g.norm).arg(&a16).arg(&a32);
         push_planes(&mut l, &planes, &null);
-        l.arg(&heads_i).arg(&rows_i).arg(&g.eps);
+        l.arg(&extent.heads).arg(&extent.rows).arg(&g.eps);
         // SAFETY: a warp a head of a row, lengths checked above; the
         // outputs are borrowed to here.
         unsafe { l.launch(cfg(((rows * heads).div_ceil(8), 1, 1), 256, 0)) }?;
@@ -339,6 +389,10 @@ impl NemoKernels {
         if runs.is_empty() || runs.len() > GEMV_MAX_ROWS {
             return Err(InklingError::Shape("the rows of a few sequences"));
         }
+        let every = runs
+            .iter()
+            .try_fold(0usize, |rows, run| rows.checked_add(run.rows));
+        let extent = Extent::of(every.unwrap_or(usize::MAX), heads)?;
         let (mut arg, mut rows) = (RunsArg::default(), 0);
         for (i, run) in runs.iter_mut().enumerate() {
             run.of.check(heads)?;
@@ -372,7 +426,7 @@ impl NemoKernels {
             return Ok(());
         }
         let a32 = address(out32.as_deref(), stream);
-        let (heads_i, null) = (heads as i32, 0u64);
+        let null = 0u64;
         let mut l = Cuda::launch(stream, &self.turn);
         l.arg(x.q)
             .arg(x.k)
@@ -388,7 +442,7 @@ impl NemoKernels {
             .arg(g.norm)
             .arg(&a32);
         push_planes(&mut l, &planes, &null);
-        l.arg(&heads_i).arg(&w.decay_min).arg(&g.eps);
+        l.arg(&extent.heads).arg(&w.decay_min).arg(&g.eps);
         l.arg(&kept_at).arg(&apart);
         // SAFETY: a block a head of a sequence, of its state, its history and
         // its rows, and of what is kept of each; the sequences' are not each
@@ -396,5 +450,54 @@ impl NemoKernels {
         // outputs borrowed to here.
         unsafe { l.launch(cfg((heads, runs.len(), 1), 256, 0)) }?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn refused(rows: usize, heads: usize) -> bool {
+        let refused = matches!(Extent::of(rows, heads), Err(InklingError::Shape(_)));
+        assert_eq!(NemoKernels::delta_workspace(rows, heads).is_err(), refused);
+        refused
+    }
+
+    #[test]
+    fn a_pass_has_a_chunk_for_every_sixteen_rows_begun() {
+        for (rows, chunks) in [(0, 0), (1, 1), (16, 1), (17, 2), (2048, 128), (2049, 129)] {
+            let extent = Extent::of(rows, 24).unwrap();
+            let count = (extent.rows as usize, extent.heads, extent.chunks);
+            assert_eq!(count, (rows, 24, chunks));
+            assert_eq!(extent.words, chunks * 24 * CHUNK_WORDS);
+            assert_eq!(
+                NemoKernels::delta_workspace(rows, 24).unwrap(),
+                extent.words
+            );
+        }
+    }
+
+    #[test]
+    fn a_pass_of_more_chunks_than_a_grid_has_rows_is_refused() {
+        let most = GRID_CHUNKS * CHUNK_ROWS;
+        assert_eq!(most, 1_048_560);
+        assert_eq!(Extent::of(most, 24).unwrap().chunks, 65_535);
+        for rows in [most + 1, 1 << 31, 1 << 32, usize::MAX - 14, usize::MAX] {
+            assert!(refused(rows, 24), "{rows} rows");
+            assert!(refused(rows, 0), "{rows} rows of no head");
+        }
+    }
+
+    #[test]
+    fn heads_whose_channels_an_i32_does_not_count_are_refused() {
+        let most = i32::MAX as usize / DELTA_RECORD;
+        assert_eq!(Extent::of(1, most).unwrap().heads as usize, most);
+        for heads in [most + 1, 1 << 31, 1 << 32, 1 << 57, usize::MAX] {
+            assert!(refused(1, heads), "{heads} heads");
+            assert!(refused(0, heads), "{heads} heads of no row");
+        }
+        // Each fits, and the two together do not.
+        assert!(!refused(1_048_560, 2048));
+        assert!(refused(1_048_560, 2049));
     }
 }

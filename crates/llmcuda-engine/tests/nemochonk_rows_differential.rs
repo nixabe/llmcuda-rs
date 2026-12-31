@@ -542,7 +542,7 @@ impl Recurrent {
                 k.delta_narrow(stream, x, rates, w, g, runs, kept, o, to, h)
                     .unwrap();
             } else {
-                let mixed = NemoKernels::delta_workspace(rows, h);
+                let mixed = NemoKernels::delta_workspace(rows, h).unwrap();
                 let mut mixed = Cuda::alloc_zeros::<f32>(stream, mixed).unwrap();
                 let mut read = Cuda::alloc_zeros::<f32>(stream, rows * n).unwrap();
                 k.delta(stream, x, rates, w, of, &mut mixed, &mut read, rows, h)
@@ -864,6 +864,58 @@ fn a_wide_recurrent_pass_holds_at_any_size() {
     x.alpha[..heads].fill(6e4);
     let start = rng.vec_f32(state, -1e6, 1e6);
     x.check_wide_from(&device, &mut rng, &[rows], 0.0, &start, WIDE);
+}
+
+/// What does not fit is refused, and nothing has moved.
+#[test]
+fn a_wide_pass_that_does_not_fit_leaves_the_history() {
+    let Some((stream, k)) = device() else {
+        return;
+    };
+    let mut rng = Xorshift64Star::new(63);
+    let (rows, heads) = (20, 3);
+    let x = Recurrent::new(&mut rng, rows, heads);
+    let on = |x: &[f32]| up(&stream, x);
+    let (q, key, v) = (on(&x.q), on(&x.k), on(&x.v));
+    let (alpha, beta) = (on(&x.alpha), on(&x.beta));
+    let (conv, dt, a) = (on(&x.conv), on(&x.dt), on(&x.a));
+    let before = rng.vec_f32(3 * heads * DELTA_RECORD, -2.0, 2.0);
+    let mut hist = on(&before);
+    let words = NemoKernels::delta_workspace(rows, heads).unwrap();
+    let state = heads * DELTA_KEY * DELTA_VALUE;
+    let out = rows * heads * DELTA_VALUE;
+    let mut run = |rows: usize, [words, state, out]: [usize; 3]| {
+        let zeros = |n: usize| Cuda::alloc_zeros::<f32>(&stream, n).unwrap();
+        let (mut chunks, mut state, mut out) = (zeros(words), zeros(state), zeros(out));
+        let x = DeltaInputs {
+            q: &q,
+            k: &key,
+            v: &v,
+        };
+        let r = DeltaRates {
+            alpha: &alpha,
+            beta: &beta,
+        };
+        let w = DeltaWeights {
+            conv: &conv,
+            dt: &dt,
+            a: &a,
+            decay_min: 0.0,
+        };
+        let of = DeltaCarried {
+            hist: &mut hist,
+            state: &mut state,
+        };
+        let done = k.delta(&stream, x, r, w, of, &mut chunks, &mut out, rows, heads);
+        (done.is_ok(), down(&stream, &hist) == before)
+    };
+    assert_eq!(run(rows, [words - 1, state, out]), (false, true));
+    assert_eq!(run(rows, [words, state - 1, out]), (false, true));
+    assert_eq!(run(rows, [words, state, out - 1]), (false, true));
+    assert_eq!(run(rows + 1, [words, state, out]), (false, true));
+    assert_eq!(run(1_048_561, [words, state, out]), (false, true));
+    assert_eq!(run(usize::MAX, [words, state, out]), (false, true));
+    assert_eq!(run(rows, [words, state, out]), (true, false));
 }
 
 /// What a pass over drafts leaves of a row that stands is what a pass that

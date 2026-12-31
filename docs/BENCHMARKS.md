@@ -4167,8 +4167,8 @@ rows, one RTX 8000, a program of its own, us:
 
 | | convolution and scan | chunks and chain | |
 | --- | ---: | ---: | ---: |
-| 12 heads, a card's of a tensor split | 293 + 1,016 | **232 + 248** | 2.7× |
-| 24 heads | 580 + 1,095 | **431 + 254** | 2.4× |
+| 12 heads, a card's of a tensor split | 293 + 1,010 | **236 + 268** | 2.6× |
+| 24 heads | 580 + 1,088 | **438 + 272** | 2.3× |
 
 What it took, in the order found:
 
@@ -4179,7 +4179,7 @@ What it took, in the order found:
 - **Little code.** The first form of the chunks' kernel, unrolled, was 13,456
   instructions and took 640 us for twelve heads. With its loads taken out it was
   still at three quarters of that, and without most of its arithmetic too at two
-  thirds: it waited for its own code. It is loops now, 2,752 instructions.
+  thirds: it waited for its own code. It is loops now, 3,040 instructions.
 - **Fewer bytes, not fewer products.** The chunks' kernel could make all that
   the chain adds, 44 KB a head and chunk; the keys, the values and the solved
   triangles are 27, for a sixth more products in the chain. The kernel is bound
@@ -4190,14 +4190,23 @@ What it took, in the order found:
   that have it.
 - **Decays are multiplied, never divided or subtracted.** Tokens with a log
   decay of -50,000 are in real text.
-- **Everything times a power of two.** Values and a state that binary16 holds can
+- **Everything times powers of two.** Values and a state that binary16 holds can
   be too far apart for it: 40,000 where the state has -40,000 is a correction of
   40,000 at the rate one half, by way of a difference of 80,000, which was
-  infinite and then no number, in its neighbours too. The rule is linear, so a
-  warp takes its columns and their values times one power of two. That it can
-  choose before the first chunk: a step adds no more to the square of a column's
-  norm than the square of its value, so a pass of 2,048 rows adds at most 78
-  times the largest. It costs 16 us of the 480 above and 19 of the 685.
+  infinite and then no number, in its neighbours too. The rule is linear, so what
+  is multiplied may be times a power of two, a chunk three: of the state as it is
+  read, of the differences, and of the state as it is left. They come from bounds
+  that are kept from chunk to chunk: a step adds no more to the square of a
+  column's norm than the square of its value, so sixteen tokens add at most seven
+  times the largest. That a chunk has its own is what a state that is forgotten
+  asks for. One for the whole pass was 20 us less, and a state of ten million left
+  nothing of the values behind it.
+- **What no power of two mends is walked.** Where a great decay lies within a
+  chunk, tokens of two sizes share the product that solves it. The two bounds say
+  so, and that chunk goes a token at a time in fp32, as does one whose state
+  grows, which the model has none of: 17 us and not 2. In six layers' real inputs
+  the bounds are never more than 64 apart, and 1,024 is where the walk begins; in
+  the ten prompts of text below no chunk was walked.
 - **One loop for the warps that bring and those that work.** They meet at one
   barrier, which all reach. A load that is made only if a lane has something to
   load keeps its registers for as long as the loop runs, for all warps: 44 of
@@ -4205,7 +4214,7 @@ What it took, in the order found:
 
 The operands are rounded to binary16 once each and the state is added to in
 fp32. Against the reference in fp64, six layers' real inputs, the output is
-within 9e-4 of its largest value and the state within 4e-4, one less the cosine
+within 7e-4 of its largest value and the state within 3e-4, one less the cosine
 at most 8e-8 and 6e-8. That is the size of what the next product does to the
 output, which reads it in binary16. It was not seen to add up: on the random
 inputs of `nemochonk_rows_differential` a pass of 4,000 rows is as near as one
@@ -4219,7 +4228,7 @@ or 32,768, `MXFP4_MOE`, against the scan:
 | --- | ---: | ---: | ---: |
 | the scan | | 1.6120 | |
 | the scan, prompts in passes of 1,024 and not 2,048 | 8.2e-4 | 1.6121 | 98.5% |
-| chunks | 9.8e-4 | 1.6124 | 98.6% |
+| chunks | 9.2e-4 | 1.6114 | 98.7% |
 
 `bench_nemo_mtp`, `MXFP4_MOE` with `q8_0` caches and the MTP block loaded, three
 loads of each in turns, two readings a load and one of the longest, tok/s; the
@@ -4227,12 +4236,12 @@ gain is that of the medians:
 
 | Prompt | Split by | before | after | |
 | ---: | --- | ---: | ---: | ---: |
-| 16,380 | tensor | 7,258–7,327 | **7,727–7,817** | +6.9% |
-| 16,380 | layer | 7,354–7,468 | **7,820–7,927** | +6.2% |
-| 32,764 | tensor | 7,258–7,348 | **7,666–7,898** | +6.6% |
-| 32,764 | layer | 7,881–7,955 | **8,375–8,442** | +6.4% |
-| 262,140 | tensor | 6,901–6,942 | **7,380–7,382** | +6.7% |
-| 262,140 | layer | 7,811–7,813 | **8,265–8,270** | +5.9% |
+| 16,380 | tensor | 7,219–7,288 | **7,667–7,799** | +6.2% |
+| 16,380 | layer | 7,347–7,409 | **7,726–7,830** | +5.3% |
+| 32,764 | tensor | 7,241–7,332 | **7,693–7,802** | +6.6% |
+| 32,764 | layer | 7,811–7,904 | **8,262–8,362** | +5.8% |
+| 262,140 | tensor | 6,912–6,938 | **7,345–7,372** | +6.2% |
+| 262,140 | layer | 7,813–7,832 | **8,251–8,272** | +5.6% |
 
 A pass of one to six rows, which has none of it, takes what it did.
 
@@ -5234,8 +5243,9 @@ Each row gives the decisive measurement and why it lost.
 | The same scan of half the heads with four columns a warp and twice the warps, so that more of the card works on it | Prompts of 32,768, one run each: 5,862–5,875 tok/s against 5,874–**5,915** with eight. The experts beside it lose the room that it takes. |
 | `nemochonk` chunks (WHY) that make all the chain adds, the 48 steps of one solved whole | One layer, 12 heads, 2,048 rows, us: 505 and 262 for the chain, against **226 and 241**. By its phases a quarter of a block's time was the inverse, on two of its eight warps, and it writes 44 KB a chunk and not 27. |
 | `nemochonk` chain (WHY) with the state read in two planes of binary16 in place of one | **In numpy, not built**, six layers' real inputs: the output 2.5e-4 to 1.1e-3 from the reference's and not 3.8e-4 to 9.7e-4, one less the cosine down by 8 to 43%. What is left is the rounding of the corrections, and the output is rounded behind it as much. |
-| `nemochonk` chain (WHY) with a power of two for every chunk, from the state's decay and the values so far, in place of one for the pass | One layer, 12 heads, 2,048 rows, us of the chain: 266 and 297 with the bounds kept by the warps that bring, in two orders of the loads, against **248**; kept by those that work, before the loop was as it is, 266 and 286. It takes registers from the loads that are made ahead. What it would gain is where a state of some 2^20 times the values is forgotten within a pass. |
-| `nemochonk` chunks (WHY) whose values have a power of two for every two tokens and not four | The same, us of the chunks: 244 against **232**. It is the wait for the largest of sixteen lanes, eight times and not four. |
+| `nemochonk` chain (WHY) with one power of two for a whole pass, from its largest value and the state it begins with | One layer, 12 heads, 2,048 rows, us of the chain: 247 against **268**. It holds no state that is forgotten: from 1e7, and values of 1 behind a decay to nothing, a step of 0.37 came out as 0, for the values' own share of that power is no longer a binary16. |
+| `nemochonk` chunks (WHY) that take the largest value of each of four tokens over sixteen lanes in sixteen shuffles, and not in four of the exponents, four to a word | The same, us of the chunks: 251 against **236**; without any 230. |
+| `nemochonk` chain (WHY) that asks for the next chunk's values behind the products that add to the state, where both of its ways meet, and not before them | The same, us of the chain: 300 against **268**. |
 | `nemochonk` chunks (WHY) with the table of decays 17, 18, 20 or 24 words a row and not 16, so that a column is not all in two banks | The same, us of the chunks: 231 to 233 for each and **231 to 232** as it is; with 24 heads 430 to 431 for all. |
 | `nemochonk` single narrow products of two to four rows with four matrix rows a warp, as the stacks have (WHY) | Ms a pass, tensor split: 8.34, 9.95 and 11.90 → **8.24, 9.97 and 11.87**: noise. They are done in one length of tile all the same, for one kernel in place of two. |
 | `nemochonk` stacks of narrow products (WHY) with kernels of their own for a file whose matrices are all Q8_0 (`MXFP4_MOE`), without the other formats, so that a thread has 64 to 80 registers in place of 128 to 168 and a processor twice the blocks at once | `MXFP4_MOE`, ms a pass of one to four rows, tensor split, two loads of each in the order old, new, new, old and three rounds a load, medians: **7.05, 8.13, 9.13, 10.29** as it is, 7.13, 8.25, 9.27, 10.76 with them; the same bits. nsys, a recurrent layer's projections 58.6 → 63.6 us at one row and 63.5 → 79.4 at four, the head 662 → 674 and 678 → 734. The head was at 94 to 96% of the bus already. More blocks at once put no more on it, and most likely crowd each other's activations out of L1, as `h4_gemv`'s do. Kernels that take more registers for fewer blocks are what gains (WHY). |

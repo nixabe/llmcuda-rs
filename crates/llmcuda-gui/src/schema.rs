@@ -148,6 +148,7 @@ impl Section {
                     "decode_share",
                     "watermark",
                     "image_max_tokens",
+                    "image_cache_ram",
                     "mmproj_on_demand",
                     "decision_max_tokens",
                 ],
@@ -213,6 +214,7 @@ fn label(id: &str, long: &str) -> String {
         "decode_share" => "Time kept for decodes beside a prompt (%)",
         "watermark" => "Admission headroom",
         "image_max_tokens" => "Tokens per image",
+        "image_cache_ram" => "Image cache RAM",
         "mmproj_on_demand" => "Vision tower on demand",
         "decision_max_tokens" => "Decision prompt length",
         "jinja" => "Model's chat template",
@@ -310,7 +312,7 @@ impl Field {
         let known = target.architecture()?;
         let id = self.id.as_str();
         let takes: fn(&Features) -> bool = match id {
-            "mmproj" | "image_max_tokens" => |f| f.images,
+            "mmproj" | "image_max_tokens" | "image_cache_ram" => |f| f.images,
             "mmproj_on_demand" => |f| f.vision_on_demand,
             "host_embeddings" => |f| f.host_embeddings,
             "cache_type_swa" => |f| f.ring_q8,

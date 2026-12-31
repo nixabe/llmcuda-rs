@@ -274,6 +274,7 @@ impl AppState {
                     wrap,
                     row_ends,
                     video,
+                    recent: vision::VisionServing::recent(serving.recent_bytes),
                 }))
             })
             .transpose()?;

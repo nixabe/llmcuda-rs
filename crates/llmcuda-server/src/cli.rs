@@ -148,6 +148,21 @@ pub struct Args {
     #[arg(long, env = "LLMCUDA_IMAGE_MAX_TOKENS", default_value_t = 1024)]
     pub image_max_tokens: u32,
 
+    /// Host memory for images lately seen (e.g. 2GiB): half for them as they
+    /// were read, half for what the vision tower made of them, both across all
+    /// workers. A conversation sends its images again with every turn, and one
+    /// whose cache was given up has all of them encoded again; from here they
+    /// are neither read nor encoded twice. An image of 1,024 tokens is about
+    /// 10 MiB of either half. 0 keeps none, `full` all
+    #[arg(
+        long,
+        env = "LLMCUDA_IMAGE_CACHE_RAM",
+        value_name = "SIZE",
+        default_value = "1GiB",
+        value_parser = crate::size::parse_bytes
+    )]
+    pub image_cache_ram: u64,
+
     /// Decision models only: the longest `/v1/systemone` prompt, in tokens.
     /// A longer state is truncated to fit, as the model's reference encoder
     /// does; the decision head's workspace is sized for this many positions.

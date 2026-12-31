@@ -56,7 +56,12 @@ fn each_architecture_greys_out_the_others_options() {
     }
 
     let qwen4 = refused(&target("qwen4exp", true));
-    for id in ["mmproj", "image_max_tokens", "mmproj_on_demand"] {
+    for id in [
+        "mmproj",
+        "image_max_tokens",
+        "image_cache_ram",
+        "mmproj_on_demand",
+    ] {
         assert!(!has(&qwen4, id), "{id} is qwen4exp's on HIP");
         let cuda = refused(&target("qwen4exp", false));
         assert!(!has(&cuda, id), "{id} is qwen4exp's on CUDA");

@@ -168,6 +168,32 @@ and 33. A short prompt waits little: on `hy_v4_flash`, beside a session that
 writes, the first token came after 0.19 s for 300 tokens of prompt, as with no
 share, 0.72 s in place of 0.50 for 1,070, and 1.75 in place of 0.97 for 2,100.
 
+### Images go first, one a step
+
+A request's images are encoded before its prompt is read, and an encode is work
+no step limit can cut: 0.37 s for a picture of 1,000 tokens on `nemochonk`. A
+request that brings ten, or whose whole conversation of pictures has to be read
+again, would hold up everybody on the card for as long as all of them take.
+
+So a request with images takes its slot, and then waits in it. In each step
+where it would be granted prompt, the worker has one image encoded and takes the
+grant back (`Scheduler::take_back`); the request is granted the same tokens
+again in the next step, and begins when no image is left. The time an encode
+took is owed to the sessions that decode as a prompt's is (`Pace::observe_apart`),
+so they keep their share between two images, and it is no measure of what a
+token of prompt costs. One image a step is encoded however many requests have
+some. With nobody decoding there is no wait between them.
+
+Only images the request will read are encoded: not one that ends before the
+position it resumes at, which is asked again before each, and not one whose rows
+are still in host memory (`--image-cache-ram`, [CLI.md](CLI.md)). A tower that is
+on the card only while a request is admitted (`--mmproj-on-demand`, but for
+`nemochonk`) encodes all of them there, in one go.
+
+The log has a line for each request with images: how many were encoded and for
+how long, how many were remembered or resumed past, and how long after it came
+the request began.
+
 ## Rule 3: the budget-versus-block trap
 
 **Never set the per-step token budget equal to the block size.**

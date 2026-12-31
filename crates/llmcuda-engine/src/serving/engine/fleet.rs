@@ -13,9 +13,10 @@ use parking_lot::{Mutex, MutexGuard};
 
 use crate::cache::prefix::SequenceChain;
 use crate::cache::shared::SharedPrefixes;
+use crate::image::recent::Recent;
 use crate::serving::board::Board;
 use crate::serving::runtime::RuntimeError;
-use crate::serving::worker::{DeviceId, Devices, ServingConfig, Worker, WorkerId};
+use crate::serving::worker::{DeviceId, Devices, RecentRows, ServingConfig, Worker, WorkerId};
 
 /// One worker of an engine, before it has its device, or the several that
 /// share one copy of the model.
@@ -265,14 +266,19 @@ impl Engine {
         serving: Vec<(ModelConfig, ServingConfig)>,
     ) -> Result<(), (WorkerId, RuntimeError)> {
         assert_eq!(serving.len(), self.workers.len(), "one a worker");
+        let rows = serving.iter().map(|(_, serving)| serving.image_row_bytes);
+        let rows = RecentRows::new(Recent::new(rows.max().unwrap_or(0)));
+        let rows = Arc::new(rows);
         let outcomes: Vec<(WorkerId, Result<(), RuntimeError>)> = std::thread::scope(|scope| {
             let threads: Vec<_> = self
                 .workers
                 .iter()
                 .zip(serving)
                 .map(|(worker, (model, serving))| {
+                    let rows = Arc::clone(&rows);
                     scope.spawn(move || {
                         let mut worker = worker.lock();
+                        worker.share_image_rows(rows);
                         let id = worker.id();
                         (id, worker.bind_device(model_path, model, serving))
                     })

@@ -57,6 +57,7 @@ fn images_sit_between_the_prefix_and_the_state() {
         wrap: None,
         row_ends: None,
         video: None,
+        recent: VisionServing::recent(0),
     };
     // The processor's 64-token floor grows both: 96x96 -> 256x256, 8x8
     // merged tokens; 128x64 -> 384x192, 12x6.

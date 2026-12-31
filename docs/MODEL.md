@@ -703,7 +703,7 @@ image agree at cosine 0.999973 (`tests/vision_differential.rs`).
 
 With `--mmproj`, `/v1/systemone` takes `images` (see
 [API.md](API.md#image-input)). An image-bearing decision prompt runs as the
-generation path runs one: the tower encodes each image at admission, and a
+generation path runs one: the tower encodes each image before it, and a
 prefill piece that overlaps an image takes the prebuilt widths with the
 projector rows injected and per-token M-RoPE positions, not
 `Forward::run_prefix`, which refuses both. Pieces after the last image go
@@ -1037,7 +1037,7 @@ compare.
   (patch 20, 23 blocks, class token, layer scale, exact GELU, 2D rotary
   positions, a 2x2 merge and a bias-free projector to the model's width).
   An image is padded to whole 40-pixel cells, never resized below 4096
-  tokens' worth, and encoded at admission. The template renders it as a
+  tokens' worth, and encoded before its prompt is read. The template renders it as a
   block of its own, `<|message_user|><|content_image|>…<|end_message|>`,
   holding one placeholder the server expands to a token a row; in prefill
   the tower's rows stand where those tokens are, past the token
@@ -1227,7 +1227,8 @@ over that, so a step's attention does not grow with the context.
 - **Images**, on both builds (`qwen4exp/cuda/images.rs` and
   `qwen4exp/hip/images.rs`). The projector is the Qwen3.6 family's
   (`qwen3vl_merger`, 2,048 wide) and runs through the same tower
-  (`llmcuda_engine::models::qwen35moe::vision`), at admission. An image position's input is
+  (`llmcuda_engine::models::qwen35moe::vision`), before the request is admitted and only
+  for the images it does not resume past. An image position's input is
   the tower's row in place of the token's embedding, before the streams are
   made; its cache row, indexer block and n-gram window are by row as text's
   are, the n-gram embedding reading the `<|image_pad|>` the prompt holds
@@ -1557,8 +1558,10 @@ tested node by node against llama.cpp captures in
 its worst patch through block 32 (measured 5e-5), and to `1 - cosine`
 1e-2 at the output (worst measured 2.6e-3 against llama.cpp). A 1,000×600 image (735 tokens) encodes in 274 ms.
 
-A request's images are encoded at its admission, before any cache is
-taken, into one binary16 buffer it holds until its prefill has read them.
+A request's images are encoded before it is admitted, one a step
+([SCHEDULER.md](SCHEDULER.md#images-go-first-one-a-step)), and at its
+admission go into one binary16 buffer it holds until its prefill has read
+them.
 A kept sequence holds a key from each image's content hash at its
 positions, so a request is resumed only as far as its images match.
 Resident, the encoder holds 4.2 GiB; `--mmproj-on-demand` keeps its
@@ -1578,10 +1581,12 @@ convolution, on a grid of 56-pixel cells (at most 256 rows a pair) pooled
 2×2 before the shuffle. The prompt holds `<|vid_start|>`, then for each
 pair `Time: X.Xs` (its first frame's time, after `<|vid_frame_separator|>`
 for all but the first) and its rows, then `<|vid_end|>`. A clip's pairs
-are encoded at admission like images, all of them before the request's
-first prefill piece, on the device thread: a minute of video at 720p, 60
-pairs of 252 rows at 373 ms a pair, is about 22 s of encoding during
-which that card's other sequences do not step, and 0.2 GB of rows held.
+are encoded like images, a pair a step and all of them before the request's
+first prefill piece: a minute of video at 720p, 60 pairs of 252 rows at
+373 ms a pair, is about 22 s of encoding, twice that beside sequences that
+decode and keep their share of the time, and 0.4 GB of rows held in host
+memory. With `--mmproj-on-demand` they are encoded in one go at admission,
+and the card's other sequences do not step meanwhile.
 
 ## Drafting (DFlash2)
 
@@ -2172,7 +2177,7 @@ file's; the BF16 one has been run on the `Q4_K_M` model, over two cards.
 The device's tower (`nemochonk/cuda/vision`) contracts in binary16 with sums
 in fp32 and keeps its residual in fp32. It holds 1.68 GiB, its matrices in the
 file's Q8_0, each turned into binary16 where it is used (3.1 GiB of a BF16
-file), and works in the scratch of a forward pass, which no pass uses while a request is admitted. So
+file), and works in the scratch of a forward pass, which no pass uses while an image is encoded. So
 nothing is reserved for it but its weights; with `--mmproj-on-demand` not even
 those, but 0.06 GiB, the blocks passing through that scratch from page-locked
 host memory. Either way gives the same bits. The last blocks carry activations
@@ -2181,10 +2186,12 @@ within 8.2e-6 of `1 - cosine` of an fp32 reference and the output within
 2.5e-4, where llama.cpp's eight-bit rounding turns it by up to 1.6e-2
 ([ORACLE.md](ORACLE.md#its-image-tower)).
 
-A request's images are encoded at its admission and wait in host memory, where
-the embeddings of its tokens are too. A kept sequence knows an image by its
-content, so a request resumes only as far as its images are the same, and
-those it resumes past are not encoded again.
+A request's images are encoded before it is admitted, one a step
+([SCHEDULER.md](SCHEDULER.md#images-go-first-one-a-step)), and wait in host
+memory, where the embeddings of its tokens are too. A kept sequence knows an
+image by its content, so a request resumes only as far as its images are the
+same. Those it resumes past are not encoded again, nor are those that were
+encoded lately.
 
 ## Drafting (`--spec-type draft-mtp`)
 

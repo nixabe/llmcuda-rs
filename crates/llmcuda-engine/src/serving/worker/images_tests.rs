@@ -13,6 +13,7 @@ use smallvec::SmallVec;
 use super::*;
 use crate::cache::snapshots::SnapshotSlots;
 use crate::cache::{Held, PrefixCache, Prompt};
+use crate::image::recent::Recent;
 use crate::image::{ImagePlacement, SequenceImage};
 use crate::sampling::SamplingParams;
 use crate::serving::runtime::{DeviceStep, RuntimeError, RuntimeStep};
@@ -152,7 +153,8 @@ impl ModelRuntime for StandIn {
     }
 }
 
-fn worker(ahead: bool, resumes: usize) -> (Worker, Log) {
+/// A worker that keeps `kept` bytes of rows.
+fn worker(ahead: bool, resumes: usize, kept: usize) -> (Worker, Log) {
     let cache = CacheConfig::with_defaults(ModelConfig::qwen3_6_35b_a3b()).unwrap();
     let sched = SchedulerConfig::new(1024, cache.attention_block_size(), 3, 0.0, 0)
         .unwrap()
@@ -169,6 +171,7 @@ fn worker(ahead: bool, resumes: usize) -> (Worker, Log) {
     let handle = DeviceRuntimeHandle::start("test".into(), move || Ok(Box::new(model) as _));
     worker.runtime = Some(handle.expect("it starts"));
     worker.vocab = Some(8);
+    worker.share_image_rows(Arc::new(RecentRows::new(Recent::new(kept))));
     (worker, log)
 }
 
@@ -218,7 +221,7 @@ fn until(worker: &mut Worker, id: RequestId) -> Vec<DeviceStep> {
 
 #[test]
 fn an_image_is_encoded_a_step_and_the_request_begins_after_the_last() {
-    let (mut worker, log) = worker(true, 0);
+    let (mut worker, log) = worker(true, 0, 0);
     let id = ask(&mut worker, 1, &[7, 8], 1);
     for _ in 0..2 {
         let step = worker.step_device().unwrap();
@@ -243,7 +246,7 @@ fn an_image_is_encoded_a_step_and_the_request_begins_after_the_last() {
 
 #[test]
 fn a_session_that_decodes_has_its_share_of_the_time_between_images() {
-    let (mut worker, log) = worker(true, 0);
+    let (mut worker, log) = worker(true, 0, 0);
     let writes = ask(&mut worker, 1, &[], 900);
     for _ in 0..4 {
         worker.step_device().unwrap();
@@ -275,7 +278,7 @@ fn a_session_that_decodes_has_its_share_of_the_time_between_images() {
 #[test]
 fn an_image_that_is_resumed_past_is_not_encoded() {
     // To the end of the second image.
-    let (mut worker, log) = worker(true, 4 * TOKENS);
+    let (mut worker, log) = worker(true, 4 * TOKENS, 0);
     let id = ask(&mut worker, 1, &[7, 8, 9], 1);
     until(&mut worker, id);
     let log = log.lock().unwrap();
@@ -284,8 +287,27 @@ fn an_image_that_is_resumed_past_is_not_encoded() {
 }
 
 #[test]
+fn an_image_lately_encoded_is_not_encoded_again() {
+    let (mut worker, log) = worker(true, 0, 1 << 20);
+    let first = ask(&mut worker, 1, &[7, 8], 1);
+    until(&mut worker, first);
+    let again = ask(&mut worker, 2, &[7, 8, 9, 9], 1);
+    until(&mut worker, again);
+    let log = log.lock().unwrap();
+    let encoded: Vec<&Asked> = log
+        .iter()
+        .filter(|asked| matches!(asked, Asked::Encode(_)))
+        .collect();
+    assert_eq!(
+        encoded,
+        [&Asked::Encode(7), &Asked::Encode(8), &Asked::Encode(9)]
+    );
+    assert!(log.contains(&Asked::Admit(again, vec![true; 4])));
+}
+
+#[test]
 fn a_tower_that_is_there_at_admission_alone_is_asked_once() {
-    let (mut worker, log) = worker(false, 0);
+    let (mut worker, log) = worker(false, 0, 1 << 20);
     let id = ask(&mut worker, 1, &[7, 8], 1);
     let step = worker.step_device().unwrap();
     assert_eq!(step.completed.as_slice(), [id]);
@@ -294,7 +316,7 @@ fn a_tower_that_is_there_at_admission_alone_is_asked_once() {
 
 #[test]
 fn a_request_whose_image_fails_ends_and_nobody_elses() {
-    let (mut worker, _) = worker(true, 0);
+    let (mut worker, _) = worker(true, 0, 0);
     let writes = ask(&mut worker, 1, &[], 900);
     worker.step_device().unwrap();
     let fails = ask(&mut worker, 2, &[7, BROKEN], 1);
@@ -308,7 +330,7 @@ fn a_request_whose_image_fails_ends_and_nobody_elses() {
 
 #[test]
 fn a_request_cancelled_among_its_images_leaves_nothing() {
-    let (mut worker, log) = worker(true, 0);
+    let (mut worker, log) = worker(true, 0, 0);
     let id = ask(&mut worker, 1, &[7, 8, 9], 1);
     worker.step_device().unwrap();
     assert!(worker.cancel(id));

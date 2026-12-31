@@ -30,6 +30,7 @@ mod tests;
 pub use config::{DeviceId, Devices, ServingConfig, Speculation, WorkerId};
 pub use error::WorkerExecutionError;
 pub use host::Worker;
+pub(crate) use images::RecentRows;
 #[cfg(test)]
 use llmcuda_cache::config::CacheConfig;
 #[cfg(test)]

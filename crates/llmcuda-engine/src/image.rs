@@ -10,6 +10,8 @@ use std::sync::Arc;
 
 use llmcuda_kernels::vision::PreprocessedImage;
 
+pub mod recent;
+
 /// One image's placement inside a prompt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ImagePlacement {

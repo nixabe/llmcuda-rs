@@ -14,7 +14,8 @@
 //! **What a picture costs here** is some tens of milliseconds of one core —
 //! 1920 × 1080 as PNG about 80 — and a conversation sends all of its
 //! pictures again with every turn. So they are read several at once, off the
-//! threads that serve connections ([`expand`]).
+//! threads that serve connections ([`expand`]), and what was read of one is
+//! kept for the next turn ([`VisionServing::recent`]).
 //!
 //! Everything here is gated on `--mmproj`: without it, a request that
 //! carries images is refused with a 400 that names the flag, and a request
@@ -25,9 +26,10 @@ use base64::Engine as _;
 use std::hash::{Hash, Hasher};
 use std::io::Cursor;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
+use llmcuda_engine::image::recent::Recent;
 use llmcuda_engine::image::{ImagePlacement, SequenceImage};
 use llmcuda_engine::models::images::{ImageInput, PreprocessedImage, VideoInput};
 
@@ -60,6 +62,8 @@ pub struct VisionServingConfig {
     /// The most language-model tokens one image may occupy; larger images
     /// are resized down to fit.
     pub max_tokens: u32,
+    /// Bytes of host memory for images lately read.
+    pub recent_bytes: usize,
 }
 
 /// Tokenizes text, special tokens read as such.
@@ -101,10 +105,22 @@ pub(crate) struct VisionServing {
     pub(crate) row_ends: Option<(u32, u32)>,
     /// For a tower that takes video.
     pub(crate) video: Option<VideoMarkup>,
+    /// Images lately read, by what was sent. The whole of it is the key, so
+    /// that no two are ever taken for each other.
+    pub(crate) recent: Mutex<RecentImages>,
+}
+
+type RecentImages = Recent<(Sizing, Arc<[u8]>), ReadImage>;
+
+impl VisionServing {
+    /// Room for `bytes` of images lately read.
+    pub(crate) fn recent(bytes: usize) -> Mutex<RecentImages> {
+        Mutex::new(Recent::new(bytes))
+    }
 }
 
 /// Whose rule an image's size follows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Sizing {
     /// The projector's, as llama.cpp has it.
     Generation,
@@ -114,7 +130,7 @@ pub(crate) enum Sizing {
 }
 
 /// An image as its tower takes it.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct ReadImage {
     image: Arc<PreprocessedImage>,
     content_hash: u64,
@@ -181,7 +197,8 @@ impl EncodedImage {
     }
 }
 
-/// Every image of `images`, read, several at once. A video has nothing here.
+/// Every image of `images`, read: from before, or now and several at once. A
+/// video has nothing here.
 fn read_all(
     vision: &VisionServing,
     images: &[EncodedImage],
@@ -189,9 +206,20 @@ fn read_all(
 ) -> Vec<OnceLock<Result<ReadImage, String>>> {
     let started = Instant::now();
     let read: Vec<OnceLock<_>> = images.iter().map(|_| OnceLock::new()).collect();
-    let stills = images.iter().enumerate();
-    let stills = stills.filter(|(_, image)| image.video.is_none());
-    let left: Vec<usize> = stills.map(|(at, _)| at).collect();
+    let key = |image: &EncodedImage| (sizing, Arc::clone(&image.bytes));
+    let mut left = Vec::new();
+    {
+        let mut recent = vision.recent.lock().expect("no holder panics");
+        for (at, image) in images.iter().enumerate() {
+            if image.video.is_some() {
+                continue;
+            }
+            match recent.get(&key(image)) {
+                Some(known) => drop(read[at].set(Ok(known))),
+                None => left.push(at),
+            }
+        }
+    }
     let next = AtomicUsize::new(0);
     let work = || {
         while let Some(&at) = left.get(next.fetch_add(1, Ordering::Relaxed)) {
@@ -206,10 +234,19 @@ fn read_all(
         }
         work();
     });
+    let mut recent = vision.recent.lock().expect("no holder panics");
+    for &at in &left {
+        if let Some(Ok(made)) = read[at].get() {
+            let bytes = size_of_val(&*made.image.patches) + images[at].bytes.len();
+            recent.keep(key(&images[at]), made.clone(), bytes);
+        }
+    }
+    drop(recent);
+    let stills = images.iter().filter(|image| image.video.is_none()).count();
     info!(
-        "images: {} read in {} ms",
-        left.len(),
-        started.elapsed().as_millis()
+        "images: {stills} read in {} ms, {} of them from before",
+        started.elapsed().as_millis(),
+        stills - left.len()
     );
     read
 }

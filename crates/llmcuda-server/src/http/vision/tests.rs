@@ -14,6 +14,7 @@ fn serving() -> VisionServing {
         wrap: None,
         row_ends: None,
         video: None,
+        recent: VisionServing::recent(0),
     }
 }
 
@@ -26,6 +27,7 @@ fn muse() -> VisionServing {
         wrap: Some((100, 101)),
         row_ends: None,
         video: None,
+        recent: VisionServing::recent(0),
     }
 }
 
@@ -110,6 +112,7 @@ fn a_pixtral_image_ends_each_row_of_its_grid() {
         wrap: None,
         row_ends: Some((8, 9)),
         video: None,
+        recent: VisionServing::recent(0),
     };
     let image = gray(80, 56);
     let (tokens, images) = expanded(
@@ -154,6 +157,33 @@ fn expanded(
     images: &[EncodedImage],
 ) -> Result<(Vec<u32>, Vec<SequenceImage>), ApiError> {
     expand_images(vision, dialect, tokens, images, Sizing::Generation)
+}
+
+#[test]
+fn an_image_read_before_is_the_same_and_not_read_again() {
+    let serving = VisionServing {
+        recent: VisionServing::recent(1 << 24),
+        ..serving()
+    };
+    let read = |images: &[EncodedImage]| {
+        let tokens = vec![7; images.len()];
+        let (_, read) = expanded(Some(&serving), Dialect::OpenAi, tokens, images).unwrap();
+        read
+    };
+    let (small, wide) = (gray(96, 96), gray(200, 64));
+    let first = read(&[small.clone(), wide.clone()]);
+    // The same files sent again, and one more between them.
+    let again = read(&[gray(200, 64), gray(64, 160), gray(96, 96)]);
+    assert!(Arc::ptr_eq(&first[0].image, &again[2].image));
+    assert!(Arc::ptr_eq(&first[1].image, &again[0].image));
+    assert_eq!(
+        again[0].placement.content_hash,
+        first[1].placement.content_hash
+    );
+    // Sized by another rule, it is another image.
+    let decided = read_all(&serving, &[small], Sizing::Decision);
+    let decided = decided[0].get().unwrap().as_ref().unwrap();
+    assert!(!Arc::ptr_eq(&decided.image, &first[0].image));
 }
 
 #[test]

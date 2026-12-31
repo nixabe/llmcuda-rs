@@ -8,17 +8,47 @@
 //! has its share of the time in between as it has beside a prompt.
 //!
 //! Only what the request will read is encoded: not an image that ends before
-//! where it resumes.
+//! where it resumes. And one that was lately encoded is not encoded again:
+//! a conversation whose kept sequence gave way to another's sends every
+//! picture it ever had.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use llmcuda_model::DeviceBackend;
 use llmcuda_sched::request::RequestId;
 use tracing::info;
 
 use super::host::{PendingSequence, Worker};
 use crate::cache::Prompt;
-use crate::image::ImagePlacement;
+use crate::image::recent::Recent;
+use crate::image::{ImagePlacement, SequenceImage};
 use crate::serving::runtime::RuntimeError;
+
+/// Which image an encoder's rows are of, and which backend's encoder: two of
+/// them agree to a tolerance and not to the bit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct RowsOf {
+    content: u64,
+    grid: (u32, u32),
+    video: bool,
+    backend: DeviceBackend,
+}
+
+impl RowsOf {
+    fn new(image: &SequenceImage, backend: DeviceBackend) -> Self {
+        Self {
+            content: image.placement.content_hash,
+            grid: (image.placement.grid_h, image.placement.grid_w),
+            video: image.video,
+            backend,
+        }
+    }
+}
+
+/// The rows of images lately encoded, in host memory, for every worker of an
+/// engine: each has the same model.
+pub(crate) type RecentRows = parking_lot::Mutex<Recent<RowsOf, Arc<[f32]>>>;
 
 /// How a request's images have fared.
 #[derive(Debug, Clone, Copy)]
@@ -29,6 +59,7 @@ pub(super) struct Encoding {
     at_admission: bool,
     encoded: usize,
     took: Duration,
+    remembered: usize,
 }
 
 impl Encoding {
@@ -38,6 +69,7 @@ impl Encoding {
             at_admission: false,
             encoded: 0,
             took: Duration::ZERO,
+            remembered: 0,
         }
     }
 
@@ -53,17 +85,23 @@ impl Encoding {
             info!("request {id}: images {images}, admitted in {took} ms; began after {waited} ms");
             return;
         }
-        let encoded = self.encoded;
-        let resumed = images.saturating_sub(encoded);
+        let (encoded, remembered) = (self.encoded, self.remembered);
+        let resumed = images.saturating_sub(encoded + remembered);
         let took = self.took.as_millis();
         info!(
-            "request {id}: images {images}, {encoded} encoded in {took} ms, {resumed} already \
-             read; began after {waited} ms"
+            "request {id}: images {images}, {encoded} encoded in {took} ms, {remembered} from \
+             before, {resumed} already read; began after {waited} ms"
         );
     }
 }
 
 impl Worker {
+    /// Keep the rows of what this worker encodes in `rows`, and look there
+    /// first.
+    pub(crate) fn share_image_rows(&mut self, rows: Arc<RecentRows>) {
+        self.image_rows = rows;
+    }
+
     /// Encode the next image that pending request `id` will read, and say how
     /// long that took; `None` if there is none left, and the request can
     /// begin.
@@ -95,8 +133,15 @@ impl Worker {
             }
             (None, None) => 0,
         };
+        let backend = self.devices.first().backend;
         for image in images.iter_mut() {
             if image.rows.is_some() || !image.is_read_from(resumes) {
+                continue;
+            }
+            let key = RowsOf::new(image, backend);
+            if let Some(rows) = self.image_rows.lock().get(&key) {
+                image.rows = Some(rows);
+                encoding.remembered += 1;
                 continue;
             }
             let started = Instant::now();
@@ -104,6 +149,8 @@ impl Worker {
                 encoding.at_admission = true;
                 return Ok(None);
             };
+            let bytes = size_of_val(&*rows);
+            self.image_rows.lock().keep(key, Arc::clone(&rows), bytes);
             image.rows = Some(rows);
             let took = started.elapsed();
             encoding.encoded += 1;

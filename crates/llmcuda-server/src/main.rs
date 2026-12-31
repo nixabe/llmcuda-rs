@@ -99,6 +99,7 @@ fn run() -> Checked<()> {
         vision: projector.map(|images| http::VisionServingConfig {
             images: images.into(),
             max_tokens: args.image_max_tokens,
+            recent_bytes: (args.image_cache_ram / 2) as usize,
         }),
         grammar_vocab,
         chat_template,

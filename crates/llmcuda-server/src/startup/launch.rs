@@ -46,6 +46,7 @@ pub(crate) fn serving(
         max_image_patches: projector.map_or(0, |images| {
             args.image_max_tokens as usize * (images.merge() * images.merge()) as usize
         }),
+        image_row_bytes: (args.image_cache_ram / 2) as usize,
         decision_max_positions: args.decision_max_tokens as usize,
     }
 }

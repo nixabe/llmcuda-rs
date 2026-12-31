@@ -413,6 +413,12 @@ its pad tokens. Without `--mmproj` nothing of it is allocated, and a request
 with an image is refused with a 400. Fetching remote image URLs is out of
 scope.
 
+A client sends every image of a conversation again with every turn. The server
+decodes them several at once, off the threads that serve connections, and
+remembers those it has lately seen; the worker has only those encoded that the
+request will read, one a step, and remembers the rows
+([SCHEDULER.md](SCHEDULER.md#images-go-first-one-a-step)).
+
 ## Reading order
 
 0. [BENCHMARKS.md](BENCHMARKS.md) — what the baseline actually achieves

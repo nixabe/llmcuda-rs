@@ -19,8 +19,9 @@ use llmcuda_sched::spec::SelfSpecConfig;
 use smallvec::SmallVec;
 
 use super::config::{Devices, ServingConfig, Speculation, WorkerId};
-use super::images::Encoding;
+use super::images::{Encoding, RecentRows};
 use crate::cache::snapshots::SnapshotSlots;
+use crate::image::recent::Recent;
 use crate::sampling::SamplingParams;
 use crate::serving::DeviceRuntimeHandle;
 use crate::serving::board::Board;
@@ -50,6 +51,8 @@ pub struct Worker {
     /// Requests the runtime would not take in the step in progress. Here and
     /// not in the step, for one that fails after it has let go of them.
     pub(super) refused: SmallVec<[(RequestId, RuntimeError); 1]>,
+    /// The rows of images lately encoded, the engine's.
+    pub(super) image_rows: Arc<RecentRows>,
 }
 
 pub(super) struct CacheReservation {
@@ -103,6 +106,7 @@ impl Worker {
             board,
             prompt_run: None,
             refused: SmallVec::new(),
+            image_rows: Arc::new(RecentRows::new(Recent::new(0))),
             id,
             devices,
             cache,

@@ -48,15 +48,17 @@ __device__ __forceinline__ unsigned nc_pack(float a, float b) {
 }
 
 // A half's triangle: what the turns of a token and of those after it have of
-// each step. The second four rows lie in what the first four leave.
-struct NcTriangle {
-    float4 at[NC_HALF / 2][ND_R][NC_HALF + 1];
-    float4 past[NC_HALF / 2];  // read with the last row, for nothing
-    // Of step `s` of token `t`, from `t` on.
-    __device__ __forceinline__ float4* of(int t, int s) {
-        return t < NC_HALF / 2 ? at[t][s] : at[NC_HALF - 1 - t][s] + t + 1;
-    }
-};
+// each step, the row of step `s` of token `t` from `nc_row(t, s)` on. The rows
+// of the second four tokens lie in what those of the first four leave.
+//
+// Every row is read as if it had NC_HALF entries. Those past its end are
+// another row's, and past the last rows' there are NC_PAST zeros.
+#define NC_ROWS (NC_HALF / 2 * ND_R * (NC_HALF + 1))
+#define NC_PAST (NC_HALF / 2)
+__device__ __forceinline__ int nc_row(int t, int s) {
+    return t < NC_HALF / 2 ? (t * ND_R + s) * (NC_HALF + 1)
+                           : ((NC_HALF - 1 - t) * ND_R + s) * (NC_HALF + 1) + t + 1;
+}
 
 // grid: (heads, chunks); block: six warps that convolve (`NdLane`), one that
 // has the rates. `chunks` is `[heads][chunks][NC_WORDS]`; the rest is as
@@ -71,7 +73,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) nemo_chunk(
     const float* __restrict__ alpha, const float* __restrict__ beta, const float* __restrict__ dt,
     const float* __restrict__ a, unsigned* __restrict__ chunks, int heads, int rows, float floor) {
     __shared__ __align__(16) uint4 unit[NC_TURNS * 2][4][32];
-    __shared__ __align__(16) NcTriangle triangle[2];
+    __shared__ float4 triangle[2][NC_ROWS + NC_PAST];
     __shared__ float since[NC_T][NC_T], rate[ND_R][NC_T];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int head = blockIdx.x, first = blockIdx.y * NC_T;
@@ -80,9 +82,11 @@ extern "C" __global__ void __launch_bounds__(256, 2) nemo_chunk(
     if (my.of(q, k, v, heads, head, warp, lane)) {
         // No branch about a load, so that they go out together.
         const auto row_of = [&](int r) {
-            const float* at = my.src + (long long)min(r, rows - 1) * my.width + my.c;
-            if (r < 0) at = hist + (long long)(r + 3) * heads * ND_REC + my.ch;
-            return *(const float4*)at;
+            const bool before = r < 0;
+            const float* from = before ? hist : my.src;
+            const long long at = before ? (long long)(r + 3) * heads * ND_REC + my.ch
+                                        : (long long)min(r, rows - 1) * my.width + my.c;
+            return *(const float4*)(from + at);
         };
         const float4* taps = (const float4*)(weight + (long long)my.ch * 4);
         float4 x[3 + NC_AHEAD], next[NC_AHEAD];
@@ -151,6 +155,9 @@ extern "C" __global__ void __launch_bounds__(256, 2) nemo_chunk(
             at[NC_TO + lane] = to;
         }
         if (lane == NC_T) at[NC_LEFT] = from;
+        if (lane < 2 * NC_PAST)
+            triangle[lane / NC_PAST][NC_ROWS + lane % NC_PAST] =
+                make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     }
     __syncthreads();
     const int g = lane >> 2, j = lane & 3;
@@ -181,7 +188,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) nemo_chunk(
             for (int i = 0; i < 2; ++i) {
                 const float y = half ? c[n][2 + i] : c[n][i];
                 if (u + i <= t)
-                    ((float*)&triangle[half].of(2 * j + i, s)[t - u - i])[kind] =
+                    ((float*)&triangle[half][nc_row(2 * j + i, s) + t - u - i])[kind] =
                         y * since[u + i][t] * own;
             }
             // From one to the other the chain takes them, with the sign of
@@ -210,13 +217,13 @@ extern "C" __global__ void __launch_bounds__(256, 2) nemo_chunk(
             if (t == column && s == i) y[i] = own;
 #pragma unroll
         for (int i = 0; i < ND_R; ++i) {
-            const float4* row = triangle[half].of(t, i);
+            const int row = nc_row(t, i);
             const float z = -y[i];
 #pragma unroll
             for (int d = 0; d < NC_HALF; ++d) {
-                // Past the last token it is another row's or `past`, and what
-                // comes of it goes to the part of `y` that is never read.
-                const float4 of = row[d];
+                // What comes of an entry past the last token goes to the part
+                // of `y` that is never read.
+                const float4 of = triangle[half][row + d];
 #pragma unroll
                 for (int n = 0; n < NC_TURNS; ++n)
                     if (d || n > i)

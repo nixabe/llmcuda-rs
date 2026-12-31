@@ -75,6 +75,16 @@ impl Lay {
             weights,
         })
     }
+
+    /// How many of the cards the vision tower is on, if it may be on
+    /// `allowed`: both have a half of its blocks where they have one of every
+    /// layer.
+    pub(super) fn vision_cards(&self, allowed: usize) -> usize {
+        match self.halves && allowed >= self.ranges.len() {
+            true => self.ranges.len(),
+            false => 1,
+        }
+    }
 }
 
 /// Whether two cards that divide every layer have half each of the tensor

@@ -1,9 +1,10 @@
 //! An image encoder alone: one picture from its patches to its rows in host
 //! memory, for each size asked for.
 //!
-//! `bench_vision <model.gguf> <mmproj.gguf> [WxH,...] [repeats]`, defaults
-//! `333x207,1000x600,1920x1080` and 20. The encoder is chosen by the model's
-//! architecture: `nemochonk`, `muse-glimmer`, or the Qwen family's. Host
+//! `bench_vision <model.gguf> <mmproj.gguf> [WxH,...] [repeats] [cards]`,
+//! defaults `333x207,1000x600,1920x1080`, 20 and 1. The encoder is chosen by
+//! the model's architecture: `nemochonk`, whose blocks two cards may have by
+//! halves, as in a tensor split, `muse-glimmer`, or the Qwen family's. Host
 //! clocks, since the caller waits for the rows; the first three encodes of a
 //! size are not counted. A checksum of the rows' bits is printed, so that two
 //! builds can be held against each other.
@@ -12,10 +13,9 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-use cudarc::driver::{CudaContext, CudaStream};
+use cudarc::driver::CudaStream;
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
-use llmcuda_cuda::kernels::muse::MuseKernels;
 use llmcuda_engine::models::muse_glimmer::cuda::vision::MuseVisionForward;
 use llmcuda_engine::models::nemochonk::cuda::vision::NemoVision;
 use llmcuda_engine::models::qwen35moe::vision::cuda::{VisionForward, load_vision_weights};
@@ -65,28 +65,24 @@ fn timed(
     Ok((ms, rows))
 }
 
-fn encoder<'a>(
-    ctx: &Arc<CudaContext>,
-    stream: &'a Arc<CudaStream>,
-    model: &Path,
-    mmproj: &Path,
-) -> Result<Encode<'a>> {
+fn encoder<'a>(streams: &'a [Arc<CudaStream>], model: &Path, mmproj: &Path) -> Result<Encode<'a>> {
     let config = ModelConfig::from_gguf(&GgufFile::open(model)?)?;
     let file = GgufFile::open(mmproj)?;
     let patches = 4 * TOKENS as usize;
+    let stream = &streams[0];
+    let ctx = Cuda::stream_device(stream);
     match config.architecture {
         "nemochonk" => {
             let cfg = PixtralConfig::from_gguf(&file, config.hidden_size)?;
-            let mut tower = NemoVision::load(ctx, stream, &file, &cfg, TOKENS as usize, false)?;
-            let (scratch, norms) = (tower.own_scratch(stream)?, MuseKernels::new(ctx)?);
+            let mut tower = NemoVision::load(streams, &file, &cfg, TOKENS as usize, false)?;
+            let work = tower.own_scratch()?;
             Ok(Box::new(move |w, h, repeats| {
                 let image = pixtral_vision::preprocess(&cfg, &picture(w, h), w, h, TOKENS)?;
-                let (ms, rows) = timed(repeats, || {
-                    Ok(tower.encode_in(stream, &norms, &scratch, &image, None)?)
-                })?;
+                let (ms, rows) = timed(repeats, || Ok(tower.encode_in(&work, &image, None)?))?;
                 Ok(((image.grid_w * image.grid_h) as usize, ms, rows))
             }))
         }
+        _ if streams.len() > 1 => Err("this encoder is on one card".into()),
         "muse-glimmer" => {
             let cfg = MuseVisionConfig::from_gguf(&file, &config)?;
             let weights = muse_vision::MuseVisionWeights::from_gguf(&file, &cfg)?;
@@ -113,13 +109,14 @@ fn encoder<'a>(
 
 fn run(args: &[String]) -> Result<()> {
     let [model, mmproj, rest @ ..] = args else {
-        return Err("bench_vision <model.gguf> <mmproj.gguf> [WxH,...] [repeats]".into());
+        return Err("bench_vision <model.gguf> <mmproj.gguf> [WxH,...] [repeats] [cards]".into());
     };
     let sizes = rest.first().map_or("333x207,1000x600,1920x1080", |s| s);
     let repeats = rest.get(1).map_or(Ok(20), |n| n.parse())?;
-    let ctx = Cuda::open(0)?;
-    let stream = Cuda::default_stream(&ctx);
-    let mut encode = encoder(&ctx, &stream, Path::new(model), Path::new(mmproj))?;
+    let cards = rest.get(2).map_or(Ok(1), |n| n.parse())?;
+    let open = |card| Ok(Cuda::default_stream(&Cuda::open(card)?));
+    let streams = (0..cards).map(open).collect::<Result<Vec<_>>>()?;
+    let mut encode = encoder(&streams, Path::new(model), Path::new(mmproj))?;
     for size in sizes.split(',') {
         let (w, h) = size.split_once('x').ok_or("a size is WxH")?;
         let (patches, mut ms, rows) = encode(w.parse()?, h.parse()?, repeats)?;

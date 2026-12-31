@@ -108,6 +108,8 @@ pub struct ServingConfig {
     pub host_expert_cache: usize,
     /// Patch budget the vision tower is pre-allocated for.
     pub max_image_patches: usize,
+    /// Cards of the worker the vision tower may be divided over.
+    pub vision_cards: usize,
     /// Bytes of host memory for the rows of images lately encoded. The
     /// workers of an engine share the largest of theirs.
     pub image_row_bytes: usize,
@@ -134,6 +136,7 @@ impl ServingConfig {
             host_expert_layers: 0,
             host_expert_cache: 0,
             max_image_patches: crate::serving::runtime::DEFAULT_MAX_IMAGE_PATCHES,
+            vision_cards: 1,
             image_row_bytes: 0,
             decision_max_positions: crate::serving::runtime::DEFAULT_DECISION_MAX_POSITIONS,
         }

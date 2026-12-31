@@ -163,8 +163,10 @@ impl NemoRuntime {
                 let cfg = PixtralConfig::from_gguf(&file, config.hidden_size)
                     .map_err(|why| RuntimeError::Vision(why.to_string()))?;
                 let cells = runtime.max_image_patches.div_ceil(4);
-                let ctx = Cuda::stream_device(first);
-                let tower = NemoVision::load(ctx, first, &file, &cfg, cells, on_demand)?;
+                // Its rows enter by the first card; two with half of every
+                // layer may have half of every block too.
+                let on = &streams[..lay.vision_cards(runtime.vision_cards)];
+                let tower = NemoVision::load(on, &file, &cfg, cells, on_demand)?;
                 tracing::info!(
                     "{devices} vision tower: images of up to {cells} tokens, {} MiB on the card{}",
                     meter.taken()?,
@@ -180,8 +182,8 @@ impl NemoRuntime {
         };
         let mut parts = Vec::with_capacity(models.len());
         for (stream, model) in streams.iter().zip(models) {
-            // The tower works in the first one's scratch.
-            let tower = tower.as_ref().filter(|_| parts.is_empty());
+            // The tower works in the scratch of the cards it is on.
+            let tower = tower.as_ref().filter(|t| parts.len() < t.cards());
             let beside = tower.map_or(0, NemoVision::scratch_bytes);
             let width = runtime.prefill_chunk;
             let mut pass = NemoPass::beside(stream, &model, width, ceiling, beside)?;

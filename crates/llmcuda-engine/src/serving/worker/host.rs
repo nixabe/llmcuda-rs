@@ -276,6 +276,7 @@ impl Worker {
                 host_expert_layers: serving.host_expert_layers,
                 host_expert_cache: serving.host_expert_cache,
                 max_image_patches: serving.max_image_patches,
+                vision_cards: serving.vision_cards,
                 decision_max_positions: serving.decision_max_positions,
             },
         )?);

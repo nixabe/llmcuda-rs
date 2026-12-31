@@ -20,6 +20,7 @@ use llmcuda_backend::{Backend, EventKind};
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::kernels::nemo::GEMV_MAX_ROWS;
 use llmcuda_gguf::GgufFile;
+use llmcuda_kernels::vision::PreprocessedImage;
 use llmcuda_model::{KvCacheType, ModelConfig};
 use smallvec::SmallVec;
 
@@ -31,6 +32,7 @@ use super::pass::{Given, NemoPass, Tap};
 use super::sequence::NemoSequence;
 use super::share::{Aid, Sharing};
 use super::verify::DRAFTED_TOGETHER;
+use super::vision::{NemoVision, Place};
 use super::{Res, err};
 use crate::device::room::has_free;
 
@@ -276,6 +278,42 @@ impl NemoCards {
             self.under_way = !self.wide.iter().all(|event| event.is_complete());
         }
         !self.under_way
+    }
+
+    /// The rows of `image` from `tower`, which is on the first of the cards or
+    /// on both of two, worked out over what the last pass left in its scratch.
+    pub(super) fn picture<'a>(
+        &'a self,
+        tower: &mut NemoVision,
+        image: &PreprocessedImage,
+    ) -> Res<Vec<f32>> {
+        tower.takes(image)?;
+        let place = |NemoCard { pass, .. }: &'a NemoCard| Place {
+            scratch: pass.scratch(),
+            comm: pass.joint.as_ref().map(|joint| &joint.comm),
+        };
+        let places = self.cards.iter().take(tower.cards()).map(place);
+        let places: SmallVec<[Place<'a>; 2]> = places.collect();
+        let Some(joints) = self.joints.as_ref().filter(|_| places.len() > 1) else {
+            return tower.encode(&places, image, None);
+        };
+        // One that fails ends its own request, and no other's: a pass that is
+        // still under way before it has to come to its end.
+        let before = marks_of(&self.cards)?;
+        for (card, event) in self.cards.iter().zip(&before) {
+            Cuda::record_event(event, &card.stream).map_err(err)?;
+        }
+        let done = tower.encode(&places, image, None);
+        let done = done.and_then(|rows| joints.check().map(|()| rows));
+        if done.is_err() {
+            let mut before = before.iter();
+            before.try_for_each(|event| Cuda::synchronize_event(event).map_err(err))?;
+            // If the cards have lost each other already, the pass has failed
+            // too, and is to find that out.
+            joints.check()?;
+            joints.reset()?;
+        }
+        done
     }
 
     /// Have the cards give up waiting for each other.

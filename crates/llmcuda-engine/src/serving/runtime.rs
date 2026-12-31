@@ -115,6 +115,9 @@ pub struct RuntimeConfig {
     /// Patch budget the vision tower is pre-allocated for (4 patches per
     /// language-model token). Ignored without `mmproj`.
     pub max_image_patches: usize,
+    /// Cards of the worker the vision tower may be divided over, by a model
+    /// that can: the first alone, unless there is room on the others.
+    pub vision_cards: usize,
     /// Longest prompt a decision request may carry; sizes the decision
     /// head's workspace. Ignored for a model without a decision head.
     pub decision_max_positions: usize,

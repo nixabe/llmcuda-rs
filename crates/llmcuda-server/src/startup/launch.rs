@@ -23,6 +23,7 @@ pub(crate) fn serving(
     projector: Option<&dyn ImageInput>,
     arena: SnapshotArenaSize,
     vram_checkpoints: usize,
+    vision_cards: usize,
 ) -> ServingConfig {
     ServingConfig {
         prefill_chunk: args.prefill_chunk,
@@ -46,6 +47,7 @@ pub(crate) fn serving(
         max_image_patches: projector.map_or(0, |images| {
             args.image_max_tokens as usize * (images.merge() * images.merge()) as usize
         }),
+        vision_cards,
         image_row_bytes: (args.image_cache_ram / 2) as usize,
         decision_max_positions: args.decision_max_tokens as usize,
     }

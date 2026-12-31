@@ -1,7 +1,8 @@
-//! What the `pixtral` vision tower needs beside [`super::vision`]'s
-//! attention and [`super::muse`]'s norms: its Q8_0 weights as binary16 for a
-//! library GEMM, straight from the file's layout, its rotary, and its
-//! feed-forward's activation in a unit that binary16 holds.
+//! What the `pixtral` vision tower needs beside
+//! [`super::vision_attention`]: its Q8_0 weights as binary16 for a library
+//! GEMM, straight from the file's layout, its rotary, its norm with the sum
+//! before it, and its feed-forward's activation in a unit that binary16
+//! holds.
 //!
 //! CUDA only, as `nemochonk`, whose tower it is.
 
@@ -32,6 +33,8 @@ const BLOCK: (usize, usize) = (32, 34);
 /// nothing but what is under 0.004, which keeps steps of 4e-6.
 pub const SWIGLU_UNIT: f32 = 64.0;
 
+/// The widest row [`PixtralKernels::norm`] takes.
+const NORM_MAX: usize = 2048;
 /// Rows a block of the activation takes.
 const SWIGLU_ROWS: usize = 16;
 
@@ -40,6 +43,7 @@ pub struct PixtralKernels {
     q8_half: CudaFunction,
     rope: CudaFunction,
     swiglu: CudaFunction,
+    norm: CudaFunction,
 }
 
 impl PixtralKernels {
@@ -54,6 +58,7 @@ impl PixtralKernels {
             q8_half: Cuda::kernel(&m, "pixtral_q8_half")?,
             rope: Cuda::kernel(&m, "pixtral_rope")?,
             swiglu: Cuda::kernel(&m, "pixtral_swiglu")?,
+            norm: Cuda::kernel(&m, "pixtral_norm")?,
         })
     }
 
@@ -138,6 +143,52 @@ impl PixtralKernels {
         // SAFETY: a thread two columns below `n` of sixteen rows below
         // `rows`, inside the lengths checked above.
         unsafe { l.launch(cfg(grid, 256, 0)) }?;
+        Ok(())
+    }
+
+    /// `rms_norm(x, w, eps)` a row into `out16` (binary16) and/or `out32`;
+    /// with `add` `(y, unit)`, of `x + y * unit`, which is left in `x`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn norm(
+        &self,
+        stream: &Arc<CudaStream>,
+        x: &mut CudaSlice<f32>,
+        add: Option<(&CudaSlice<f32>, f32)>,
+        w: &CudaSlice<f32>,
+        out16: Option<&mut CudaSlice<f16>>,
+        out32: Option<&mut CudaSlice<f32>>,
+        rows: usize,
+        n: usize,
+        eps: f32,
+    ) -> Result<(), InklingError> {
+        if !n.is_multiple_of(4) || n > NORM_MAX {
+            return Err(InklingError::Shape("a row the norm holds, whole fours"));
+        }
+        need("pixtral norm x", x.len(), rows * n)?;
+        need("pixtral norm w", w.len(), n)?;
+        let mut to = [0u64; 3];
+        if let Some((y, _)) = add {
+            need("pixtral norm y", y.len(), rows * n)?;
+            to[0] = Cuda::address(y, stream).raw();
+        }
+        if let Some(out) = out16 {
+            need("pixtral norm out16", out.len(), rows * n)?;
+            to[1] = Cuda::address(&*out, stream).raw();
+        }
+        if let Some(out) = out32 {
+            need("pixtral norm out32", out.len(), rows * n)?;
+            to[2] = Cuda::address(&*out, stream).raw();
+        }
+        if rows == 0 {
+            return Ok(());
+        }
+        let (n, unit) = (n as i32, add.map_or(1.0, |(_, unit)| unit));
+        let mut l = Cuda::launch(stream, &self.norm);
+        l.arg(&mut *x).arg(&to[0]).arg(&unit).arg(w);
+        l.arg(&to[1]).arg(&to[2]).arg(&n).arg(&eps);
+        // SAFETY: a block a row below `rows`, inside the lengths checked
+        // above; what is not given is null, which the kernel skips.
+        unsafe { l.launch(cfg((rows, 1, 1), 256, 0)) }?;
         Ok(())
     }
 }

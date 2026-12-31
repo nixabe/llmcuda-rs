@@ -84,6 +84,10 @@ pub struct VramPlan {
     pub notes: Vec<String>,
     /// Whether `notes` account for the vision tower, counted or not.
     pub vision_noted: bool,
+    /// Cards the vision tower may be divided over, by a model that can: all
+    /// of the worker's, or the first alone. Its loader is told the same,
+    /// [`RuntimeConfig::vision_cards`](crate::serving::runtime::RuntimeConfig).
+    pub vision_cards: usize,
     /// Bytes this card keeps of one checkpoint of a sequence, for a model
     /// that takes them: all of it, or its part where cards share the model.
     /// Not in `budget`, whose owner says how many there are.

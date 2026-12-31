@@ -164,10 +164,14 @@ impl models::ModelSpec for Splits {
         assert_eq!(options.split.is_split(), capacities.len() > 1);
         let cards = capacities.len() as u64;
         let layers = whole.budget.weights_bytes / GIB;
+        // A vision tower of 4 GiB.
+        let towers = whole.vision_cards as u64;
+        let tower = options.mmproj.as_ref().map_or(0, |_| 4 * GIB / towers);
         let mut plans = vec![whole; capacities.len()];
         for (card, plan) in (0u64..).zip(&mut plans) {
             let head = if card + 1 == cards { GIB } else { 0 };
-            plan.budget.weights_bytes = layers / cards * GIB + head;
+            let tower = if card < towers { tower } else { 0 };
+            plan.budget.weights_bytes = layers / cards * GIB + head + tower;
             // Every card has a part of each layer, and all of its cache.
             if options.split != SplitMode::Tensor {
                 plan.budget.kv_pool_bytes /= cards;
@@ -280,6 +284,33 @@ fn cards_that_share_a_model_each_hold_their_part_of_a_checkpoint() {
     assert_eq!(kept(Layer, Some(20 * whole)), (12, 20));
     // Every card of a tensor split has a copy of its own to keep.
     assert_eq!(kept(Tensor, Some(20 * whole)), (9, 10));
+}
+
+#[test]
+fn the_vision_tower_is_divided_where_that_costs_no_context() {
+    const ALL: u32 = 393_216;
+    let with = |mmproj: bool| {
+        let mut side = splitting(60, &[48, 48], SplitMode::Tensor, None);
+        side.served.options.mmproj = mmproj.then(|| "mmproj.gguf".into());
+        side
+    };
+    let last = |side: &Side| {
+        let plans = vram_plan(side, &side.cards, ALL).unwrap();
+        plans[1].budget.total_bytes()
+    };
+    let without = last(&with(false));
+    assert_eq!(last(&with(true)), without + 2 * GIB);
+    // With room on the last card for `more` than the model.
+    let served = |more: u64| {
+        let mut side = with(true);
+        side.cards[1].total_memory = without + more;
+        let workers = workers(&[side]).unwrap();
+        let plan = &workers.plans[0];
+        let context = plan.attention_blocks * plan.cache.attention_block_size();
+        (workers.serving[0].1.vision_cards, context)
+    };
+    assert_eq!(served(2 * GIB), (2, ALL));
+    assert_eq!(served(2 * GIB - 1), (1, ALL));
 }
 
 /// The last card has the head, so it is what decides.

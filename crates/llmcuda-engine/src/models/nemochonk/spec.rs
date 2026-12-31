@@ -6,7 +6,7 @@ use std::path::Path;
 use llmcuda_gguf::GgufFile;
 use llmcuda_model::{DeviceBackend, ModelConfig, NemoConfig, PixtralConfig, nemochonk};
 
-use super::cuda::vision::NemoVision;
+use super::cuda::vision::{NemoVision, Share};
 use super::cuda::{Joints, NemoMtp, NemoPass, UNREAD_ROWS};
 use super::input::PixtralImages;
 use super::layers::{self, Lay};
@@ -56,8 +56,8 @@ impl ModelSpec for NemoChonk {
     /// Each card's layers with their caches and states, and in place of the
     /// generic allowance the forward's own scratch. The first card has the
     /// vision tower, which works in that, and the last the head and the MTP
-    /// block. Of a tensor split each has half of every layer, and all of the
-    /// caches.
+    /// block. Of a tensor split each has half of every layer and all of the
+    /// caches, and half of the tower's blocks if it may be on both.
     fn plan_cards(
         &self,
         config: &ModelConfig,
@@ -70,7 +70,9 @@ impl ModelSpec for NemoChonk {
         let positions = u64::from(options.total_context);
         let lay = Lay::new(&file, config, options.split, positions, capacities)?;
         let (ranges, halves) = (&lay.ranges, lay.halves);
-        let tower = plan_tower(config, options)?;
+        let towers = Share::all(lay.vision_cards(whole.vision_cards));
+        let tower = towers.map(|share| plan_tower(config, options, share));
+        let tower: Vec<_> = tower.collect::<Result<_, _>>()?;
         let drafter = match options.mtp_file() {
             Some(path) => Some(NemoMtp::bytes_for(&open(path)?)),
             None => None,
@@ -89,7 +91,8 @@ impl ModelSpec for NemoChonk {
             budget.weights_bytes = lay.weights[card];
             budget.kv_pool_bytes = attend * caches;
             budget.gdn_state_bytes = options.slots() * states;
-            let least = tower.as_ref().filter(|_| first).map_or(0, |t| t.scratch);
+            let tower = tower.get(card).and_then(Option::as_ref);
+            let least = tower.map_or(0, |t| t.scratch);
             let pass = NemoPass::bytes_for(
                 config,
                 nemo,
@@ -132,7 +135,7 @@ impl ModelSpec for NemoChonk {
                     gib(lent[card])
                 ));
             }
-            if let Some(tower) = tower.as_ref().filter(|_| first) {
+            if let Some(tower) = tower {
                 plan.budget.weights_bytes += tower.here;
                 plan.notes.push(tower.note.clone());
             }
@@ -228,30 +231,39 @@ struct Tower {
     note: String,
 }
 
-fn plan_tower(config: &ModelConfig, options: &ServingOptions) -> Result<Option<Tower>, String> {
+fn plan_tower(
+    config: &ModelConfig,
+    options: &ServingOptions,
+    share: Share,
+) -> Result<Option<Tower>, String> {
     let Some(path) = &options.mmproj else {
         return Ok(None);
     };
     let file = open(path)?;
     let cfg = PixtralConfig::from_gguf(&file, config.hidden_size).map_err(|e| e.to_string())?;
-    let bytes = NemoVision::bytes_for(&file, &cfg, options.image_max_tokens as usize)
-        .map_err(|e| e.to_string())?;
+    let cells = options.image_max_tokens as usize;
+    let bytes = NemoVision::bytes_for(&file, &cfg, cells, share).map_err(|e| e.to_string())?;
     let host = if options.vision_on_demand {
         bytes.blocks as u64
     } else {
         0
     };
     let here = bytes.weights as u64 - host;
+    let (what, whole) = if share.of > 1 {
+        ("of half of the tower", ", half of the tower,")
+    } else {
+        ("of the tower", " tower")
+    };
     let note = if options.vision_on_demand {
         format!(
-            "vision           {:.2} GiB of the tower on the device; {:.2} GiB in locked host \
-             memory, through the pass's scratch as an image is encoded",
+            "vision           {:.2} GiB {what} on the device; {:.2} GiB in locked host memory, \
+             through the pass's scratch as an image is encoded",
             gib(here),
             gib(host)
         )
     } else {
         format!(
-            "vision           {:.2} GiB tower on the device; it works in the pass's scratch",
+            "vision           {:.2} GiB{whole} on the device; it works in the pass's scratch",
             gib(here)
         )
     };

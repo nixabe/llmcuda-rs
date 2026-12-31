@@ -1,7 +1,7 @@
 // The `pixtral` vision tower's own kernels. CPU references:
 // `llmcuda_kernels::quant::dequantize_row_q8_0`,
 // `llmcuda_kernels::pixtral_vision::rope_rows` and
-// `llmcuda_kernels::norm::swiglu`.
+// `llmcuda_kernels::norm::{swiglu, rms_norm}`.
 
 // A Q8_0 matrix as the file stores it, blocks of 34 bytes (a binary16 scale,
 // then 32 codes), as binary16: each product rounded once. A warp a block.
@@ -66,5 +66,65 @@ extern "C" __global__ void pixtral_swiglu(const unsigned* __restrict__ gu,
                                   muse_h2f((unsigned short)(u >> 16)));
         out[(long long)r * pairs + pair] =
             (unsigned)muse_f2h(lo * scale) | ((unsigned)muse_f2h(hi * scale) << 16);
+    }
+}
+
+// `x += y * unit` where `y` is not null, then the row's RMS norm
+// `x * w / sqrt(mean(x^2) + eps)`, as binary16 (`out16`) and/or fp32
+// (`out32`), either of which may be null. `n` is a multiple of four, at most
+// 2,048. A block a row.
+#define PX_NORM_THREADS 256
+#define PX_NORM_EACH 2
+extern "C" __global__ void __launch_bounds__(PX_NORM_THREADS) pixtral_norm(
+    float4* __restrict__ x, const float4* __restrict__ y, float unit,
+    const float4* __restrict__ w, unsigned* __restrict__ out16, float4* __restrict__ out32, int n,
+    float eps) {
+    __shared__ float sums[PX_NORM_THREADS / 32];
+    const int fours = n >> 2;
+    const long long row = (long long)blockIdx.x * fours;
+    float4 v[PX_NORM_EACH], add[PX_NORM_EACH];
+#pragma unroll
+    for (int i = 0; i < PX_NORM_EACH; ++i) {
+        const int e = threadIdx.x + i * PX_NORM_THREADS;
+        v[i] = add[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (e < fours) {
+            v[i] = x[row + e];
+            if (y) add[i] = y[row + e];
+        }
+    }
+    float sum = 0.0f;
+#pragma unroll
+    for (int i = 0; i < PX_NORM_EACH; ++i) {
+        const int e = threadIdx.x + i * PX_NORM_THREADS;
+        if (y) {
+            v[i].x = fmaf(add[i].x, unit, v[i].x);
+            v[i].y = fmaf(add[i].y, unit, v[i].y);
+            v[i].z = fmaf(add[i].z, unit, v[i].z);
+            v[i].w = fmaf(add[i].w, unit, v[i].w);
+            if (e < fours) x[row + e] = v[i];
+        }
+        sum += (v[i].x * v[i].x + v[i].y * v[i].y) + (v[i].z * v[i].z + v[i].w * v[i].w);
+    }
+#pragma unroll
+    for (int step = 16; step > 0; step >>= 1) sum += __shfl_xor_sync(0xffffffff, sum, step);
+    if ((threadIdx.x & 31) == 0) sums[threadIdx.x >> 5] = sum;
+    __syncthreads();
+    float total = 0.0f;
+#pragma unroll
+    for (int i = 0; i < PX_NORM_THREADS / 32; ++i) total += sums[i];
+    const float scale = rsqrtf(total / (float)n + eps);
+#pragma unroll
+    for (int i = 0; i < PX_NORM_EACH; ++i) {
+        const int e = threadIdx.x + i * PX_NORM_THREADS;
+        if (e >= fours) continue;
+        const float4 g = w[e];
+        const float a = v[i].x * scale * g.x, b = v[i].y * scale * g.y;
+        const float c = v[i].z * scale * g.z, d = v[i].w * scale * g.w;
+        if (out16) {
+            const unsigned lo = (unsigned)muse_f2h(a) | ((unsigned)muse_f2h(b) << 16);
+            const unsigned hi = (unsigned)muse_f2h(c) | ((unsigned)muse_f2h(d) << 16);
+            ((uint2*)out16)[row + e] = make_uint2(lo, hi);
+        }
+        if (out32) out32[row + e] = make_float4(a, b, c, d);
     }
 }

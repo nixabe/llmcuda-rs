@@ -99,6 +99,7 @@ impl Served {
             },
             dflash_gguf: block,
             mmproj,
+            vision_cards: cards.len(),
             ..ServingConfig::new(2048)
         };
         engine

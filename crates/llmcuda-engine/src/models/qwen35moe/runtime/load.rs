@@ -125,6 +125,8 @@ impl Qwen35MoeRuntime {
             host_expert_layers: _,
             host_expert_cache: _,
             max_image_patches,
+            // Its tower is on one card.
+            vision_cards: _,
             decision_max_positions,
         } = runtime;
         let device_ordinal = devices.first().ordinal;

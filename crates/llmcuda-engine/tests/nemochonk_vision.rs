@@ -7,7 +7,7 @@
 //! which says what the captures are of. This is the device's distance from
 //! both: it contracts in binary16 and sums in fp32.
 //!
-//! Needs a device, and all but the kernels the mmproj
+//! Needs a device, the halves two of them, and all but the kernels the mmproj
 //! (`LLMCUDA_NEMOCHONK_MMPROJ`, default the in-tree one); the comparison
 //! with llama.cpp also `LLMCUDA_PIXTRAL_GOLDEN_DIR`. SKIPS without, and says
 //! so.
@@ -23,12 +23,11 @@ use half::f16;
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::device::driver_available;
-use llmcuda_cuda::kernels::muse::MuseKernels;
 use llmcuda_cuda::kernels::pixtral::{PixtralKernels, SWIGLU_UNIT};
-use llmcuda_engine::models::nemochonk::cuda::vision::NemoVision;
+use llmcuda_engine::models::nemochonk::cuda::vision::{NemoVision, Workspace};
 use llmcuda_gguf::GgufFile;
 use llmcuda_kernels::compare::compare;
-use llmcuda_kernels::norm::swiglu;
+use llmcuda_kernels::norm::{rms_norm, swiglu};
 use llmcuda_kernels::pixtral_vision::{PixtralWeights, encode_tapped, preprocess, rope_rows};
 use llmcuda_kernels::quant::dequantize_row_q8_0;
 use llmcuda_kernels::vision::PreprocessedImage;
@@ -66,6 +65,19 @@ fn mmproj() -> Option<GgufFile> {
         return None;
     }
     Some(GgufFile::open(&path).expect("the mmproj opens"))
+}
+
+/// The tower for images of up to `cells` tokens on the cards of `streams`,
+/// and memory to work in.
+fn tower(
+    streams: &[Arc<CudaStream>],
+    file: &GgufFile,
+    cells: usize,
+    on_demand: bool,
+) -> (NemoVision, Workspace) {
+    let tower = NemoVision::load(streams, file, &CFG, cells, on_demand).expect("loads");
+    let work = tower.own_scratch().unwrap();
+    (tower, work)
 }
 
 /// A deterministic image with structure at several scales.
@@ -198,19 +210,67 @@ fn the_kernels_match_the_reference() {
             "activation {i}: {got} for {want}"
         );
     }
+
+    // A row wider than a block has threads, and one that is not; with a sum
+    // that is still to be added, and without; to either width, or none.
+    for (rows, n) in [(5, 2048), (3, 260)] {
+        let row = |seed: usize| -> Vec<f32> { (0..rows * n).map(|i| of(i * 3 + seed)).collect() };
+        let (x, y, w) = (row(1), row(2), row(3)[..n].to_vec());
+        let [held_y, held_w] = [&y, &w].map(|v| Cuda::upload(&stream, v).unwrap());
+        for unit in [None, Some(1.0), Some(64.0)] {
+            let mut held = Cuda::upload(&stream, &x).unwrap();
+            let mut half = Cuda::alloc_zeros::<f16>(&stream, rows * n).unwrap();
+            let mut full = Cuda::alloc_zeros::<f32>(&stream, rows * n).unwrap();
+            let add = unit.map(|unit| (&held_y, unit));
+            let (to16, to32) = (Some(&mut half), Some(&mut full));
+            (kernels)
+                .norm(&stream, &mut held, add, &held_w, to16, to32, rows, n, 1e-5)
+                .unwrap();
+            let sum = |(x, y): (&f32, &f32)| unit.map_or(*x, |unit| y.mul_add(unit, *x));
+            let want_x: Vec<f32> = x.iter().zip(&y).map(sum).collect();
+            assert_eq!(Cuda::download(&stream, &held).unwrap(), want_x, "the sum");
+            let want = want_x
+                .chunks_exact(n)
+                .flat_map(|row| rms_norm(row, &w, 1e-5));
+            let want: Vec<f32> = want.collect();
+            let (half, full) = (
+                Cuda::download(&stream, &half).unwrap(),
+                Cuda::download(&stream, &full).unwrap(),
+            );
+            for (i, &want) in want.iter().enumerate() {
+                let near = want.abs().max(1.0);
+                assert!((full[i] - want).abs() < 1e-6 * near, "norm {i}");
+                assert!((half[i].to_f32() - want).abs() < 6e-4 * near, "norm {i}");
+            }
+            // The sum alone.
+            let mut again = Cuda::upload(&stream, &x).unwrap();
+            (kernels)
+                .norm(&stream, &mut again, add, &held_w, None, None, rows, n, 1e-5)
+                .unwrap();
+            assert_eq!(Cuda::download(&stream, &again).unwrap(), want_x);
+        }
+    }
 }
 
+/// Device 0's stream and another card's, if there is one.
+fn both(first: Arc<CudaStream>) -> Option<[Arc<CudaStream>; 2]> {
+    if CudaContext::device_count().unwrap_or(0) < 2 {
+        println!("SKIPPED: the halves need two devices");
+        return None;
+    }
+    let second = Cuda::open(1).expect("device 1 opens");
+    Some([first, Cuda::default_stream(&second)])
+}
+
+/// On one card, and by halves on two.
 #[test]
 fn the_tower_matches_the_reference() {
-    let (Some((ctx, stream)), Some(file)) = (device(), mmproj()) else {
+    let (Some((_, stream)), Some(file)) = (device(), mmproj()) else {
         return;
     };
     let reference = PixtralWeights::from_gguf(&file, &CFG).expect("a pixtral tower");
-    let mut tower = NemoVision::load(&ctx, &stream, &file, &CFG, 256, false).expect("loads");
-    let (scratch, rows) = (
-        tower.own_scratch(&stream).unwrap(),
-        MuseKernels::new(&ctx).unwrap(),
-    );
+    let mut towers = vec![tower(&[Arc::clone(&stream)], &file, 256, false)];
+    towers.extend(both(stream).map(|streams| tower(&streams, &file, 256, false)));
     for (w, h) in [(64, 48), (333, 207)] {
         let image = picture(w, h);
         let mut after = Vec::new();
@@ -220,48 +280,55 @@ fn the_tower_matches_the_reference() {
             }
         })
         .expect("the reference encodes");
-        for blocks in [0, 1, 2, 10, 20, 30] {
-            let got = tower
-                .encode_in(&stream, &rows, &scratch, &image, Some(blocks))
-                .unwrap();
-            let off = apart(
-                &format!("{w}x{h} after {blocks} blocks"),
-                &got,
-                &after[blocks],
-            );
-            assert!(
-                off < REFERENCE.0,
-                "{w}x{h}: the stream after {blocks} blocks"
-            );
+        for (i, (tower, work)) in towers.iter_mut().enumerate() {
+            let what = format!("{w}x{h}, cards {}", i + 1);
+            for blocks in [0, 1, 2, 10, 20, 30] {
+                let got = tower.encode_in(work, &image, Some(blocks)).unwrap();
+                let what = format!("{what}, after {blocks} blocks");
+                assert!(apart(&what, &got, &after[blocks]) < REFERENCE.0, "{what}");
+            }
+            let got = tower.encode_in(work, &image, None).unwrap();
+            assert!(apart(&what, &got, &want) < REFERENCE.1, "{what}: the rows");
         }
-        let got = tower
-            .encode_in(&stream, &rows, &scratch, &image, None)
-            .unwrap();
-        assert!(
-            apart(&format!("{w}x{h}"), &got, &want) < REFERENCE.1,
-            "{w}x{h}: the rows"
-        );
     }
+}
+
+/// An image whose sums go in several runs, on two cards and on one; and
+/// from halves that are in host memory the same bits.
+#[test]
+fn the_halves_give_one_card_s_rows() {
+    let (Some((_, stream)), Some(file)) = (device(), mmproj()) else {
+        return;
+    };
+    let Some(streams) = both(stream) else {
+        return;
+    };
+    let image = picture(1000, 600);
+    let encode = |streams: &[Arc<CudaStream>], on_demand| {
+        let (mut tower, work) = tower(streams, &file, 1024, on_demand);
+        [(); 2].map(|()| tower.encode_in(&work, &image, None).unwrap())
+    };
+    let alone = encode(&streams[..1], false);
+    let (resident, staged) = (encode(&streams, false), encode(&streams, true));
+    let off = apart("1000x600, two cards and one", &resident[0], &alone[0]);
+    assert!(off < REFERENCE.1);
+    assert!(resident[0] == resident[1], "not the same twice");
+    assert!(resident == staged, "not the resident halves' bits");
 }
 
 #[test]
 fn the_tower_on_demand_gives_the_resident_one_s_bits() {
-    let (Some((ctx, stream)), Some(file)) = (device(), mmproj()) else {
+    let (Some((_, stream)), Some(file)) = (device(), mmproj()) else {
         return;
     };
-    let rows = MuseKernels::new(&ctx).unwrap();
-    // Two runs of the feed-forward block and one.
+    let streams = [stream];
     let images = [picture(1000, 600), picture(333, 207)];
     let encode = |on_demand| {
-        let mut tower =
-            NemoVision::load(&ctx, &stream, &file, &CFG, 1024, on_demand).expect("loads");
-        let scratch = tower.own_scratch(&stream).unwrap();
+        let (mut tower, work) = tower(&streams, &file, 1024, on_demand);
         // Twice each, the second in memory the first has used.
         [&images[0], &images[1], &images[0], &images[1]].map(|image| {
             let start = Instant::now();
-            let made = tower
-                .encode_in(&stream, &rows, &scratch, image, None)
-                .unwrap();
+            let made = tower.encode_in(&work, image, None).unwrap();
             println!(
                 "{} patches, on demand {on_demand}: {:.1} ms",
                 image.grid_w * image.grid_h,
@@ -281,14 +348,10 @@ fn the_tower_matches_llama_cpp_s_captures() {
         println!("SKIPPED: LLMCUDA_PIXTRAL_GOLDEN_DIR not set");
         return;
     };
-    let (Some((ctx, stream)), Some(file)) = (device(), mmproj()) else {
+    let (Some((_, stream)), Some(file)) = (device(), mmproj()) else {
         return;
     };
-    let mut tower = NemoVision::load(&ctx, &stream, &file, &CFG, 1024, false).expect("loads");
-    let (scratch, rows) = (
-        tower.own_scratch(&stream).unwrap(),
-        MuseKernels::new(&ctx).unwrap(),
-    );
+    let (mut tower, work) = tower(&[stream], &file, 1024, false);
     let mut compared = 0;
     for entry in std::fs::read_dir(&dir).expect("the directory lists") {
         let path = entry.unwrap().path();
@@ -301,9 +364,7 @@ fn the_tower_matches_llama_cpp_s_captures() {
         let max = g.expect("image_max_tokens").i32_data[0] as u32;
         let (w, h) = (rgb.ne[1] as u32, rgb.ne[2] as u32);
         let image = preprocess(&CFG, &bytes, w, h, max).expect("preprocesses");
-        let got = tower
-            .encode_in(&stream, &rows, &scratch, &image, None)
-            .unwrap();
+        let got = tower.encode_in(&work, &image, None).unwrap();
         // Its output has a row more after each row of the grid but the last.
         let width = CFG.projection_dim as usize;
         let output = g.expect("output").f32_data.chunks_exact(width);

@@ -411,6 +411,7 @@ fn bind(sized: &[Sized<'_>]) -> Workers {
                 side.projector.as_deref(),
                 arena,
                 vram_checkpoints,
+                plans.first().map_or(1, |plan| plan.vision_cards),
             ),
         ));
     }

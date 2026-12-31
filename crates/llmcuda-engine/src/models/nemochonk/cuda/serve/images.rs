@@ -38,10 +38,7 @@ pub(super) fn encode(
             at.grid_h, at.grid_w, grid.grid_w, grid.grid_h
         )));
     }
-    // The tower is on the card its rows enter by.
-    let card = cards.first();
-    let (stream, kernels) = (&card.stream, &card.model.muse_kernels);
-    let rows = tower.encode(stream, kernels, card.pass.scratch(), grid);
+    let rows = cards.picture(tower, grid);
     let rows = rows.map_err(|why| RuntimeError::Vision(why.to_string()))?;
     Ok(rows.into())
 }

@@ -16,6 +16,22 @@ pub(super) fn fits(plans: &[VramPlan], cards: &[Card]) -> bool {
     pairs.all(|(plan, card)| plan.budget.headroom_bytes(card.total_memory) >= 0)
 }
 
+/// `plan` with the vision tower divided over all of `cards`, which encodes
+/// faster, if they have room for it; else with it on the first alone, which
+/// leaves the others more.
+fn with_vision(
+    cards: &[Card],
+    plan: impl Fn(usize) -> Result<Vec<VramPlan>, String>,
+) -> Result<Vec<VramPlan>, String> {
+    if cards.len() > 1 {
+        let divided = plan(cards.len())?;
+        if fits(&divided, cards) {
+            return Ok(divided);
+        }
+    }
+    plan(1)
+}
+
 /// The VRAM budget of each of `cards`, which are one worker with `context`
 /// positions.
 pub(super) fn vram_plan(
@@ -23,7 +39,17 @@ pub(super) fn vram_plan(
     cards: &[Card],
     context: u32,
 ) -> Result<Vec<VramPlan>, String> {
-    let mut plans = plan_as(side, cards, side.split(), context)?;
+    with_vision(cards, |vision| plan_with(side, cards, context, vision))
+}
+
+/// [`vram_plan`] with the vision tower on up to `vision` of the cards.
+fn plan_with(
+    side: &Side,
+    cards: &[Card],
+    context: u32,
+    vision: usize,
+) -> Result<Vec<VramPlan>, String> {
+    let mut plans = plan_model(side, cards, side.split(), context, vision)?;
     if side.args.cache_vram > 0 {
         let checkpoints = vram_checkpoints(side, &plans, context);
         if checkpoints == 0 {
@@ -56,6 +82,19 @@ pub(super) fn plan_as(
     split: SplitMode,
     context: u32,
 ) -> Result<Vec<VramPlan>, String> {
+    with_vision(cards, |vision| {
+        plan_model(side, cards, split, context, vision)
+    })
+}
+
+/// [`plan_as`] with the vision tower on up to `vision` of the cards.
+fn plan_model(
+    side: &Side,
+    cards: &[Card],
+    split: SplitMode,
+    context: u32,
+    vision: usize,
+) -> Result<Vec<VramPlan>, String> {
     let served = &side.served;
     let mut options = served.options.clone();
     options.total_context = context;
@@ -69,6 +108,7 @@ pub(super) fn plan_as(
         ),
         notes: Vec::new(),
         vision_noted: false,
+        vision_cards: vision,
         checkpoint_bytes: snapshot_bytes_per_state(&served.model) as u64,
     };
     let capacities: Vec<u64> = cards.iter().map(|card| card.total_memory).collect();

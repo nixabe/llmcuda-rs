@@ -395,7 +395,7 @@ code, `llmcuda_model::Features`; this is its outline, and
 | `k2-horizon` | K2-Horizon-MoVA-36B-A4B | text | — | snapshots |
 | `clef` | Clef-Flash | decisions, over text and images | — | nothing |
 | `inkling2_loop` | Inkling 2 Mini | text, images | text, images | snapshots |
-| `qwen4exp` | Qwen4-35B-A3B | text, images | text, images (not yet run there) | snapshots on CUDA, checkpoints on HIP |
+| `qwen4exp` | Qwen4-35B-A3B | text, images, video | text, images (not yet run there) | snapshots on CUDA, checkpoints on HIP |
 | `muse-glimmer` | Muse Glimmer 1.5 30B | text, images, video | text, images | checkpoints |
 | `hy_v4_flash` | Hy4.1-flash | text, images, over several cards | — | checkpoints |
 | `nemochonk` | NemoChonk Nano 95B A7B | text, images | — | checkpoints |
@@ -410,8 +410,9 @@ the weights. Each worker runs the model's vision tower on its device, and the
 embeddings take the place of the prompt's image tokens. The prefix cache stays
 correct under images because blocks are named by the image's content and not by
 its pad tokens. Without `--mmproj` nothing of it is allocated, and a request
-with an image is refused with a 400. Fetching remote image URLs is out of
-scope.
+with an image is refused with a 400. A request may also name an uploaded file
+([API.md](API.md#files)) and, with `--media-urls`, a URL
+([API.md](API.md#media-by-url)).
 
 A client sends every image of a conversation again with every turn. The server
 decodes them several at once, off the threads that serve connections, and

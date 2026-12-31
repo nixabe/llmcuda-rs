@@ -599,6 +599,20 @@ tokens of a text, of which the last 256 of every 2,048 are read eight at a
 time and compared as distributions with a reference run. A run of the same
 build is 0.000 from its reference at every position.
 
+## Video
+
+| Test | What it asserts | Needs |
+| --- | --- | --- |
+| `llmcuda-server` `http::media` tests | What may be fetched: every special-purpose range refused, in IPv4 and IPv6 and however an address is spelled, with nothing asked of a server on loopback; redirects checked like the first URL. `/v1/files` through the router: listed, named, deleted, refused where no request could use it. What is staged goes with its last holder, and a killed server's directory with the next start | nothing |
+| `llmcuda-server` `http::video` tests | The sampled frames are those of a plain decode, byte for byte; a playlist and a `concat` script are no clips | `ffmpeg` and `ffprobe` on `PATH`; two of them SKIP without |
+| `llmcuda-server` `a_clip_becomes_what_llama_cpp_makes_of_it` | Whole clips on the Qwen tower: the prompt token for token, each pair's grid and what it moves the text after it by, and the pixels to the bit | the captures ([ORACLE.md](ORACLE.md#video-on-the-qwen-tower)) in `LLMCUDA_QWEN_VIDEO_GOLDEN_DIR`, `LLMCUDA_QWEN4_MODEL`, and the tools; SKIPS without them |
+| `llmcuda-kernels` `vision::video` unit tests | Sampling, sizes and stamps by hand | nothing |
+| `llmcuda-kernels` `vision_golden` (`*_a_pair_of_frames_*`) | The reference's rows of a pair against llama.cpp's | the captures and `LLMCUDA_MMPROJ`; SKIPS without them |
+| `llmcuda-engine` `vision_differential` (`a_pair_of_frames_*`) | The device's rows of a pair: against the reference at a small geometry, an image before and after it included, and against llama.cpp's on the published projector | a device; for the second the captures and `LLMCUDA_MMPROJ` |
+
+`muse-glimmer`'s pairs of frames are in its own encoder's tests,
+`muse_vision_golden` and `muse_vision`.
+
 ## Hy4.1-flash's images
 
 | Test | What it asserts | Needs |

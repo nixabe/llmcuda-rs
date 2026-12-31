@@ -73,7 +73,8 @@ pub struct SequenceImage {
     pub image: Arc<PreprocessedImage>,
     /// Whether `image` is two consecutive video frames rather than one
     /// image: their patches one frame after the other, `grid_h × grid_w`
-    /// each. Only `muse-glimmer`'s encoder takes frame pairs.
+    /// each. Which models' encoders take them is
+    /// [`Features::video`](llmcuda_model::Features).
     pub video: bool,
     /// What the tower made of it, `[tokens][hidden]`, if that is known: a
     /// runtime then reads these and does not encode it.

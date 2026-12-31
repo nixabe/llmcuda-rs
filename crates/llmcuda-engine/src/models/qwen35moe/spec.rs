@@ -22,7 +22,7 @@ impl ModelSpec for Qwen35Moe {
         file: &GgufFile,
         config: &ModelConfig,
     ) -> Result<Box<dyn ImageInput>, String> {
-        super::input::image_input(file, config)
+        super::input::image_input(file, config, false)
     }
 
     fn weight_bytes(

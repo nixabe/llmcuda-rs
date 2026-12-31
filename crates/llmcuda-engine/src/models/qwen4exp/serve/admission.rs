@@ -49,21 +49,28 @@ impl Qwen4ExpRuntime {
             validate_placements(&placements, prompt.len()).map_err(RuntimeError::ImagePlacement)?;
             // The n-gram embedding reads an image position as the token
             // the prompt holds there, which has to be the one it was
-            // trained to see.
-            let expected = self
+            // trained to see: another for a video's frames than for an
+            // image.
+            let engram = self
                 .model
                 .config()
                 .get::<llmcuda_model::Qwen4Config>()
-                .and_then(|q4| q4.engram)
-                .map(|engram| engram.image_token as i32);
-            let held = |image: &ImagePlacement| {
-                expected.is_none_or(|token| {
-                    prompt[image.start..image.end()].iter().all(|&t| t == token)
+                .and_then(|q4| q4.engram);
+            let held = |image: &SequenceImage| {
+                engram.is_none_or(|engram| {
+                    let token = if image.video {
+                        engram.video_token
+                    } else {
+                        engram.image_token
+                    };
+                    let place = image.placement;
+                    let held = &prompt[place.start..place.end()];
+                    held.iter().all(|&t| t == token as i32)
                 })
             };
-            if !placements.iter().all(held) {
+            if !images.iter().all(held) {
                 return Err(RuntimeError::ImagePlacement(
-                    "an image's positions do not hold the model's image token".into(),
+                    "an image's positions do not hold the model's token for one".into(),
                 ));
             }
         }

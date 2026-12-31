@@ -150,12 +150,30 @@ pub(crate) fn gray(width: u32, height: u32) -> EncodedImage {
     EncodedImage::new(png(width, height, rgb)).expect("it reads back")
 }
 
+/// The Qwen tower with video, over tokens of a test's own.
+pub(crate) fn qwen_video(stamp: Tokenize) -> VisionServing {
+    let vision = Some((50, 51));
+    VisionServing {
+        video: Some(VideoMarkup {
+            pad: 60,
+            dropped: vision,
+            around: None,
+            wrap: vision,
+            row: 60,
+            stamp,
+        }),
+        ..serving()
+    }
+}
+
 /// A tower of images, or of images and video.
 pub(crate) fn looking(video: bool) -> VisionServing {
     let markup = VideoMarkup {
         pad: 200,
-        start: 201,
-        end: 202,
+        dropped: None,
+        around: Some((201, 202)),
+        wrap: None,
+        row: 7,
         stamp: Arc::new(|text| text.bytes().map(u32::from).collect()),
     };
     match video {
@@ -404,4 +422,43 @@ fn a_url_is_read_or_named_or_refused() {
         decode_base64_image(PNG_1X1).is_ok(),
         "bare base64 decodes without a data: wrapper"
     );
+}
+
+#[test]
+fn a_clip_goes_in_the_place_of_its_pad() {
+    let stamp: Tokenize = Arc::new(|text| text.bytes().map(u32::from).collect());
+    let pairs = || {
+        ["a", "bc"].map(|stamp| video::Pair {
+            stamp: stamp.to_owned(),
+            image: PreprocessedImage {
+                patches: vec![0.5; 8],
+                grid_h: 2,
+                grid_w: 4,
+            },
+        })
+    };
+    let expand = |serving: &VisionServing, before: &[u32], next| {
+        let (mut tokens, mut images) = (before.to_vec(), Vec::new());
+        let markup = serving.video.as_ref().expect("takes video");
+        let input = serving.images.video().expect("takes video");
+        let dropped = markup.expand(input, pairs().into(), next, &mut tokens, &mut images);
+        let starts: Vec<_> = images.iter().map(|i| i.placement.start).collect();
+        assert!(images.iter().all(|i| i.video));
+        (tokens, starts, dropped)
+    };
+    // Qwen's: the template's two go, and each pair has its own.
+    let qwen = qwen_video(stamp);
+    let rows = vec![97, 50, 60, 60, 51, 98, 99, 50, 60, 60, 51];
+    let (tokens, starts, dropped) = expand(&qwen, &[1, 50], Some(51));
+    assert_eq!(tokens, [&[1], &rows[..]].concat());
+    assert_eq!((starts, dropped), (vec![3, 9], true));
+    // Not one of the two alone.
+    let (tokens, _, dropped) = expand(&qwen, &[1, 50], Some(2));
+    assert_eq!(tokens, [&[1, 50], &rows[..]].concat());
+    assert!(!dropped);
+    // Muse's: the two around the clip, and its rows bare, in cells of 4x4.
+    let (tokens, starts, dropped) = expand(&looking(true), &[1, 50], Some(51));
+    assert_eq!(tokens[..3], [1, 50, 201]);
+    assert_eq!(tokens.last(), Some(&202));
+    assert_eq!((starts.len(), dropped), (2, false));
 }

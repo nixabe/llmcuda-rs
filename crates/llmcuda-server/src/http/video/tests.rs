@@ -1,23 +1,8 @@
 use super::super::media::{Media, tests::Scratch};
-use super::super::vision::tests::looking;
+use super::super::vision::tests::{looking, qwen_video};
+use super::super::vision::{expand_images, expanded_token_count};
 use super::*;
 use crate::http::error::Dialect;
-
-#[test]
-fn sampling_is_llama_cpp_s() {
-    // Ten seconds at 30 fps: 20 frames, the last the clip's last.
-    let picks = sample(300, 30.0, 600);
-    assert_eq!(picks.len(), 20);
-    assert_eq!(picks[0], 0);
-    assert_eq!(picks[1], (299.0f64 / 19.0) as u32);
-    assert_eq!(picks[19], 299);
-    // Short: never under two, never more than the clip has, even.
-    assert_eq!(sample(1, 30.0, 600), vec![0, 0]);
-    // Seven frames at two a second: six, a step of 1.2 truncated.
-    assert_eq!(sample(7, 2.0, 600), vec![0, 1, 2, 3, 4, 6]);
-    // Long: the ceiling.
-    assert_eq!(sample(100_000, 25.0, 600).len(), 600);
-}
 
 #[test]
 fn packets_are_counted_and_a_clock_is_no_rate() {
@@ -43,20 +28,6 @@ fn each_sampled_frame_is_passed_on_once() {
 fn a_probe_refuses_frames_no_model_is_shown() {
     let refused = parse_probe("width=16384\nheight=8192\nr_frame_rate=25/1\nnb_frames=9\n");
     assert!(refused.expect_err("too large").contains("pixel limit"));
-}
-
-#[test]
-fn stamps_are_tenths_of_seconds() {
-    let separator = "<|vid_frame_separator|>";
-    assert_eq!(stamp(separator, 0, 0, 30.0), "Time: 0.0s");
-    assert_eq!(
-        stamp(separator, 1, 15, 30.0),
-        "<|vid_frame_separator|>Time: 0.5s"
-    );
-    assert_eq!(
-        stamp(separator, 3, 1001, 30_000.0 / 1001.0),
-        "<|vid_frame_separator|>Time: 33.4s"
-    );
 }
 
 #[test]
@@ -170,16 +141,16 @@ async fn the_frames_shown_are_the_sampled_ones() {
             if seconds == "5" { "120" } else { rate }
         );
         let fps = probe(video.file().path()).expect("probes").fps;
-        let picks = sample(every.len() as u32, fps, 600);
+        let picks = input.sample(every.len() as u32, fps);
         assert_eq!(picks.len(), picked);
-        let pairs = decode(input, &video).expect("decodes");
+        let pairs = decode(input, &video, 1024).expect("decodes");
         assert_eq!(pairs.len(), picks.len() / 2);
         for (pair, picks) in pairs.iter().zip(picks.as_chunks::<2>().0) {
             let [first, second] = picks.map(|n| &every[n as usize]);
             let expected = input.preprocess_pair(first, second, 128, 96);
             assert_eq!(pair.image, expected.expect("cuts"), "{seconds}s at {rate}");
         }
-        let plan = Plan::of(input, &video).expect("plans");
+        let plan = Plan::of(input, &video, 1024).expect("plans");
         assert_eq!(plan.pairs(), pairs.len());
     }
 }
@@ -203,5 +174,83 @@ async fn a_list_of_other_files_is_no_clip() {
     ] {
         let (_media, listed) = staged(list.clone().into_bytes()).await;
         check(listed.file().path()).expect_err(&list);
+    }
+}
+
+/// Whole clips against llama.cpp's own path over them
+/// (`tools/oracle/capture_qwen_video.cpp`): the prompt a clip becomes, token
+/// for token, the place and size of its pairs, and the pixels of those that
+/// were captured, to the bit.
+///
+/// SKIPS without the captures (`LLMCUDA_QWEN_VIDEO_GOLDEN_DIR`), the model
+/// file whose tokens they are in (`LLMCUDA_QWEN4_MODEL`), or the tools. The
+/// pixels are `ffmpeg`'s: of the version the captures were made with.
+#[tokio::test]
+async fn a_clip_becomes_what_llama_cpp_makes_of_it() {
+    use llmcuda_kernels::{capture::captures_in, vision::video::pair_from_raster};
+    const DIRECTORY: &str = "LLMCUDA_QWEN_VIDEO_GOLDEN_DIR";
+    let captures = captures_in(DIRECTORY);
+    let model = std::env::var_os("LLMCUDA_QWEN4_MODEL");
+    let (Some(model), false, true) = (model, captures.is_empty(), tools()) else {
+        eprintln!("SKIP: no captures, or no LLMCUDA_QWEN4_MODEL");
+        return;
+    };
+    let directory = std::path::PathBuf::from(std::env::var_os(DIRECTORY).expect("is set"));
+    let tokenizer = crate::tokenizer::from_gguf(Path::new(&model)).expect("a tokenizer");
+    let id = |token: &str| tokenizer.token_to_id(token).expect("a token");
+    let (start, end) = (id("<|vision_start|>"), id("<|vision_end|>"));
+    let pad = id("<|video_pad|>");
+    let stamps = tokenizer.clone();
+    let mut vision = qwen_video(std::sync::Arc::new(move |text| {
+        stamps
+            .encode(text, false)
+            .expect("encodes")
+            .get_ids()
+            .to_vec()
+    }));
+    vision.max_tokens = 4096;
+    let markup = vision.video.as_mut().expect("takes video");
+    (markup.pad, markup.row) = (pad, pad);
+    (markup.dropped, markup.wrap) = (Some((start, end)), Some((start, end)));
+    let cfg = llmcuda_model::VisionConfig::qwen3_6_35b_a3b();
+    for (name, capture) in captures {
+        let clip = std::fs::read(directory.join(&name)).expect("the clip beside it");
+        let (_media, clip) = staged(clip).await;
+        // As the template renders it, between two tokens of text.
+        let prompt = vec![1, start, pad, end, 2];
+        let images = [EncodedImage::video(clip)];
+        let sizing = crate::http::vision::Sizing::Generation;
+        let of = Some(&vision);
+        let (tokens, pairs) =
+            expand_images(of, Dialect::OpenAi, prompt, &images, sizing).expect("expands");
+        let counted = expanded_token_count(of, Dialect::OpenAi, 5, &images);
+        assert_eq!(counted.expect("counts"), tokens.len(), "{name}");
+        let (first, tokens) = tokens.split_first().expect("tokens");
+        let (last, tokens) = tokens.split_last().expect("tokens");
+        assert_eq!((*first, *last), (1, 2));
+        let rows = |&token: &u32| if token == pad { -1 } else { token as i32 };
+        let tokens: Vec<i32> = tokens.iter().map(rows).collect();
+        assert_eq!(tokens, capture.get("tokens").unwrap().i32(), "{name}");
+        let grids: Vec<i32> = pairs
+            .iter()
+            .flat_map(|pair| [pair.placement.grid_w as i32, pair.placement.grid_h as i32])
+            .collect();
+        assert_eq!(grids, capture.get("grids").unwrap().i32(), "{name}");
+        // What a pair moves the text after it by, as `rope_delta_at` has it.
+        let moves = pairs.iter().map(|pair| pair.placement);
+        let moves: Vec<i32> = moves.map(|p| p.grid_w.max(p.grid_h) as i32).collect();
+        assert_eq!(moves, capture.get("positions").unwrap().i32(), "{name}");
+        let mut seen = 0;
+        while let Some(input) = capture.get(&format!("inp_raw.{seen}")) {
+            let (w, h) = (input.ne[0] as u32, input.ne[1] as u32);
+            let want = pair_from_raster(&cfg, &input.f32(), w, h);
+            assert_eq!(*pairs[seen].image, want, "{name} pair {seen}");
+            seen += 1;
+        }
+        println!(
+            "{name}: {} tokens, {} pairs, {seen} of them by pixel",
+            tokens.len(),
+            pairs.len()
+        );
     }
 }

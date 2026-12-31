@@ -253,12 +253,16 @@ impl AppState {
                 // images' is.
                 let video = match serving.images.video().map(|video| video.markup()) {
                     Some(markup) => {
-                        id(markup.separator)?;
+                        for spelling in markup.stamps {
+                            id(spelling)?;
+                        }
                         let stamps = tokenizer.clone();
                         Some(vision::VideoMarkup {
                             pad: id(markup.pad)?,
-                            start: id(markup.start)?,
-                            end: id(markup.end)?,
+                            dropped: pair(markup.dropped)?,
+                            around: pair(markup.around)?,
+                            wrap: pair(markup.wrap)?,
+                            row: id(markup.row)?,
                             stamp: Arc::new(move |text: &str| {
                                 stamps
                                     .encode(text, false)

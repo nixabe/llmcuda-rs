@@ -66,6 +66,7 @@ fn engram_config() -> EngramConfig {
         conv_kernel: 2,
         eos_token: 5,
         image_token: 5,
+        video_token: 6,
         row_dim: 2,
         table_rows: 200,
         multipliers,

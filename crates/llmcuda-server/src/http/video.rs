@@ -2,28 +2,23 @@
 //! decoding a clip with `ffmpeg` and `ffprobe`, sampling its frames, and
 //! pairing them as the encoder takes them.
 //!
-//! Every choice follows llama.cpp's `tools/mtmd/mtmd-helper.cpp` and
-//! `mtmd-helper-video-ffmpeg.cpp` at `79513e8`, so a clip becomes the same
-//! frames there and here:
+//! What a model looks at of a clip is its own ([`VideoInput`]): which frames,
+//! how large, and what its prompt says between them. The rest follows
+//! llama.cpp's `tools/mtmd/mtmd-helper-video-ffmpeg.cpp` at `79513e8`, so a
+//! clip becomes the same frames there and here:
 //!
 //! - **Probe**: `ffprobe` gives the first video stream's size, pixel
 //!   aspect, rotation, frame rate and frame count. A container without a
 //!   count has its packets counted (there llama.cpp goes by the duration,
 //!   which is a frame off now and then, and which Matroska, WebM and FLV do
-//!   not give their streams). The frames are taken at their displayed size: the pixel aspect applied (when it
-//!   is plausible, 0.1 to 10) and a quarter turn swapping the edges.
-//! - **Sampling** (`mtmd_video_config_init`, `MTMD_VIDEO_TEMPLATE_MUSE_GLIMMER`):
-//!   two frames a second, at least two and at most 600 or the clip's
-//!   count, rounded down to even; frame `i` of `n` is source frame
-//!   `trunc(i (N - 1) / (n - 1))`.
-//! - **Decoding**: every decoded frame in order (`-vsync passthrough`, or
+//!   not give their streams). A clip is shown with the pixel aspect applied
+//!   (when it is plausible, 0.1 to 10) and a quarter turn swapping the edges.
+//! - **Decoding**: the sampled frames in order (`-vsync passthrough`, or
 //!   `-fps_mode` from ffmpeg 5.1), as RGB24, scaled by ffmpeg's bicubic
-//!   (B 0, C 0.5) only when the displayed size is not the stored one.
-//! - **Pairs**: frames `2p` and `2p + 1` are one encoder input. Before each
-//!   pair the prompt says `Time: X.Xs`, the first frame's source time to a
-//!   tenth of a second, and before every pair but the first
-//!   `<|vid_frame_separator|>`; the whole clip sits between `<|vid_start|>`
-//!   and `<|vid_end|>`.
+//!   (B 0, C 0.5) where the model takes them at another size than they are
+//!   stored in.
+//! - **Pairs**: frames `2p` and `2p + 1` are one encoder input, behind the
+//!   text that says when they are.
 //!
 //! The clip is a file by now ([`super::media`]), for the two tools to read.
 //! `ffmpeg` drops the frames that are not sampled before it converts any, so
@@ -49,9 +44,6 @@ use super::vision::{EncodedImage, MAX_DECODED_PIXELS};
 /// The markup one video renders as before its template sees it; see
 /// [`super::vision::IMAGE_MARKER`].
 pub(crate) const VIDEO_MARKER: &str = "<|vision_start|><|video_pad|><|vision_end|>";
-
-/// Frames sampled a second.
-const SAMPLE_FPS: f64 = 2.0;
 
 /// What a clip may be, as `ffmpeg` names its demuxers. None of them opens a
 /// file other than the one it is given.
@@ -289,48 +281,33 @@ pub(super) fn check(path: &Path) -> Result<(), String> {
     probe(path).map(|_| ())
 }
 
-/// The source frames sampled from a clip of `frames` at `fps`, at most
-/// `max_frames` of them: `mtmd_video_config_init` and
-/// `mtmd_helper_video_seq::configure`, as they pair frames.
-pub(crate) fn sample(frames: u32, fps: f64, max_frames: u32) -> Vec<u32> {
-    let (src_n, max_frames) = (frames as i64, max_frames as i64);
-    let mut n = (src_n as f64 * SAMPLE_FPS / fps) as i64;
-    n = n.max(2).min(max_frames.min(src_n));
-    n = (n / 2 * 2).max(2);
-    let step = if n > 1 && src_n > 1 {
-        (src_n - 1) as f64 / (n - 1) as f64
-    } else {
-        0.0
-    };
-    (0..n).map(|i| (i as f64 * step) as u32).collect()
-}
-
-/// What goes before pair `p` whose first frame is source frame `frame`.
-pub(crate) fn stamp(separator: &str, p: usize, frame: u32, fps: f64) -> String {
-    let at = f64::from(frame) / fps;
-    if p == 0 {
-        format!("Time: {at:.1}s")
-    } else {
-        format!("{separator}Time: {at:.1}s")
-    }
-}
-
-/// A clip's plan, without decoding a frame: what `count_tokens` needs.
+/// What is looked at of a clip, without decoding a frame: what
+/// `count_tokens` needs.
 pub(crate) struct Plan {
-    pub(crate) probe: Probe,
-    /// Source frame of each sampled frame.
-    pub(crate) picks: Vec<u32>,
-    separator: &'static str,
+    probe: Probe,
+    /// Source frame of each sampled frame, two a pair.
+    picks: Vec<u32>,
+    /// The size the model is given the frames in.
+    width: u32,
+    height: u32,
 }
 
 impl Plan {
-    pub(crate) fn of(input: &dyn VideoInput, video: &EncodedVideo) -> Result<Self, String> {
+    /// Of `video`, at up to `max_tokens` a pair.
+    pub(crate) fn of(
+        input: &dyn VideoInput,
+        video: &EncodedVideo,
+        max_tokens: u32,
+    ) -> Result<Self, String> {
         let probe = probe(video.file.path())?;
-        let picks = sample(probe.frames, probe.fps, input.max_frames());
+        let picks = input.sample(probe.frames, probe.fps);
+        let (width, height) =
+            input.frame_size(picks.len(), probe.width, probe.height, max_tokens)?;
         Ok(Self {
             probe,
             picks,
-            separator: input.markup().separator,
+            width,
+            height,
         })
     }
 
@@ -341,12 +318,13 @@ impl Plan {
 
     /// Tokens of each pair's rows.
     pub(crate) fn pair_tokens(&self, input: &dyn VideoInput) -> usize {
-        input.pair_tokens(self.probe.width, self.probe.height)
+        input.pair_tokens(self.width, self.height)
     }
 
     /// The text before pair `p`.
-    pub(crate) fn stamp(&self, p: usize) -> String {
-        stamp(self.separator, p, self.picks[2 * p], self.probe.fps)
+    pub(crate) fn stamp(&self, input: &dyn VideoInput, p: usize) -> String {
+        let at = |pick: u32| f64::from(pick) / self.probe.fps;
+        input.stamp(p, [at(self.picks[2 * p]), at(self.picks[2 * p + 1])])
     }
 }
 
@@ -366,13 +344,16 @@ fn select(picks: &[u32]) -> String {
 }
 
 /// Decode a clip into its pairs, each preprocessed as it completes.
-pub(crate) fn decode(input: &dyn VideoInput, video: &EncodedVideo) -> Result<Vec<Pair>, String> {
+pub(crate) fn decode(
+    input: &dyn VideoInput,
+    video: &EncodedVideo,
+    max_tokens: u32,
+) -> Result<Vec<Pair>, String> {
     let path = video.file.path();
-    let probe = probe(path)?;
-    let picks = sample(probe.frames, probe.fps, input.max_frames());
-    let (w, h) = (probe.width, probe.height);
-    let separator = input.markup().separator;
-    let mut filter = select(&picks);
+    let plan = Plan::of(input, video, max_tokens)?;
+    let (probe, picks) = (&plan.probe, &plan.picks);
+    let (w, h) = (plan.width, plan.height);
+    let mut filter = select(picks);
     if (w, h) != (probe.stored_width, probe.stored_height) {
         filter += &format!(
             ",format=rgb24,scale={w}:{h}:flags=bicubic+accurate_rnd+full_chroma_int:\
@@ -431,7 +412,7 @@ pub(crate) fn decode(input: &dyn VideoInput, video: &EncodedVideo) -> Result<Vec
                     .preprocess_pair(&held, &frame, w, h)
                     .map_err(|e| format!("frame pair {p}: {e}"))?;
                 pairs.push(Pair {
-                    stamp: stamp(separator, p, picks[2 * p], probe.fps),
+                    stamp: plan.stamp(input, p),
                     image,
                 });
             }

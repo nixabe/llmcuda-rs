@@ -22,11 +22,12 @@ impl ModelSpec for Qwen4Exp {
 
     fn image_input(
         &self,
-        _backend: DeviceBackend,
+        backend: DeviceBackend,
         file: &GgufFile,
         config: &ModelConfig,
     ) -> Result<Box<dyn ImageInput>, String> {
-        crate::models::qwen35moe::input::image_input(file, config)
+        let video = qwen4::features(backend).is_some_and(|features| features.video);
+        crate::models::qwen35moe::input::image_input(file, config, video)
     }
 
     /// The CUDA forward's are its loader's to say. The HIP forward uploads

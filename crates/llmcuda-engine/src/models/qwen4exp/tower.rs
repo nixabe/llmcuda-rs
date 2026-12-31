@@ -1,7 +1,8 @@
 //! The vision tower `qwen4exp`'s serving runtime encodes a request's images
 //! with: the Qwen3.6 family's (`qwen3vl_merger`, [`crate::models::qwen35moe::vision`]), whose
 //! rows are as wide as this model's hidden state and stand in for a token's
-//! embedding one a position.
+//! embedding one a position. Two frames of a video are encoded as an image
+//! is, but for a slice of the patch embedding each.
 //!
 //! Resident, it holds its weights and buffers on the device for as long as
 //! the server runs. On demand, it is built for a request's images and
@@ -11,11 +12,10 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use super::device::Device;
-use super::device::{Buffer, Context, Stream};
+use super::device::{BACKEND, Buffer, Context, Device, Stream};
 use llmcuda_backend::Backend;
 use llmcuda_gguf::GgufFile;
-use llmcuda_model::{ModelConfig, VisionConfig};
+use llmcuda_model::{ModelConfig, VisionConfig, qwen4};
 
 use super::vision::{VisionForward, load_vision_weights};
 use crate::image::SequenceImage;
@@ -32,6 +32,11 @@ pub(super) enum Tower {
     },
 }
 
+/// Whether the model takes video on this backend.
+fn video() -> bool {
+    qwen4::features(BACKEND).is_some_and(|features| features.video)
+}
+
 fn failed(e: impl std::fmt::Display) -> RuntimeError {
     RuntimeError::Vision(e.to_string())
 }
@@ -43,7 +48,7 @@ fn build(
     config: &VisionConfig,
     patches: usize,
 ) -> Result<VisionForward, RuntimeError> {
-    let weights = load_vision_weights(file, config, false).map_err(failed)?;
+    let weights = load_vision_weights(file, config, video()).map_err(failed)?;
     VisionForward::new(ctx, Arc::clone(stream), config, &weights, patches).map_err(failed)
 }
 

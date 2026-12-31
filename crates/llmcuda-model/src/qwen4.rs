@@ -47,6 +47,10 @@ pub struct EngramConfig {
     pub eos_token: u32,
     /// The token an image position hashes as.
     pub image_token: u32,
+    /// The token a position of a video's frames hashes as. The files do not
+    /// say; it is the vocabulary's `<|video_pad|>`, which is what the
+    /// publisher's model has in the prompt there.
+    pub video_token: u32,
     /// Width of one table row.
     pub row_dim: u32,
     /// Rows the file's table holds; converters pad it past [`Self::min_rows`].
@@ -207,9 +211,11 @@ impl ModelSettings for Qwen4Config {}
 
 /// What it can be served with. The DFlash2 drafter, the q8_0 caches and the
 /// experts in host memory are the HIP forward's.
-pub(crate) fn features(backend: DeviceBackend) -> Option<Features> {
+pub fn features(backend: DeviceBackend) -> Option<Features> {
     let hip = backend == DeviceBackend::Hip;
     Some(Features {
+        // The HIP forward's tower has not been run on a pair of frames.
+        video: !hip,
         vision_on_demand: true,
         cache: if hip {
             CacheFormats::Alike
@@ -352,6 +358,10 @@ fn additions(file: &GgufFile, blocks: u32, period: u32) -> Result<Qwen4Config, C
                 Some(GgufValue::U32(v)) if *v != 0 => *v,
                 _ => eos_token,
             };
+            let vocabulary = file.get_string_array("tokenizer.ggml.tokens");
+            let video_token = vocabulary
+                .and_then(|tokens| tokens.iter().position(|token| token == "<|video_pad|>"))
+                .map_or(eos_token, |at| at as u32);
             let table_rows = file
                 .tensor(crate::weights::Role::EngramTable.suffix())
                 .and_then(|t| t.dims.get(1).copied())
@@ -368,6 +378,7 @@ fn additions(file: &GgufFile, blocks: u32, period: u32) -> Result<Qwen4Config, C
                 conv_kernel: required("ple.conv_kernel")?,
                 eos_token,
                 image_token,
+                video_token,
                 row_dim: required("embedding_length_per_layer_input")?,
                 table_rows,
                 multipliers,

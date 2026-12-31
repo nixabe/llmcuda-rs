@@ -20,15 +20,24 @@ pub struct ImageMarkup {
     pub row_ends: Option<(&'static str, &'static str)>,
 }
 
-/// The tokens a video expands into.
+/// The tokens a video expands into: `around`, and between them for each pair
+/// of frames its [stamp](VideoInput::stamp), `wrap`, and between those its
+/// rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VideoMarkup {
     /// What the template renders a video as.
     pub pad: &'static str,
-    pub start: &'static str,
-    pub end: &'static str,
-    /// Before every pair of frames but the first.
-    pub separator: &'static str,
+    /// The two that the template puts before and after it and that are not
+    /// in the expansion.
+    pub dropped: Option<(&'static str, &'static str)>,
+    /// What goes before the first pair and after the last.
+    pub around: Option<(&'static str, &'static str)>,
+    /// What goes before and after each pair's rows.
+    pub wrap: Option<(&'static str, &'static str)>,
+    /// The one that each row stands in for.
+    pub row: &'static str,
+    /// What else the vocabulary must hold.
+    pub stamps: &'static [&'static str],
 }
 
 /// A model's image input, by the projector that was loaded for it.
@@ -79,16 +88,33 @@ pub trait ImageInput: Debug + Send + Sync {
 pub trait VideoInput: Debug + Send + Sync {
     fn markup(&self) -> VideoMarkup;
 
-    /// The most frames sampled of a clip.
-    fn max_frames(&self) -> u32;
+    /// The source frames that are looked at of a clip of `frames` at `fps`
+    /// a second, in order, two a pair. One may be there more than once.
+    fn sample(&self, frames: u32, fps: f64) -> Vec<u32>;
+
+    /// The text before the rows of pair `pair`, whose frames are at these
+    /// seconds of the clip.
+    fn stamp(&self, pair: usize, at: [f64; 2]) -> String;
+
+    /// The size that [`Self::preprocess_pair`] is to be given the frames in,
+    /// `(width, height)`: of a clip of `frames` sampled ones, shown at
+    /// `width × height`, with at most `max_tokens` tokens a pair where the
+    /// model has no bound of its own.
+    fn frame_size(
+        &self,
+        frames: usize,
+        width: u32,
+        height: u32,
+        max_tokens: u32,
+    ) -> Result<(u32, u32), String>;
 
     /// Patches along one edge of the cell of a pair that becomes one token.
     fn merge(&self) -> u32;
 
-    /// Tokens of one pair's rows.
+    /// Tokens of one pair's rows, of frames of that size.
     fn pair_tokens(&self, width: u32, height: u32) -> usize;
 
-    /// Size and cut two frames of interleaved RGB8.
+    /// Cut two frames of interleaved RGB8.
     fn preprocess_pair(
         &self,
         first: &[u8],

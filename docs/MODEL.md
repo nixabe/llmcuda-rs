@@ -1232,8 +1232,9 @@ over that, so a step's attention does not grow with the context.
   the tower's row in place of the token's embedding, before the streams are
   made; its cache row, indexer block and n-gram window are by row as text's
   are, the n-gram embedding reading the `<|image_pad|>` the prompt holds
-  there (the file's `ple.image_token_id`; a request whose image positions
-  hold anything else is refused). What changes is what is rotated — the
+  there (the file's `ple.image_token_id`), or in a clip the
+  `<|video_pad|>`; a request whose image positions hold anything else is
+  refused. What changes is what is rotated — the
   attention's queries and keys and the indexer's queries go to the
   position's `(t, h, w)`, and a block key to its first member's — by the
   rule Qwen3.6 uses (`llmcuda_kernels::mrope`). A text sequence passes no
@@ -1256,6 +1257,7 @@ over that, so a step's attention does not grow with the context.
   comparison with llama.cpp's output for the same image, which has not
   been made. **Not run** on HIP: neither the
   kernels' differentials for image positions nor a request with an image.
+- **Video**, on the CUDA build ([below](#video)).
 - **MTP drafting**, on both builds (`qwen4exp/cuda/mtp.rs` and
   `qwen4exp/hip/mtp.rs`, with `--spec-type draft-mtp`). Block 40 is one more
   attention layer and
@@ -1338,7 +1340,7 @@ over that, so a step's attention does not grow with the context.
   approximated: the shared prefix tree's snapshots (nothing is published to
   it, and no snapshot arena is pinned), speculative decoding by anything but
   the MTP block, batched decode on the HIP forward or of a sequence that
-  drafts or has images, and on the CUDA forward a quantized KV cache,
+  drafts or has images, video on HIP, and on the CUDA forward a quantized KV cache,
   `--engram-table` and `--host-expert-layers` (with its
   `--host-expert-cache`).
 - **Run end to end** through the HTTP server on one RTX 8000
@@ -1355,6 +1357,52 @@ over that, so a step's attention does not grow with the context.
   [BENCHMARKS.md](BENCHMARKS.md#qwen4-35b-a3b-qwen4exp) has the table and
   what the remaining gaps are made of.
 
+## Video
+
+With `--mmproj`, on CUDA. The server decodes a clip as it does
+[for `muse-glimmer`](#images-and-video---mmproj); which frames, how large and
+what the prompt says of them is the model's own processor's, transformers'
+`Qwen3VLVideoProcessor` and `Qwen3VLProcessor` under the released
+`video_preprocessor_config.json` (`llmcuda_kernels::vision::video`):
+
+- **Frames**: two a second, at least 4 and at most 768, evenly spaced from the
+  first to the last; an odd count repeats its last one.
+- **Size**: all frames of a clip together stay within 25,165,824 pixels, so a
+  frame shrinks as the clip gets longer and a clip never takes more than some
+  12,300 rows: 16:9 frames keep 880 rows a pair at 720p up to 13 seconds, and
+  have 190 of them in a minute. A pair also takes no more rows than an image
+  may (`--image-max-tokens`), which is this project's bound: the tower's memory
+  is made for that many.
+- **Rows**: two frames are one input to the tower, each through a temporal
+  slice of the patch embedding of its own. The rest of the tower does what it
+  does for an image, for the checkpoint attends within a pair and never across.
+- **In the prompt**: for each pair `<X.X seconds>`, the time halfway between
+  its frames, then `<|vision_start|>`, a `<|video_pad|>` a row and
+  `<|vision_end|>`. The template's own `<|vision_start|>` and `<|vision_end|>`
+  around the clip are dropped, as by transformers, vLLM and llama.cpp; the
+  `processing_qwen4.py` in the model's repository, copied from an older
+  version, keeps them. Each pair is placed as an image is.
+
+llama.cpp's `mtmd` (`79513e8`) makes the same of a clip but for two things. It
+halves an odd frame count the other way in the size's budget, and it puts
+`<|image_pad|>` at every row, which this model alone can tell apart: the n-gram
+embedding reads the token. transformers and vLLM keep `<|video_pad|>`, and so
+does this.
+
+A pair of 880 rows encodes in 100 ms on a Quadro RTX 8000, one of 190 in 19 ms:
+ten seconds at 720p are 8,900 prompt tokens and a second of encoding, a minute
+12,000 and 1.2 s. The pairs are encoded like images, one a step before the
+request's first prefill piece, so another sequence goes on decoding
+([SCHEDULER.md](SCHEDULER.md#images-go-first-one-a-step)). A clip already seen
+in the conversation is resumed past as an image is.
+
+The prompt and the grids of five clips are llama.cpp's, the pixels are its to
+the bit in the six pairs that were captured of three of them, and the encoder is
+held to its rows of those ([TESTING.md](TESTING.md#video)). Through the server,
+Swift-Qwen4-35B-A3B at Q4_K_M told the colours of a clip and when they change,
+described ten seconds of an animated film, and read the counter in the last of
+768 frames. What the trunk makes of a clip's rows has not been compared with
+another implementation's.
 
 # Muse Glimmer 1.5 30B (`muse-glimmer`)
 

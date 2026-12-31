@@ -71,14 +71,17 @@ pub struct VisionServingConfig {
 /// Tokenizes text, special tokens read as such.
 pub(crate) type Tokenize = Arc<dyn Fn(&str) -> Vec<u32> + Send + Sync>;
 
-/// The tokens a video expands into, for a tower that takes video,
-/// and the tokenizer for the text between its pairs.
+/// The tokens a video expands into, for a tower that takes video
+/// ([`llmcuda_engine::models::images::VideoMarkup`]), and the tokenizer for
+/// the text between its pairs.
 pub(crate) struct VideoMarkup {
     /// What the template renders a video as.
     pub(crate) pad: u32,
-    pub(crate) start: u32,
-    pub(crate) end: u32,
-    /// Tokenize a pair's `Time: X.Xs`, special tokens read as such.
+    pub(crate) dropped: Option<(u32, u32)>,
+    pub(crate) around: Option<(u32, u32)>,
+    pub(crate) wrap: Option<(u32, u32)>,
+    pub(crate) row: u32,
+    /// Tokenize a pair's stamp, special tokens read as such.
     pub(crate) stamp: Tokenize,
 }
 
@@ -86,9 +89,60 @@ impl std::fmt::Debug for VideoMarkup {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("VideoMarkup")
             .field("pad", &self.pad)
-            .field("start", &self.start)
-            .field("end", &self.end)
+            .field("around", &self.around)
+            .field("wrap", &self.wrap)
             .finish_non_exhaustive()
+    }
+}
+
+impl VideoMarkup {
+    /// Put a clip's pairs in the place of its pad: `expanded` ends before it,
+    /// and `next` is the token after it. True if that one goes too.
+    fn expand(
+        &self,
+        input: &dyn VideoInput,
+        pairs: Vec<video::Pair>,
+        next: Option<u32>,
+        expanded: &mut Vec<u32>,
+        images: &mut Vec<SequenceImage>,
+    ) -> bool {
+        let dropped = self
+            .dropped
+            .is_some_and(|(before, after)| expanded.last() == Some(&before) && next == Some(after));
+        if dropped {
+            expanded.pop();
+        }
+        let of = |pair: Option<(u32, u32)>| (pair.map(|p| p.0), pair.map(|p| p.1));
+        let ((start, end), (before, after)) = (of(self.around), of(self.wrap));
+        expanded.extend(start);
+        for pair in pairs {
+            expanded.extend((self.stamp)(&pair.stamp));
+            expanded.extend(before);
+            let placement = ImagePlacement {
+                start: expanded.len(),
+                grid_h: pair.image.grid_h / input.merge(),
+                grid_w: pair.image.grid_w / input.merge(),
+                content_hash: content_hash(&pair.image),
+            };
+            expanded.extend(std::iter::repeat_n(self.row, placement.tokens()));
+            images.push(SequenceImage::frames(placement, pair.image));
+            expanded.extend(after);
+        }
+        expanded.extend(end);
+        dropped
+    }
+
+    /// How many tokens [`Self::expand`] makes of a clip whose pad, and what
+    /// goes with it, are counted already: how many more.
+    fn tokens(&self, input: &dyn VideoInput, plan: &video::Plan) -> usize {
+        let two = |pair: Option<(u32, u32)>| if pair.is_some() { 2 } else { 0 };
+        let stamps: usize = (0..plan.pairs())
+            .map(|p| (self.stamp)(&plan.stamp(input, p)).len())
+            .sum();
+        let pair = plan.pair_tokens(input) + two(self.wrap);
+        let all = two(self.around) + stamps + plan.pairs() * pair;
+        // A clip has a pair at least.
+        all - 1 - two(self.dropped)
     }
 }
 
@@ -355,7 +409,8 @@ pub(crate) fn expand_images(
     let mut expanded = Vec::with_capacity(tokens.len());
     let mut sequence_images = Vec::with_capacity(images.len());
     let mut next = 0usize;
-    for &token in &tokens {
+    let mut tokens = tokens.into_iter().peekable();
+    while let Some(token) = tokens.next() {
         let is_video = video_markup.is_some_and(|(markup, _)| token == markup.pad);
         if token != vision.image_pad && !is_video {
             expanded.push(token);
@@ -374,24 +429,14 @@ pub(crate) fn expand_images(
         match (&image.video, video_markup) {
             (None, _) if !is_video => {}
             (Some(clip), Some((markup, input))) if is_video => {
-                let pairs = video::decode(input, clip)
+                let pairs = video::decode(input, clip, vision.max_tokens)
                     .map_err(|e| ApiError::bad_request(dialect, format!("video {next}: {e}")))?;
                 next += 1;
-                let cell = input.merge();
-                expanded.push(markup.start);
-                for pair in pairs {
-                    expanded.extend((markup.stamp)(&pair.stamp));
-                    let preprocessed = pair.image;
-                    let placement = ImagePlacement {
-                        start: expanded.len(),
-                        grid_h: preprocessed.grid_h / cell,
-                        grid_w: preprocessed.grid_w / cell,
-                        content_hash: content_hash(&preprocessed),
-                    };
-                    expanded.extend(std::iter::repeat_n(vision.image_pad, placement.tokens()));
-                    sequence_images.push(SequenceImage::frames(placement, preprocessed));
+                let after = tokens.peek().copied();
+                let images = &mut sequence_images;
+                if markup.expand(input, pairs, after, &mut expanded, images) {
+                    tokens.next();
                 }
-                expanded.push(markup.end);
                 continue;
             }
             _ => {
@@ -537,14 +582,9 @@ pub(crate) fn expanded_token_count(
     let mut count = token_count;
     for (index, image) in images.iter().enumerate() {
         if let (Some(clip), Some((markup, input))) = (&image.video, video_markup) {
-            let plan = video::Plan::of(input, clip)
+            let plan = video::Plan::of(input, clip, vision.max_tokens)
                 .map_err(|e| ApiError::bad_request(dialect, format!("video {index}: {e}")))?;
-            let stamps: usize = (0..plan.pairs())
-                .map(|p| (markup.stamp)(&plan.stamp(p)).len())
-                .sum();
-            // The one pad becomes the start, the stamps, every pair's
-            // rows and the end.
-            count += 1 + stamps + plan.pairs() * plan.pair_tokens(input);
+            count += markup.tokens(input, &plan);
             continue;
         }
         // The single rendered pad becomes one pad per merged patch.

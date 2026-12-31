@@ -352,6 +352,7 @@ fn the_ngram_embedding_matches_the_reference_across_uneven_pieces() {
         conv_kernel: shape.kernel as u32,
         eos_token: 0,
         image_token: 0,
+        video_token: 0,
         row_dim: shape.row_dim as u32,
         table_rows: 0,
         multipliers: [0; ENGRAM_MAX_NGRAM],

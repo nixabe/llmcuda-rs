@@ -487,9 +487,9 @@ slightly. See [TESTING.md](TESTING.md#images-against-the-reference).
 
 ## Video input
 
-`muse-glimmer` on CUDA, started with `--mmproj`, also takes video, wherever a
-message may carry an image. `/v1/models` lists `video` among the input
-modalities of a server that does. All chat endpoints read the same parts:
+`muse-glimmer` and `qwen4exp` on CUDA, started with `--mmproj`, also take video,
+wherever a message may carry an image. `/v1/models` lists `video` among the
+input modalities of a server that does. All chat endpoints read the same parts:
 
 - **OpenAI chat**, as vLLM and llama.cpp have it:
   `{"type": "video_url", "video_url": {"url": "data:video/mp4;base64,..."}}`
@@ -516,10 +516,12 @@ The container is one that holds its own pictures — MP4, MOV, MKV, WebM, AVI,
 MPEG, FLV, Ogg, WMV, GIF and a few more — and the codec whatever the server's
 `ffmpeg` reads, whatever media type is declared. A playlist is none: it would
 have the server open other files. Without `ffmpeg` and `ffprobe` on its `PATH`
-a video is a 400. Two frames a second are looked at, at most 600 of a clip, and
-its sound is not.
-[MODEL.md](MODEL.md#images-and-video---mmproj) has how the frames are taken and
-what they cost.
+a video is a 400. Two frames a second are looked at, at most 600 of a clip on
+`muse-glimmer` and 768 on `qwen4exp`, and its sound is not. A minute at 720p is
+some 15,700 prompt tokens on the first and 11,900 on the second.
+[MODEL.md](MODEL.md) has how each takes the frames and what they cost:
+[`muse-glimmer`](MODEL.md#images-and-video---mmproj),
+[`qwen4exp`](MODEL.md#video).
 
 ## Files
 
@@ -607,7 +609,7 @@ check what comes back. The same goes for `store`, `web_search_options`,
 tool's `strict` is accepted too: calls are held to their schemas as far as the
 grammar above goes, whether it is there or not.
 
-Video is refused by every model but `muse-glimmer` on CUDA
+Video is refused by every model but `muse-glimmer` and `qwen4exp` on CUDA
 ([Video input](#video-input)), and images are refused whenever the rules in
 [Image input](#image-input) are not met — no `--mmproj`, a remote URL without
 `--media-urls`, or an image in a system or assistant message.

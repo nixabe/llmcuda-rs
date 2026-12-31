@@ -28,7 +28,7 @@ speaks the OpenAI and Anthropic APIs.
 - **Works with existing clients.** Chat completions, completions, responses
   and messages endpoints, with streaming, reasoning, tool calls and an optional
   API key.
-- **Images** on most models, and video on Muse Glimmer.
+- **Images** on most models, and video on Muse Glimmer and Qwen4.
 - **Speculative decoding** with n-gram lookup, the model's own MTP head or a
   trained drafter, depending on the model.
 - **A desktop app** that starts the server and monitors the GPUs, for those

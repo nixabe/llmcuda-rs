@@ -177,9 +177,10 @@ fn names(which: impl Fn(&Model) -> bool) -> String {
 #[doc(hidden)]
 pub fn published_projector(kind: &str) -> Option<Box<dyn images::ImageInput>> {
     match kind {
-        "qwen3vl_merger" => Some(Box::new(qwen35moe::input::QwenImages(
-            llmcuda_model::VisionConfig::qwen3_6_35b_a3b(),
-        ))),
+        "qwen3vl_merger" => Some(Box::new(qwen35moe::input::QwenImages {
+            tower: llmcuda_model::VisionConfig::qwen3_6_35b_a3b(),
+            video: true,
+        })),
         "muse-glimmer-1.5" => Some(Box::new(muse_glimmer::input::MuseImages::new(
             llmcuda_model::MuseVisionConfig::muse_glimmer_1_5(),
             DeviceBackend::Cuda,

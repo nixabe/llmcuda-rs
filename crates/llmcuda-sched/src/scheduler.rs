@@ -181,6 +181,23 @@ impl Scheduler {
         true
     }
 
+    /// Take back `tokens` of prompt the step just scheduled granted a request
+    /// whose engine has something to do for it first: it keeps its place and
+    /// its blocks, and is granted them again.
+    pub fn take_back(&mut self, id: RequestId, tokens: u32) -> bool {
+        let Some(req) = self.running.iter_mut().find(|req| req.id == id) else {
+            return false;
+        };
+        req.computed_tokens = req.computed_tokens.saturating_sub(tokens);
+        true
+    }
+
+    /// Learn that `decodes` sessions waited `elapsed` for work of a prompt's
+    /// that is no pass: they have their share of the time after it.
+    pub fn observe_apart(&mut self, decodes: usize, elapsed: Duration) {
+        self.pace.observe_apart(decodes, elapsed);
+    }
+
     /// Whether the time of a step is worth waiting for the device to know:
     /// one that carries prompt beside decodes, under a step limit or paid for
     /// with a share of the time.

@@ -183,6 +183,15 @@ impl Pace {
         }
     }
 
+    /// Learn that `decodes` sessions waited `elapsed` for work of a prompt's
+    /// that is no pass, its images: owed to them as a prompt's time is, and no
+    /// measure of what a token of prompt costs.
+    pub fn observe_apart(&mut self, decodes: usize, elapsed: Duration) {
+        if decodes > 0 {
+            self.owed += self.price * elapsed.as_secs_f64();
+        }
+    }
+
     pub fn max_step(&self) -> Duration {
         self.max_step
     }
@@ -267,6 +276,25 @@ mod tests {
         let ms = 10.0 + 2.0 * decodes as f64 + per_token * f64::from(prompt);
         pace.observe(decodes, prompt, Duration::from_secs_f64(ms * MS));
         ms
+    }
+
+    #[test]
+    fn work_that_is_no_pass_is_owed_for_and_not_learned_from() {
+        let mut pace = Pace::new(DEFAULT_MAX_STEP, 256, 3).with_decode_share(50);
+        step(&mut pace, 1, 0, 0.0);
+        let before = pace.prompt_cost();
+        pace.observe_apart(1, Duration::from_millis(30));
+        // 12 ms a step: the third has paid for the 30.
+        for _ in 0..2 {
+            step(&mut pace, 1, 0, 0.0);
+            assert!(pace.holds_prompt(1));
+        }
+        step(&mut pace, 1, 0, 0.0);
+        assert!(!pace.holds_prompt(1));
+        assert_eq!(pace.prompt_cost(), before);
+        // Nobody waited.
+        pace.observe_apart(0, Duration::from_millis(30));
+        assert!(!pace.holds_prompt(1));
     }
 
     #[test]

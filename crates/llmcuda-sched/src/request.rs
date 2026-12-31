@@ -80,6 +80,11 @@ impl BatchDescription {
         !self.prefills.is_empty()
     }
 
+    /// Whether the step has no work at all.
+    pub fn is_empty(&self) -> bool {
+        self.decodes.is_empty() && self.prefills.is_empty()
+    }
+
     /// Total tokens scheduled this step, decode and prefill combined.
     pub fn total_tokens(&self) -> u32 {
         self.decodes.iter().map(|d| d.tokens).sum::<u32>()

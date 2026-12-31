@@ -968,3 +968,19 @@ fn a_new_request_starts_when_the_share_is_paid() {
     let waited = (0..).find(|_| timed_step(&mut s).1 > 0).unwrap();
     assert_eq!(waited, 6);
 }
+
+/// A request whose grant was taken back keeps its place and its blocks, and
+/// is granted the same tokens again.
+#[test]
+fn a_grant_taken_back_is_made_again() {
+    let mut s = sched(4096, 256, 3, 100_000);
+    s.admit(req(1, 6000, 16)).expect("admitted");
+    let first = s.step();
+    let free = s.free_attention_blocks();
+    assert!(s.take_back(RequestId(1), first.prefills[0].tokens));
+    let again = s.step();
+    assert_eq!(first.prefills, again.prefills);
+    assert_eq!(s.free_attention_blocks(), free);
+    assert!(s.is_running(RequestId(1)));
+    assert!(!s.take_back(RequestId(2), 1));
+}

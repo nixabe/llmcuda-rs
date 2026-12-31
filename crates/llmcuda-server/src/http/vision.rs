@@ -49,7 +49,7 @@ const IMAGE_PAD: &str = "<|image_pad|>";
 
 /// Decoded pixels cap. A compressed image expands ~3 bytes per pixel here;
 /// this bounds a small upload from decompressing into gigabytes of RGB.
-const MAX_DECODED_PIXELS: u64 = 8192 * 8192;
+pub(super) const MAX_DECODED_PIXELS: u64 = 8192 * 8192;
 
 /// The most images of one request read at once: each takes a core, and the
 /// host has other requests.

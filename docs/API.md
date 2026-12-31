@@ -512,8 +512,10 @@ The first two are one limit: a request has room for one clip of 50 MB, which is
 in the server's memory two or three times over; an uploaded or fetched clip is
 only ever on its disk.
 
-The container and codec are whatever the server's `ffmpeg` reads, whatever
-media type is declared. Without `ffmpeg` and `ffprobe` on its `PATH`
+The container is one that holds its own pictures — MP4, MOV, MKV, WebM, AVI,
+MPEG, FLV, Ogg, WMV, GIF and a few more — and the codec whatever the server's
+`ffmpeg` reads, whatever media type is declared. A playlist is none: it would
+have the server open other files. Without `ffmpeg` and `ffprobe` on its `PATH`
 a video is a 400. Two frames a second are looked at, at most 600 of a clip, and
 its sound is not.
 [MODEL.md](MODEL.md#images-and-video---mmproj) has how the frames are taken and

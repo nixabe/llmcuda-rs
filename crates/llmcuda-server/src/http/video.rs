@@ -7,8 +7,10 @@
 //! frames there and here:
 //!
 //! - **Probe**: `ffprobe` gives the first video stream's size, pixel
-//!   aspect, rotation, frame rate, frame count and duration. The frames
-//!   are taken at their displayed size: the pixel aspect applied (when it
+//!   aspect, rotation, frame rate and frame count. A container without a
+//!   count has its packets counted (there llama.cpp goes by the duration,
+//!   which is a frame off now and then, and which Matroska, WebM and FLV do
+//!   not give their streams). The frames are taken at their displayed size: the pixel aspect applied (when it
 //!   is plausible, 0.1 to 10) and a quarter turn swapping the edges.
 //! - **Sampling** (`mtmd_video_config_init`, `MTMD_VIDEO_TEMPLATE_MUSE_GLIMMER`):
 //!   two frames a second, at least two and at most 600 or the clip's
@@ -24,8 +26,14 @@
 //!   and `<|vid_end|>`.
 //!
 //! The clip is a file by now ([`super::media`]), for the two tools to read.
-//! Its frames are preprocessed a pair at a time as they arrive, so the decoded
-//! clip is never held whole.
+//! `ffmpeg` drops the frames that are not sampled before it converts any, so
+//! only the sampled ones cross the pipe, and they are preprocessed a pair at a
+//! time as they arrive: the decoded clip is never held whole.
+//!
+//! **A clip is somebody else's file**, and some of what `ffmpeg` calls a
+//! format is a list of other files for it to open: a playlist, a `concat`
+//! script. Only containers that hold their own pictures are read
+//! ([`FORMATS`]), and no protocol but the file's.
 
 use std::io::Read;
 use std::path::Path;
@@ -36,7 +44,7 @@ use base64::Engine as _;
 use llmcuda_engine::models::images::{PreprocessedImage, VideoInput};
 
 use super::media::{Kind, MOST_INLINE, Named, Source, Staged, payload};
-use super::vision::EncodedImage;
+use super::vision::{EncodedImage, MAX_DECODED_PIXELS};
 
 /// The markup one video renders as before its template sees it; see
 /// [`super::vision::IMAGE_MARKER`].
@@ -44,6 +52,14 @@ pub(crate) const VIDEO_MARKER: &str = "<|vision_start|><|video_pad|><|vision_end
 
 /// Frames sampled a second.
 const SAMPLE_FPS: f64 = 2.0;
+
+/// What a clip may be, as `ffmpeg` names its demuxers. None of them opens a
+/// file other than the one it is given.
+const FORMATS: &str = "mov,matroska,avi,mpegts,mpeg,mpegvideo,m4v,flv,ogg,asf,gif,apng,h264,hevc,\
+                       av1,obu,ivf,nut,mxf,dv,rm,yuv4mpegpipe";
+
+/// The options either tool opens a clip with.
+const GUARDED: [&str; 4] = ["-format_whitelist", FORMATS, "-protocol_whitelist", "file"];
 
 /// A clip's first video stream, as `ffprobe` describes it.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -56,7 +72,7 @@ pub(crate) struct Probe {
     stored_height: u32,
     /// Source frames a second.
     pub(crate) fps: f64,
-    /// Source frames.
+    /// Source frames; zero where the container does not say.
     pub(crate) frames: u32,
     /// Whether this ffmpeg spells `-vsync` as `-fps_mode`.
     fps_mode: bool,
@@ -145,7 +161,7 @@ fn has_fps_mode(version: &str) -> bool {
 /// Read `ffprobe`'s `key=value` lines into a [`Probe`].
 fn parse_probe(text: &str) -> Result<Probe, String> {
     let (mut width, mut height, mut fps) = (0u32, 0u32, 0f64);
-    let (mut frames, mut duration) = (None::<u32>, None::<f64>);
+    let mut frames = 0u32;
     let (mut sar, mut rotation, mut fps_mode) = (1.0f64, 0i32, true);
     for line in text.lines() {
         let Some((key, value)) = line.split_once('=') else {
@@ -156,8 +172,7 @@ fn parse_probe(text: &str) -> Result<Probe, String> {
             "width" => width = value.parse().unwrap_or(0),
             "height" => height = value.parse().unwrap_or(0),
             "r_frame_rate" => fps = rational(value),
-            "nb_frames" => frames = value.parse().ok(),
-            "duration" => duration = value.parse().ok(),
+            "nb_frames" => frames = value.parse().unwrap_or(0),
             "sample_aspect_ratio" => {
                 sar = match value.split_once(':') {
                     Some((n, d)) => match (n.parse::<f64>(), d.parse::<f64>()) {
@@ -183,18 +198,10 @@ fn parse_probe(text: &str) -> Result<Probe, String> {
     if width == 0 || height == 0 || fps <= 0.0 {
         return Err("the video has no video stream ffprobe can read".to_owned());
     }
-    // A container that omits the count still gives the duration.
-    let frames = match (frames, duration) {
-        (Some(n), _) if n > 0 => n,
-        (_, Some(d)) if d > 0.0 => (d * fps).round_ties_even() as u32,
-        _ => 0,
-    };
-    if frames == 0 {
-        return Err(
-            "the video's length is unknown: it has neither a frame count nor a \
-                    duration"
-                .to_owned(),
-        );
+    if u64::from(width) * u64::from(height) > MAX_DECODED_PIXELS {
+        return Err(format!(
+            "the video's frames are {width}x{height}, over the {MAX_DECODED_PIXELS} pixel limit"
+        ));
     }
     Ok(Probe {
         width,
@@ -213,9 +220,9 @@ fn probe(path: &Path) -> Result<Probe, String> {
     // refuses the list, and with it the clip. Every version prints these
     // keys, the rotation as side data or, before that, the `rotate` tag.
     let output = Command::new("ffprobe")
+        .args(["-v", "quiet"])
+        .args(GUARDED)
         .args([
-            "-v",
-            "quiet",
             "-show_program_version",
             "-show_streams",
             "-select_streams",
@@ -230,7 +237,51 @@ fn probe(path: &Path) -> Result<Probe, String> {
     if !output.status.success() {
         return Err("ffprobe could not read the video".to_owned());
     }
-    parse_probe(&String::from_utf8_lossy(&output.stdout))
+    let mut probe = parse_probe(&String::from_utf8_lossy(&output.stdout))?;
+    if probe.frames == 0 {
+        count(path, &mut probe)?;
+    }
+    Ok(probe)
+}
+
+/// The frames of a clip whose container does not say how many it has, and
+/// their rate: its packets are read, and nothing is decoded.
+fn count(path: &Path, probe: &mut Probe) -> Result<(), String> {
+    let output = Command::new("ffprobe")
+        .args(["-v", "quiet"])
+        .args(GUARDED)
+        .args(["-select_streams", "v:0"])
+        .args(["-show_entries", "packet=pts_time", "-of", "csv=p=0"])
+        .arg(path)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| tool_failed("ffprobe", &e))?;
+    (probe.frames, probe.fps) = counted(&String::from_utf8_lossy(&output.stdout), probe.fps);
+    if probe.frames == 0 {
+        return Err("the video has no frames".to_owned());
+    }
+    Ok(())
+}
+
+/// How many packets `times` lists, one a line, and the rate they come at.
+/// That is `declared`, unless it is not even near: such a container may
+/// declare its clock's rate instead, a thousand a second.
+fn counted(times: &str, declared: f64) -> (u32, f64) {
+    let (mut frames, mut first, mut last) = (0u32, f64::INFINITY, f64::NEG_INFINITY);
+    for line in times.lines().filter(|line| !line.trim().is_empty()) {
+        frames += 1;
+        // Some have no time.
+        if let Ok(at) = line.trim().trim_end_matches(',').parse::<f64>() {
+            (first, last) = (first.min(at), last.max(at));
+        }
+    }
+    let measured = f64::from(frames.saturating_sub(1)) / (last - first);
+    let known = measured.is_finite() && measured > 0.0;
+    if known && (declared / measured - 1.0).abs() > 0.02 {
+        (frames, measured)
+    } else {
+        (frames, declared)
+    }
 }
 
 /// Whether the file at `path` is a clip that can be shown to a model.
@@ -305,6 +356,15 @@ pub(crate) struct Pair {
     pub(crate) image: PreprocessedImage,
 }
 
+/// The filter that passes on the source frames of `picks` alone, each once,
+/// however often it was picked.
+fn select(picks: &[u32]) -> String {
+    let mut frames = picks.to_vec();
+    frames.dedup();
+    let frames: Vec<String> = frames.iter().map(|n| format!("eq(n,{n})")).collect();
+    format!("select='{}'", frames.join("+"))
+}
+
 /// Decode a clip into its pairs, each preprocessed as it completes.
 pub(crate) fn decode(input: &dyn VideoInput, video: &EncodedVideo) -> Result<Vec<Pair>, String> {
     let path = video.file.path();
@@ -312,18 +372,20 @@ pub(crate) fn decode(input: &dyn VideoInput, video: &EncodedVideo) -> Result<Vec
     let picks = sample(probe.frames, probe.fps, input.max_frames());
     let (w, h) = (probe.width, probe.height);
     let separator = input.markup().separator;
-    let mut command = Command::new("ffmpeg");
-    command.args(["-nostdin", "-i"]).arg(path);
+    let mut filter = select(&picks);
     if (w, h) != (probe.stored_width, probe.stored_height) {
-        command.args([
-            "-vf",
-            &format!(
-                "format=rgb24,scale={w}:{h}:flags=bicubic+accurate_rnd+full_chroma_int:\
-                 param0=0:param1=0.5"
-            ),
-        ]);
+        filter += &format!(
+            ",format=rgb24,scale={w}:{h}:flags=bicubic+accurate_rnd+full_chroma_int:\
+             param0=0:param1=0.5"
+        );
     }
+    let mut command = Command::new("ffmpeg");
     command
+        .arg("-nostdin")
+        .args(GUARDED)
+        .arg("-i")
+        .arg(path)
+        .args(["-map", "0:v:0", "-vf", &filter])
         .args([
             if probe.fps_mode {
                 "-fps_mode"
@@ -347,25 +409,19 @@ pub(crate) fn decode(input: &dyn VideoInput, video: &EncodedVideo) -> Result<Vec
     let frame_bytes = w as usize * h as usize * 3;
     let (mut frame, mut held) = (vec![0u8; frame_bytes], Vec::new());
     let mut pairs = Vec::with_capacity(picks.len() / 2);
-    let mut source = 0u32;
-    let mut read = |frame: &mut [u8]| match stdout.read_exact(frame) {
-        Ok(()) => Ok(true),
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
-        Err(e) => Err(format!("ffmpeg's frames could not be read: {e}")),
-    };
-    let mut have = false;
+    let mut last = None;
     let result = (|| {
         for (i, &want) in picks.iter().enumerate() {
             // A repeated pick reuses the frame already read.
-            while !have || source <= want {
-                if !read(&mut frame)? {
-                    return Err(format!(
-                        "the video ended at frame {source} of the {} it declares",
+            if last != Some(want) {
+                stdout.read_exact(&mut frame).map_err(|e| match e.kind() {
+                    std::io::ErrorKind::UnexpectedEof => format!(
+                        "the video ended before frame {want} of the {} it declares",
                         probe.frames
-                    ));
-                }
-                have = true;
-                source += 1;
+                    ),
+                    _ => format!("ffmpeg's frames could not be read: {e}"),
+                })?;
+                last = Some(want);
             }
             if i % 2 == 0 {
                 held.clone_from(&frame);

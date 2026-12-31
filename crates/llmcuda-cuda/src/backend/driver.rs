@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use cudarc::driver::{
     CudaContext, CudaEvent, CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtr,
-    DevicePtrMut, DriverError, PinnedHostSlice, result, sys,
+    DevicePtrMut, DriverError, result, sys,
 };
 use cudarc::nvrtc::Ptx;
 use llmcuda_backend::{Backend, DeviceAddress, DeviceDescription, Element, EventKind, MemoryInfo};
@@ -236,17 +236,24 @@ impl Backend for Cuda {
     ) -> Result<CudaHostBuffer<T>, DriverError> {
         let bytes = len
             .checked_mul(size_of::<T>())
-            .expect("an allocation's byte count fits a usize");
-        // SAFETY: uninitialized `u8` is sound to hold, and the caller has
-        // accepted uninitialized contents.
-        let mut pinned = unsafe { device.alloc_pinned::<u8>(bytes) }?;
-        let ptr = pinned.as_mut_ptr()?;
+            .filter(|&bytes| isize::try_from(bytes).is_ok())
+            .expect("an allocation's byte count fits an isize");
         // Blocking, so a host thread waiting on a copy sleeps rather than
-        // spins.
+        // spins. Made first: if the allocation below fails, dropping it is
+        // all the cleanup there is.
         let event = device.new_event(Some(sys::CUevent_flags::CU_EVENT_BLOCKING_SYNC))?;
+        device.bind_to_thread()?;
+        // Not the wrapper's pinned slice, which is write-combined: the
+        // processor may then read it past its caches, and a sampler goes
+        // over a row of logits several times. Portable, for any device's
+        // stream may copy to or from it.
+        let flags = sys::CU_MEMHOSTALLOC_PORTABLE;
+        // SAFETY: the context is current, and the caller has accepted
+        // uninitialized contents. The driver has no allocation of nothing,
+        // so a buffer without elements has a byte.
+        let ptr = unsafe { result::malloc_host(bytes.max(1), flags) }?;
         Ok(CudaHostBuffer {
-            _pinned: pinned,
-            ptr,
+            ptr: ptr.cast(),
             bytes,
             len,
             event,
@@ -446,18 +453,15 @@ impl Backend for Cuda {
 
 /// Page-locked host memory holding `T`.
 ///
-/// The driver wrapper's pinned slice, allocated as bytes — the wrapper
-/// allocates only types it has blessed itself — and read as `T`.
+/// The driver's own allocation, which the processor caches as it does any
+/// other memory, freed when the buffer drops.
 ///
 /// The buffer carries one event: every copy into or out of it waits on that
 /// event before it is submitted and records it after, so copies touching the
 /// buffer run in the order they were submitted whichever streams they were
-/// submitted on, and a host read waits for the last of them. The wrapper
-/// keeps an event of its own for the same purpose, but records it only
-/// while its event tracking is on, which [`Backend::open`] turns off.
+/// submitted on, and a host read waits for the last of them.
 pub struct CudaHostBuffer<T> {
-    /// Owns the allocation; never read through.
-    _pinned: PinnedHostSlice<u8>,
+    /// Of `cuMemHostAlloc`, and this buffer's alone.
     ptr: *mut u8,
     bytes: usize,
     len: usize,
@@ -499,7 +503,12 @@ impl<T> CudaHostBuffer<T> {
 
 impl<T> Drop for CudaHostBuffer<T> {
     fn drop(&mut self) {
-        // The allocation must outlive every copy recorded against it.
+        // The allocation must outlive every copy recorded against it. This
+        // makes its context the thread's own, whichever thread that is.
         let _ = self.event.synchronize();
+        // SAFETY: allocated by `malloc_host` in `alloc_host` and freed only
+        // here, with every copy done.
+        let freed = unsafe { result::free_host(self.ptr.cast()) };
+        self.event.context().record_err(freed);
     }
 }

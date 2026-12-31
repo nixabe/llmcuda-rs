@@ -1587,7 +1587,7 @@ pair `Time: X.Xs` (its first frame's time, after `<|vid_frame_separator|>`
 for all but the first) and its rows, then `<|vid_end|>`. A clip's pairs
 are encoded like images, a pair a step and all of them before the request's
 first prefill piece: a minute of video at 720p, 60 pairs of 252 rows at
-373 ms a pair, is about 22 s of encoding, twice that beside sequences that
+282 ms a pair, is about 17 s of encoding, twice that beside sequences that
 decode and keep their share of the time, and 0.4 GB of rows held in host
 memory. With `--mmproj-on-demand` they are encoded in one go at admission,
 and the card's other sequences do not step meanwhile.

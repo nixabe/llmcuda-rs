@@ -82,7 +82,7 @@ pub const DELTA_RECORD: usize = DELTA_KEY + DELTA_STEPS * (DELTA_KEY + DELTA_VAL
 /// Rows that a wide pass takes the rule through at a time, and the words that
 /// a head has of so many. Mirror `NC_T` and `NC_WORDS` of `chunk.cuh`.
 const CHUNK_ROWS: usize = 16;
-const CHUNK_WORDS: usize = 6820;
+const CHUNK_WORDS: usize = 6832;
 
 /// The three projections of a pass's rows, as computed: the queries
 /// `[rows][heads * 128]`, the keys and the values `[rows][3][heads][..]`.

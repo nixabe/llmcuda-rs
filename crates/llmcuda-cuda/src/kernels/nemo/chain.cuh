@@ -19,6 +19,19 @@
 // rounded is what is read of it and what is added, once each, and never what
 // it holds.
 //
+// The rule is linear in a column's state and values together. So a warp takes
+// both times one power of two, `by`, and what it leaves times the inverse, and
+// no operand leaves binary16. It is known before the first chunk. A step takes
+// a column's part along a key some of the way to a value and leaves the rest,
+// so it adds no more than that value's square to the square of the column's
+// norm; no decay is above one. Then with the most that a column can be at the
+// start and the largest value of the pass, `top`, none is ever longer than
+//
+//   start + sqrt(steps) top,
+//
+// and no value, product, difference or correction is above that and `top`.
+// The bound may be far off: what is 2^-28 of it still has all of its bits.
+//
 // Four more warps bring the next chunk to shared memory while one is worked
 // on, for there is none that would otherwise wait for it. All eight go through
 // one loop, and meet at its end. `state` is `[heads][ND_V][ND_K]`, `out`
@@ -58,7 +71,7 @@ extern "C" __global__ void __launch_bounds__(256) nemo_chain(
             next[p][1] = values[p * 4 * ND_V + 8];
         }
     };
-    float s[16][4];
+    float s[16][4], most = 0.0f, top = 0.0f;
     if (brings) {
         bring(0);
     } else {
@@ -70,12 +83,31 @@ extern "C" __global__ void __launch_bounds__(256) nemo_chain(
             s[4 * run + 2 * m][2 * h + 1] = x.y;
             s[4 * run + 2 * m + 1][2 * h] = x.z;
             s[4 * run + 2 * m + 1][2 * h + 1] = x.w;
+            most = fmaxf(most, fmaxf(fmaxf(fabsf(x.x), fabsf(x.y)), fmaxf(fabsf(x.z), fabsf(x.w))));
         }
+        for (int c = lane; c < count; c += 32)
+            top = fmaxf(top, *(const float*)(mine + (long long)c * NC_WORDS + NC_TOP));
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            most = fmaxf(most, __shfl_xor_sync(0xffffffff, most, o));
+            top = fmaxf(top, __shfl_xor_sync(0xffffffff, top, o));
+        }
+    }
+    // A column's norm is at most sqrt(ND_K) times its largest.
+    const float steps = (float)(NC_T * ND_R) * count;
+    const int under = nc_under(11.32f * most + (sqrtf(steps) + 1.0f) * top);
+    const float by = nc_power(under), back = nc_power(-under);
+    if (!brings) {
+#pragma unroll
+        for (int n = 0; n < 16; ++n)
+#pragma unroll
+            for (int i = 0; i < 4; ++i) s[n][i] *= by;
         ask();
     }
-    // The unit matrix, by which a product is its operand in fp32.
-    const unsigned one = nc_pack(g == 2 * j ? 1.0f : 0.0f, g == 2 * j + 1 ? 1.0f : 0.0f);
-    const float scale = 1.0f / sqrtf((float)ND_K);
+    // Where a lane has the one entry of a diagonal that is its own to fill. By
+    // that matrix a product is its operand in fp32.
+    const unsigned diagonal = g >> 1 == j ? 1u << (16 * (g & 1)) : 0;
+    const float scale = back * (1.0f / sqrtf((float)ND_K));
     __syncthreads();
     for (int c = 0; c < count; ++c) {
         if (brings) {
@@ -83,6 +115,10 @@ extern "C" __global__ void __launch_bounds__(256) nemo_chain(
         } else {
             const uint4* in = staged[c & 1];
             const float* own = (const float*)in;
+            unsigned one[2 * ND_R];
+#pragma unroll
+            for (int p = 0; p < 2 * ND_R; ++p)
+                one[p] = muse_f2h(own[NC_BACK + p * 2 + (j >> 1)] * by) * diagonal;
             float x[2 * NC_TURNS][4] = {};
             {
                 unsigned h[16][2];
@@ -118,7 +154,7 @@ extern "C" __global__ void __launch_bounds__(256) nemo_chain(
                     x[p][1] *= -f1;
                     x[p][2] *= -f0;
                     x[p][3] *= -f1;
-                    na_mma(x[p], next[p][0], next[p][1], one);
+                    na_mma(x[p], next[p][0], next[p][1], one[p]);
                 }
                 const float(&read)[4] = x[2 * ND_R + half];
                 o[half][0] = read[0] * f0;
@@ -191,8 +227,8 @@ extern "C" __global__ void __launch_bounds__(256) nemo_chain(
 #pragma unroll
     for (int i = 0; i < 16; ++i) {
         const int run = i >> 2, m = (i >> 1) & 1, h = i & 1;
-        st[8 * run + m + h * 2 * ND_K] =
-            make_float4(s[4 * run + 2 * m][2 * h], s[4 * run + 2 * m][2 * h + 1],
-                        s[4 * run + 2 * m + 1][2 * h], s[4 * run + 2 * m + 1][2 * h + 1]);
+        st[8 * run + m + h * 2 * ND_K] = make_float4(
+            s[4 * run + 2 * m][2 * h] * back, s[4 * run + 2 * m][2 * h + 1] * back,
+            s[4 * run + 2 * m + 1][2 * h] * back, s[4 * run + 2 * m + 1][2 * h + 1] * back);
     }
 }

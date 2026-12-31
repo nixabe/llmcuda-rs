@@ -21,6 +21,12 @@
 //
 // A chunk is two halves of eight tokens. Each half has an inverse, and between
 // them is a product: two of 24 steps are a third of the work of one of 48.
+//
+// What is multiplied is binary16, which ends at 65,504, and the values and the
+// state need not. So both are multiplied by powers of two before they are
+// rounded: here four tokens' values of a step by one of their own, and in the
+// chain all that a warp reads and makes by one for the pass. Keys, decays and
+// inverses are never above one.
 #define NC_T 16
 #define NC_TURNS (ND_R + 1)
 #define NC_HALF (NC_T / 2)
@@ -30,10 +36,12 @@
 #define NC_FROM 5248    // the state's decay from the start to a token,
 #define NC_TO 5264      // and from the token to the end
 #define NC_LEFT 5280    // and over all of it
-#define NC_STAGED 5284  // what every column of the state wants
-#define NC_VALUE 5284   // [ND_R][8 pairs of tokens][ND_V]: halves, a pair a word
+#define NC_TOP 5281     // the largest of its values
+#define NC_BACK 5284    // [ND_R][4 fours of tokens]: what takes their values back
+#define NC_STAGED 5296  // what every column of the state wants
+#define NC_VALUE 5296   // [ND_R][8 pairs of tokens][ND_V]: halves, a pair a word
 #define NC_WORDS (NC_VALUE + ND_R * NC_T / 2 * ND_V)
-static_assert(NC_WORDS == 6820, "delta.rs has the number too");
+static_assert(NC_WORDS == 6832, "delta.rs has the number too");
 
 // A row of 128 halves is sixteen fours of words, four to a run of 32 keys.
 // Where the `i`th four of a run is among those of a half's eight tokens: each
@@ -46,6 +54,15 @@ static_assert(NC_WORDS == 6820, "delta.rs has the number too");
 __device__ __forceinline__ unsigned nc_pack(float a, float b) {
     return (unsigned)muse_f2h(a) | ((unsigned)muse_f2h(b) << 16);
 }
+
+// The power of two, by its exponent, that takes what is at most `x` to under
+// 2^15. That is half of what binary16 holds; the other half is for what
+// rounding adds. What is under 2 is taken for 2, so that nothing is as good as
+// something: the exponent is one of -114 to 13, and either sign of it a float's.
+__device__ __forceinline__ int nc_under(float x) {
+    return 14 + 127 - (__float_as_int(fmaxf(x, 2.0f)) >> 23);
+}
+__device__ __forceinline__ float nc_power(int e) { return __int_as_float((127 + e) << 23); }
 
 // A half's triangle: what the turns of a token and of those after it have of
 // each step, the row of step `s` of token `t` from `nc_row(t, s)` on. The rows
@@ -74,7 +91,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) nemo_chunk(
     const float* __restrict__ a, unsigned* __restrict__ chunks, int heads, int rows, float floor) {
     __shared__ __align__(16) uint4 unit[NC_TURNS * 2][4][32];
     __shared__ float4 triangle[2][NC_ROWS + NC_PAST];
-    __shared__ float since[NC_T][NC_T], rate[ND_R][NC_T];
+    __shared__ float since[NC_T][NC_T], rate[ND_R][NC_T], tops[ND_R];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int head = blockIdx.x, first = blockIdx.y * NC_T;
     unsigned* mine = chunks + ((long long)head * gridDim.y + blockIdx.y) * NC_WORDS;
@@ -98,42 +115,62 @@ extern "C" __global__ void __launch_bounds__(256, 2) nemo_chunk(
         // The queries are the last kind of turn.
         const int kind = warp ? warp - 1 : ND_R;
         const int s = (warp - ND_R - 1) * 2 + (lane >> 4);  // of a value
-        uint2 before = make_uint2(0, 0);
+        const unsigned sixteen = 0xffffu << (lane & 16);    // the lanes of `s`
+        float top = 0.0f;
         for (int t = 0; t < NC_T; t += NC_AHEAD) {
 #pragma unroll
             for (int i = 0; i < NC_AHEAD; ++i) x[3 + i] = next[i];
             if (t + NC_AHEAD < NC_T)
 #pragma unroll
                 for (int i = 0; i < NC_AHEAD; ++i) next[i] = row_of(first + t + NC_AHEAD + i);
+            float4 y[NC_AHEAD];
 #pragma unroll
             for (int i = 0; i < NC_AHEAD; ++i) {
-                float4 y = make_float4(nd_tap(x[i].x, x[i + 1].x, x[i + 2].x, x[i + 3].x, w0),
-                                       nd_tap(x[i].y, x[i + 1].y, x[i + 2].y, x[i + 3].y, w1),
-                                       nd_tap(x[i].z, x[i + 1].z, x[i + 2].z, x[i + 3].z, w2),
-                                       nd_tap(x[i].w, x[i + 1].w, x[i + 2].w, x[i + 3].w, w3));
-                if (warp <= ND_R) y = nd_unit(y);
-                uint2 h = make_uint2(nc_pack(y.x, y.y), nc_pack(y.z, y.w));
-                if (first + t + i >= rows) h = make_uint2(0, 0);
-                if (warp <= ND_R) {
+                y[i] = make_float4(nd_tap(x[i].x, x[i + 1].x, x[i + 2].x, x[i + 3].x, w0),
+                                   nd_tap(x[i].y, x[i + 1].y, x[i + 2].y, x[i + 3].y, w1),
+                                   nd_tap(x[i].z, x[i + 1].z, x[i + 2].z, x[i + 3].z, w2),
+                                   nd_tap(x[i].w, x[i + 1].w, x[i + 2].w, x[i + 3].w, w3));
+                if (first + t + i >= rows) y[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            }
+            if (warp <= ND_R) {
+#pragma unroll
+                for (int i = 0; i < NC_AHEAD; ++i) {
+                    const float4 u = nd_unit(y[i]);
+                    const uint2 h = make_uint2(nc_pack(u.x, u.y), nc_pack(u.z, u.w));
                     const int token = t + i, half = token / NC_HALF;
                     const int four = ((kind * 2 + half) * 4 + (lane >> 3)) * 32 +
                                      NC_SLOT(token % NC_HALF, (lane >> 1) & 3);
                     const int word = 4 * four + 2 * (lane & 1);
                     *(uint2*)((unsigned*)unit + word) = h;
                     *(uint2*)(mine + NC_UNIT + word) = h;
-                } else if (i & 1) {
+                }
+            } else {
+                float most = 0.0f;
+#pragma unroll
+                for (int i = 0; i < NC_AHEAD; ++i)
+                    most = fmaxf(most, fmaxf(fmaxf(fabsf(y[i].x), fabsf(y[i].y)),
+                                             fmaxf(fabsf(y[i].z), fabsf(y[i].w))));
+#pragma unroll
+                for (int o = 8; o > 0; o >>= 1)
+                    most = fmaxf(most, __shfl_xor_sync(sixteen, most, o));
+                top = fmaxf(top, most);
+                const int e = nc_under(most);
+                const float by = nc_power(e);
+                if ((lane & 15) == 0)
+                    ((float*)mine)[NC_BACK + s * (NC_T / NC_AHEAD) + t / NC_AHEAD] = nc_power(-e);
+#pragma unroll
+                for (int i = 0; i < NC_AHEAD; i += 2) {
+                    const float4 a = y[i], b = y[i + 1];
                     *(uint4*)(mine + NC_VALUE + (s * NC_HALF + ((t + i) >> 1)) * ND_V +
                               4 * (lane & 15)) =
-                        make_uint4(__byte_perm(before.x, h.x, 0x5410),
-                                   __byte_perm(before.x, h.x, 0x7632),
-                                   __byte_perm(before.y, h.y, 0x5410),
-                                   __byte_perm(before.y, h.y, 0x7632));
+                        make_uint4(nc_pack(a.x * by, b.x * by), nc_pack(a.y * by, b.y * by),
+                                   nc_pack(a.z * by, b.z * by), nc_pack(a.w * by, b.w * by));
                 }
-                before = h;
             }
 #pragma unroll
             for (int i = 0; i < 3; ++i) x[i] = x[NC_AHEAD + i];
         }
+        if (warp > ND_R && (lane & 15) == 0) tops[s] = top;
     } else if (warp == ND_R * 2) {
         // A lane a token.
         const int r = first + lane;
@@ -160,6 +197,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) nemo_chunk(
                 make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     }
     __syncthreads();
+    if (threadIdx.x == 0) *(float*)(mine + NC_TOP) = fmaxf(fmaxf(tops[0], tops[1]), tops[2]);
     const int g = lane >> 2, j = lane & 3;
     {
         // The products of the keys: two warps a kind of turn, half of the

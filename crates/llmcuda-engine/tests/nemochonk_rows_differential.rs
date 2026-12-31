@@ -773,6 +773,99 @@ fn a_wide_recurrent_pass_holds_at_the_edges() {
     x.check_wide(&device, &mut rng, &[rows], 0.0);
 }
 
+/// Values and a state that binary16 holds, whose difference it does not: a
+/// value of 40,000 where the state has -40,000. The correction, 40,000 at the
+/// rate one half, is finite, and so must everything be that shares a product
+/// with it.
+#[test]
+fn a_difference_past_binary16_is_a_finite_correction() {
+    let Some(device) = device() else {
+        return;
+    };
+    let mut rng = Xorshift64Star::new(61);
+    let (heads, large) = (3, 40_000.0f32);
+    for rows in [1, 8, 9, 16, 40] {
+        let mut x = Recurrent::new(&mut rng, rows, heads);
+        // Values, too, as they are projected.
+        x.keys_as_given();
+        let values = heads * DELTA_KEY * (1 + DELTA_STEPS) * 4..;
+        for taps in x.conv[values].chunks_mut(4) {
+            taps.copy_from_slice(&[0.0, 0.0, 0.0, 1.0]);
+        }
+        // No decay and rates of one half, along the first coordinate alone.
+        x.alpha.fill(-200.0);
+        x.beta.fill(0.0);
+        for key in x.k.chunks_mut(DELTA_KEY) {
+            key.fill(0.0);
+            key[0] = 1_000.0;
+        }
+        // One head's column 5 has the difference, all else is as it was.
+        let (head, column) = (1, 5);
+        for step in x.v.chunks_mut(heads * DELTA_VALUE) {
+            step[head * DELTA_VALUE + column] = large;
+        }
+        let mut start = rng.vec_f32(heads * DELTA_KEY * DELTA_VALUE, -1.0, 1.0);
+        let row = (head * DELTA_VALUE + column) * DELTA_KEY;
+        start[row] = -large;
+        println!("{rows} rows with a difference of {}", 2.0 * large);
+        let got = x.check_wide_from(&device, &mut rng, &[rows], 0.0, &start, WIDE);
+        // Three corrections toward the value halve what is left of it.
+        let left = 2.0 * large * 0.5f32.powi((rows * DELTA_STEPS).min(100) as i32);
+        let off = (got.state[row] - (large - left)).abs() / large;
+        assert!(off < WIDE.0, "the state is {} at it", got.state[row]);
+        // What shares a tile with the column has its own size's precision.
+        let hist = vec![0.0; 3 * heads * DELTA_RECORD];
+        let mut state = start.clone();
+        let (rule, _) = x.reference(rows, 0.0, &hist, &mut state);
+        let got = x.device(&device, (&[rows], false), 0.0, &hist, &start);
+        let others = |x: &[f32], wide: usize| -> Vec<f32> {
+            let columns = x.chunks(wide).enumerate();
+            let others = columns.filter(|(i, _)| i % (heads * DELTA_VALUE) != row / DELTA_KEY);
+            others.flat_map(|(_, c)| c.to_vec()).collect()
+        };
+        check_near(
+            "the others' output",
+            &others(&got.rule, 1),
+            &others(&rule, 1),
+            WIDE,
+        );
+        let states = [&got.state, &state].map(|s| others(s, DELTA_KEY));
+        check_near("the others' state", &states[0], &states[1], WIDE);
+    }
+}
+
+/// Values and states of any size, for which binary16 alone is no measure.
+#[test]
+fn a_wide_recurrent_pass_holds_at_any_size() {
+    let Some(device) = device() else {
+        return;
+    };
+    let mut rng = Xorshift64Star::new(62);
+    let (rows, heads) = (100, 3);
+    let state = heads * DELTA_KEY * DELTA_VALUE;
+    let sizes = [
+        (1.0, 1e-6),
+        (1e-6, 1.0),
+        (1e-6, 1e-6),
+        (7e4, 1.0),
+        (1.0, 7e4),
+    ];
+    let more = [(6e4, 6e4), (1e6, 1e6), (1e15, 1.0), (1e15, 1e15)];
+    for (values, held) in sizes.into_iter().chain(more) {
+        println!("values of {values:e}, a state of {held:e}");
+        let mut x = Recurrent::new(&mut rng, rows, heads);
+        x.v.iter_mut().for_each(|v| *v *= values);
+        let start = rng.vec_f32(state, -held, held);
+        x.check_wide_from(&device, &mut rng, &[rows], 0.0, &start, WIDE);
+        x.check_wide_from(&device, &mut rng, &[rows - 33, 33], 0.0, &start, WIDE);
+    }
+    println!("a large state that is forgotten, and small values behind it");
+    let mut x = Recurrent::new(&mut rng, rows, heads);
+    x.alpha[..heads].fill(6e4);
+    let start = rng.vec_f32(state, -1e6, 1e6);
+    x.check_wide_from(&device, &mut rng, &[rows], 0.0, &start, WIDE);
+}
+
 /// What a pass over drafts leaves of a row that stands is what a pass that
 /// ends at that row leaves, and keeping it changes nothing.
 #[test]

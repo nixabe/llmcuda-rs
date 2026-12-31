@@ -428,6 +428,67 @@ fn a_piece_read_for_its_caches_leaves_the_same() {
     }
 }
 
+/// Every row of a wide pass's logits and of narrow ones', in page-locked
+/// memory and in the caller's own, with errors in between.
+fn read_both_ways(cards: &mut NemoCards) -> Vec<Vec<f32>> {
+    const ROWS: usize = 6;
+    let prompt = tokens(1, WIDTH + 4 * ROWS);
+    let mut sequence = (cards.sequence(CAPACITY, KvCacheType::F16, false)).unwrap();
+    let mut room = cards.host_row().unwrap();
+    let mut own = vec![0.0; cards.vocab()];
+    let mut seen: Vec<Vec<f32>> = Vec::new();
+    let (wide, narrow) = prompt.split_at(WIDTH);
+    for piece in core::iter::once(wide).chain(narrow.chunks(ROWS)) {
+        cards.run(&mut sequence, piece, ROWS, None).unwrap();
+        for row in [5, 5, 2, 1, 4, 3, 0] {
+            cards.logits(row, &mut own).unwrap();
+            let there = cards.logits_on_host(row, &mut room).unwrap();
+            assert!(same(there, &own), "row {row} of {}", piece.len());
+            // As a grammar does, that leaves out what it does not allow.
+            there.fill(f32::NEG_INFINITY);
+            seen.push(own.clone());
+        }
+        // None of these is a row, and none is in the way of the next.
+        assert!(cards.logits_on_host(ROWS, &mut room).is_err());
+        assert!(cards.logits_on_host(usize::MAX, &mut room).is_err());
+        assert!(cards.logits(ROWS, &mut own).is_err());
+        let short = own.len() - 1;
+        assert!(cards.logits(0, &mut own[..short]).is_err());
+        let there = cards.logits_on_host(0, &mut room).unwrap();
+        assert!(same(there, &seen[seen.len() - 1]), "a row after errors");
+    }
+    seen
+}
+
+/// A row of logits is the same in page-locked memory as in the caller's own,
+/// whichever row it is and however often its room has been used. A row that is
+/// not there is an error, and the cards go on.
+#[test]
+fn logits_in_page_locked_memory_are_the_ones_on_the_card() {
+    let Some((file, streams)) = there() else {
+        return;
+    };
+    for halves in [false, true] {
+        let cards = match halves {
+            true => NemoCards::load_halves(&streams, &file, WIDTH, CAPACITY, false),
+            false => {
+                let first = core::slice::from_ref(&(0..LAYERS));
+                NemoCards::load(&streams[..1], &file, first, WIDTH, CAPACITY, false)
+            }
+        };
+        let mut cards = cards.expect("the model loads");
+        let shared = halves && cards.share(&file).expect("the other's rows load");
+        let seen = read_both_ways(&mut cards);
+        // Not one row over and over: 5 twice, and then others.
+        assert!(same(&seen[0], &seen[1]) && !same(&seen[1], &seen[2]));
+        assert!(!same(&seen[0], &seen[7]), "another pass's");
+        println!(
+            "halves {halves}, shared {shared}: {} rows the same",
+            seen.len()
+        );
+    }
+}
+
 #[test]
 fn where_the_layers_are_divided_changes_no_bit() {
     let Some((file, streams)) = there() else {

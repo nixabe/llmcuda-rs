@@ -67,6 +67,21 @@ impl Drop for NemoCards {
 /// A row of logits on the host, in page-locked memory.
 pub struct HostRow(<Cuda as Backend>::HostBuffer<f32>);
 
+/// Where row `row` of `held` logits begins, `vocab` to a row, if it is among
+/// them and `room` on the host is for one row: of a longer one the rest would
+/// be nobody's.
+fn row_at(row: usize, vocab: usize, held: usize, room: usize) -> Res<usize> {
+    if room != vocab {
+        return Err(err(format!(
+            "room for {room} logits, and a row has {vocab}"
+        )));
+    }
+    let end = row.checked_add(1).and_then(|rows| rows.checked_mul(vocab));
+    end.filter(|&end| end <= held)
+        .map(|end| end - vocab)
+        .ok_or_else(|| err(format!("no row {row} among {held} logits")))
+}
+
 /// Which rows a pass over several sequences has: so many of each, one's
 /// after another's.
 pub(super) struct Rows<'a, 'b> {
@@ -450,9 +465,10 @@ impl NemoCards {
     /// Row `row` of the logits the last pass left.
     pub fn logits(&self, row: usize, into: &mut [f32]) -> Res<()> {
         let NemoCard { stream, pass, .. } = self.last();
-        let at = row * self.vocab();
-        let copied = Cuda::copy_to_host(stream, &pass.logits(stream), at, into);
-        self.settled(copied.map_err(err))
+        let logits = pass.logits(stream);
+        let at = row_at(row, self.vocab(), logits.len(), into.len());
+        let copied = at.and_then(|at| Cuda::copy_to_host(stream, &logits, at, into).map_err(err));
+        self.settled(copied)
     }
 
     /// Room on the host for a row of logits, to be had once and used again.
@@ -465,17 +481,21 @@ impl NemoCards {
     }
 
     /// [`Self::logits`] by way of page-locked memory: from there a sampler or
-    /// a grammar reads it, and nothing is copied twice.
+    /// a grammar reads it, and nothing is copied twice. `into` is of this
+    /// model's [`Self::host_row`].
     pub fn logits_on_host<'a>(&self, row: usize, into: &'a mut HostRow) -> Res<&'a mut [f32]> {
         let NemoCard { stream, pass, .. } = self.last();
-        let (from, len) = (row * self.vocab(), self.vocab());
-        let to = &mut into.0;
-        let copied = Cuda::copy_to_pinned(stream, &pass.logits(stream), from, to, 0, len);
-        // For the stream and not for the buffer, which puts the thread to
-        // sleep: a step is over before it has woken up.
-        let copied = copied.and_then(|()| Cuda::synchronize(stream));
-        let there = copied.and_then(|()| Cuda::host_slice_mut(to));
-        self.settled(there.map_err(err))
+        let logits = pass.logits(stream);
+        let (to, vocab) = (&mut into.0, self.vocab());
+        let there = row_at(row, vocab, logits.len(), Cuda::host_len(to)).and_then(|at| {
+            Cuda::copy_to_pinned(stream, &logits, at, to, 0, vocab)
+                // For the stream and not for the buffer, which puts the
+                // thread to sleep: a step is over before it has woken up.
+                .and_then(|()| Cuda::synchronize(stream))
+                .and_then(|()| Cuda::host_slice_mut(to))
+                .map_err(err)
+        });
+        self.settled(there)
     }
 
     /// The head's input of every row of the last pass, and in a wide pass
@@ -681,4 +701,25 @@ fn marks_of(cards: &[NemoCard]) -> Res<Vec<<Cuda as Backend>::Event>> {
 /// its libraries is submitted in whichever that is.
 fn bind(card: &NemoCard) -> Res<()> {
     card.stream.context().bind_to_thread().map_err(err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::row_at;
+
+    #[test]
+    fn a_row_of_logits_is_one_the_pass_has_and_as_long_as_its_room() {
+        const VOCAB: usize = 1000;
+        assert_eq!(row_at(0, VOCAB, 6 * VOCAB, VOCAB).unwrap(), 0);
+        assert_eq!(row_at(5, VOCAB, 6 * VOCAB, VOCAB).unwrap(), 5 * VOCAB);
+        assert!(row_at(6, VOCAB, 6 * VOCAB, VOCAB).is_err(), "past the last");
+        assert!(row_at(5, VOCAB, 6 * VOCAB - 1, VOCAB).is_err(), "cut short");
+        for row in [usize::MAX, usize::MAX / VOCAB] {
+            assert!(row_at(row, VOCAB, 6 * VOCAB, VOCAB).is_err(), "{row}");
+        }
+        // Another vocabulary's: the rest of the longer would be nobody's.
+        for room in [0, VOCAB - 1, VOCAB + 1] {
+            assert!(row_at(0, VOCAB, 6 * VOCAB, room).is_err(), "{room}");
+        }
+    }
 }

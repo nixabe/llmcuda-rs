@@ -80,6 +80,12 @@ __device__ __forceinline__ void npl_one(
     if (active) nemo_gemv_store(acc, y, n_rows, n0);
 }
 
+// One matrix times one row, by itself. Room for five blocks, as below.
+extern "C" __global__ void __launch_bounds__(NEMO_GWARPS * 32, 5) nemo_gemv_q8_r1(NEMO_GEMV_ARGS) {
+    __shared__ __align__(16) unsigned char sx[2][NEMO_XTRIP];
+    npl_one<4>(sx, w, aux, xh, xm, xl, xd, y, n_rows, k, blockIdx.x);
+}
+
 // The same of several rows of activations, which are read where they are, and
 // the weights with them.
 template <int R, int RPW, class Y>

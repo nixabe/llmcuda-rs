@@ -2,9 +2,9 @@
 
 `docker-compose.yml` and `Dockerfile` at the repository root build and serve
 the engine in a container. This is a deployment convenience, not a development
-environment: the image contains the `llmcuda` server binary and nothing else —
-no benches, no `probe`, no test harness, no toolchain. Development still
-happens on the host, as [CONTRIBUTING.md](../CONTRIBUTING.md) describes.
+environment: the image contains the `llmcuda` server binary, `ffmpeg` and
+`curl` — no benches, no `probe`, no test harness, no toolchain. Development
+still happens on the host, as [CONTRIBUTING.md](../CONTRIBUTING.md) describes.
 
 The image is built for CUDA only. A server for HIP (ROCm) has no container
 image; build and run it on the host as the [README](../README.md#build-and-run) shows.
@@ -64,6 +64,13 @@ Serving text only means blanking the line in `docker-compose.yml`
 (`LLMCUDA_MMPROJ: ""`) or commenting it out: the server reads an empty
 `LLMCUDA_*` variable as unset. A path that is set but wrong still fails
 preflight fast and by name, which is what you want from a typo.
+
+**Video needs nothing more** with a model that takes it
+([API.md](API.md#video-input)): the image has Ubuntu 22.04's `ffmpeg` 4.4,
+which decodes the clips. With the libraries it depends on it is about 400 MB
+of the image. To do without, take `ffmpeg` out of the serve stage's
+`apt-get install` in the `Dockerfile`; a video is then a 400, and nothing
+else changes.
 
 ## The default command
 

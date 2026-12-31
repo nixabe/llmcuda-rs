@@ -1569,10 +1569,11 @@ Resident, the encoder holds 4.2 GiB; `--mmproj-on-demand` keeps its
 weights on the host and uploads them for each request with images.
 
 **Video** is a `video_url` or `input_video` part holding a base64 `data:`
-URI, which the template renders as `<|video|>`. The server decodes it as
-llama.cpp's `mtmd-helper` does, with the `ffmpeg` and `ffprobe` on its
-`PATH` (they are not in the Docker image; without them a video is a
-400), except that it reads the probe from `-show_streams`: the
+URI ([API.md](API.md#video-input)), which the template renders as
+`<|video|>`. The server decodes it as llama.cpp's `mtmd-helper` does, with
+the `ffmpeg` and `ffprobe` on its `PATH` (the Docker image has them; without
+them a video is a 400), except that it reads the probe from
+`-show_streams`: the
 `-show_entries` list llama.cpp asks for names a section ffprobe before
 5.0 lacks, so there every clip fails to open. Frames at their displayed
 size, two a second, at least two and at

@@ -70,9 +70,12 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
 FROM ${BASE}
 
 ARG DEBIAN_FRONTEND=noninteractive
-# curl is here for the compose healthcheck and nothing else.
+# curl is here for the compose healthcheck and nothing else. ffmpeg, which
+# brings ffprobe, decodes the clips of a model that takes video: the server
+# runs both by name. It is about 400 MB with what it depends on, and a server
+# that is never sent a clip does not need it.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && apt-get install -y --no-install-recommends ca-certificates curl ffmpeg \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /out/llmcuda /usr/local/bin/llmcuda

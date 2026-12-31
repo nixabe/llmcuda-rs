@@ -124,6 +124,42 @@ impl Extent {
         })
     }
 
+    /// [`Self::of`] the rows of a narrow pass's sequences, each of which has
+    /// some: what is kept of a pass is found by how many sequences are before.
+    fn of_runs(runs: impl IntoIterator<Item = usize>, heads: usize) -> Result<Self, InklingError> {
+        let mut every = 0usize;
+        for rows in runs {
+            if rows == 0 {
+                return Err(InklingError::Shape("a sequence of no rows in a pass"));
+            }
+            every = every.saturating_add(rows);
+        }
+        Self::of(every, heads)
+    }
+
+    /// No rows or no heads: nothing that a grid could be made of.
+    fn is_nothing(self) -> bool {
+        self.words == 0
+    }
+
+    /// Where the last of `count` rows that a narrow pass keeps ends, from `at`
+    /// on and `apart` from each other, and that distance as the kernel has it.
+    fn kept(self, at: usize, apart: usize, count: usize) -> Result<(usize, i64), InklingError> {
+        let one = self.heads as usize * (3 * DELTA_RECORD + DELTA_VALUE * DELTA_KEY);
+        if count > 1 && apart < one {
+            return Err(InklingError::Shape("kept rows that lie over each other"));
+        }
+        let end = count
+            .saturating_sub(1)
+            .checked_mul(apart)
+            .and_then(|n| n.checked_add(at))
+            .and_then(|n| n.checked_add(one));
+        match (end, i64::try_from(apart)) {
+            (Some(end), Ok(apart)) => Ok((end, apart)),
+            _ => Err(InklingError::Shape("kept rows past what memory has")),
+        }
+    }
+
     /// What [`NemoKernels::delta_chain`] reads and writes.
     fn check_chain(
         self,
@@ -263,7 +299,7 @@ impl NemoKernels {
         check(x, r, w, rows, heads)?;
         need("delta history", hist.len(), 3 * channels)?;
         need("delta chunks", chunks.len(), extent.words)?;
-        if extent.words == 0 {
+        if extent.is_nothing() {
             return Ok(());
         }
         let mut l = Cuda::launch(stream, &self.chunk);
@@ -312,7 +348,7 @@ impl NemoKernels {
     ) -> Result<(), InklingError> {
         let extent = Extent::of(rows, heads)?;
         extent.check_chain(chunks, state, out)?;
-        if extent.words == 0 {
+        if extent.is_nothing() {
             return Ok(());
         }
         let mut l = Cuda::launch(stream, &self.chain);
@@ -349,7 +385,7 @@ impl NemoKernels {
             need("gated norm out32", o.len(), rows * n)?;
         }
         need_planes(&planes, rows * n, n)?;
-        if rows == 0 {
+        if extent.is_nothing() {
             return Ok(());
         }
         let (a16, a32) = (
@@ -389,10 +425,7 @@ impl NemoKernels {
         if runs.is_empty() || runs.len() > GEMV_MAX_ROWS {
             return Err(InklingError::Shape("the rows of a few sequences"));
         }
-        let every = runs
-            .iter()
-            .try_fold(0usize, |rows, run| rows.checked_add(run.rows));
-        let extent = Extent::of(every.unwrap_or(usize::MAX), heads)?;
+        let extent = Extent::of_runs(runs.iter().map(|run| run.rows), heads)?;
         let (mut arg, mut rows) = (RunsArg::default(), 0);
         for (i, run) in runs.iter_mut().enumerate() {
             run.of.check(heads)?;
@@ -408,21 +441,18 @@ impl NemoKernels {
         if let Some(k) = &kept
             && count > 0
         {
-            let one = heads * (3 * DELTA_RECORD + DELTA_VALUE * DELTA_KEY);
-            if count > 1 && k.apart < one {
-                return Err(InklingError::Shape("kept rows apart from each other"));
-            }
-            let end = k.at + (count - 1) * k.apart + one;
+            let end;
+            (end, apart) = extent.kept(k.at, k.apart, count)?;
             need("delta kept", k.floats.len(), end)?;
             let floats = Cuda::address(&*k.floats, stream);
-            (kept_at, apart) = (floats.element::<f32>(k.at).raw(), k.apart as i64);
+            kept_at = floats.element::<f32>(k.at).raw();
         }
         let n = heads * DELTA_VALUE;
         if let Some(o) = &out32 {
             need("delta out32", o.len(), rows * n)?;
         }
         need_planes(&planes, rows * n, n)?;
-        if rows == 0 {
+        if extent.is_nothing() {
             return Ok(());
         }
         let a32 = address(out32.as_deref(), stream);
@@ -499,5 +529,53 @@ mod tests {
         // Each fits, and the two together do not.
         assert!(!refused(1_048_560, 2048));
         assert!(refused(1_048_560, 2049));
+    }
+
+    #[test]
+    fn a_pass_of_no_heads_or_no_rows_is_nothing() {
+        for (rows, heads) in [(0, 24), (3, 0), (0, 0)] {
+            assert!(Extent::of(rows, heads).unwrap().is_nothing());
+        }
+        assert!(Extent::of_runs([1, 2], 0).unwrap().is_nothing());
+        assert!(!Extent::of_runs([1], 1).unwrap().is_nothing());
+    }
+
+    #[test]
+    fn a_sequence_of_no_rows_is_refused_wherever_it_stands() {
+        for runs in [&[0][..], &[0, 3], &[3, 0], &[1, 0, 2]] {
+            let of = Extent::of_runs(runs.iter().copied(), 24);
+            assert!(matches!(of, Err(InklingError::Shape(_))), "{runs:?}");
+        }
+        assert_eq!(
+            Extent::of_runs([2, 1, 3], 24).unwrap(),
+            Extent::of(6, 24).unwrap()
+        );
+        assert!(Extent::of_runs([usize::MAX, usize::MAX], 24).is_err());
+        assert!(Extent::of_runs([usize::MAX, 1], 24).is_err());
+    }
+
+    #[test]
+    fn kept_rows_lie_apart_and_end_where_a_usize_does() {
+        let pass = Extent::of(4, 24).unwrap();
+        let one = 24 * (3 * 704 + 64 * 128);
+        assert_eq!(pass.kept(7, one, 3).unwrap(), (7 + 3 * one, one as i64));
+        assert_eq!(pass.kept(7, 2 * one, 2).unwrap().0, 7 + 3 * one);
+        // One row lies over nothing.
+        assert_eq!(pass.kept(7, 0, 1).unwrap(), (7 + one, 0));
+        let refused = |at, apart, count| {
+            let kept = pass.kept(at, apart, count);
+            assert!(
+                matches!(kept, Err(InklingError::Shape(_))),
+                "{at} {apart} {count}"
+            );
+        };
+        refused(0, one - 1, 2);
+        // The product, either sum, and a distance that an i64 has as negative.
+        refused(0, usize::MAX / 2, 4);
+        refused(usize::MAX - one, one, 2);
+        refused(usize::MAX - one + 1, 0, 1);
+        refused(0, i64::MAX as usize + 1, 2);
+        assert_eq!(pass.kept(usize::MAX - one, 0, 1).unwrap().0, usize::MAX);
+        assert_eq!(pass.kept(0, i64::MAX as usize, 1).unwrap().1, i64::MAX);
     }
 }

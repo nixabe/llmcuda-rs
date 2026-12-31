@@ -1052,6 +1052,95 @@ fn a_wide_pass_that_does_not_fit_leaves_the_history() {
     assert_eq!(run(rows, [words, state, out]), (true, false));
 }
 
+/// Shapes that a narrow pass does not take, which leave everything as it
+/// was, and one that is nothing to do.
+#[test]
+fn a_narrow_pass_that_does_not_fit_leaves_the_history() {
+    let Some((stream, k)) = device() else {
+        return;
+    };
+    let mut rng = Xorshift64Star::new(67);
+    let (rows, heads) = (3, 2);
+    let x = Recurrent::new(&mut rng, rows, heads);
+    let on = |x: &[f32]| up(&stream, x);
+    let (q, key, v) = (on(&x.q), on(&x.k), on(&x.v));
+    let (alpha, beta, gate) = (on(&x.alpha), on(&x.beta), on(&x.gate));
+    let (conv, dt, a, norm) = (on(&x.conv), on(&x.dt), on(&x.a), on(&x.norm));
+    let one = heads * (3 * DELTA_RECORD + DELTA_KEY * DELTA_VALUE);
+    let before = rng.vec_f32(3 * heads * DELTA_RECORD, -2.0, 2.0);
+    let run = |each: &[usize], heads: usize, (at, apart): (usize, usize)| {
+        let mut carried: Vec<_> = each
+            .iter()
+            .map(|_| {
+                (
+                    on(&before),
+                    on(&vec![0.5; x.heads * DELTA_KEY * DELTA_VALUE]),
+                )
+            })
+            .collect();
+        let mut runs: Vec<_> = carried
+            .iter_mut()
+            .zip(each)
+            .map(|((hist, state), &rows)| DeltaRun {
+                of: DeltaCarried { hist, state },
+                rows,
+            })
+            .collect();
+        let mut floats = on(&vec![7.0; 3 * one]);
+        let kept = DeltaKept {
+            floats: &mut floats,
+            at,
+            apart,
+        };
+        let x = DeltaInputs {
+            q: &q,
+            k: &key,
+            v: &v,
+        };
+        let r = DeltaRates {
+            alpha: &alpha,
+            beta: &beta,
+        };
+        let w = DeltaWeights {
+            conv: &conv,
+            dt: &dt,
+            a: &a,
+            decay_min: 0.0,
+        };
+        let g = DeltaGate {
+            gate: &gate,
+            norm: &norm,
+            eps: 1e-5,
+        };
+        let done = k.delta_narrow(
+            &stream,
+            x,
+            r,
+            w,
+            g,
+            &mut runs,
+            Some(kept),
+            None,
+            None,
+            heads,
+        );
+        let mut unmoved = down(&stream, &floats).iter().all(|&v| v == 7.0);
+        unmoved &= carried.iter().all(|(h, _)| down(&stream, h) == before);
+        (done.is_ok(), unmoved)
+    };
+    let fits = (0, one);
+    assert_eq!(run(&[0, 3], heads, fits), (false, true));
+    assert_eq!(run(&[2, 0, 1], heads, fits), (false, true));
+    assert_eq!(run(&[0], heads, fits), (false, true));
+    assert_eq!(run(&[3], heads, (0, one - 1)), (false, true));
+    assert_eq!(run(&[3], heads, (one + 1, one)), (false, true));
+    assert_eq!(run(&[3], heads, (one, usize::MAX)), (false, true));
+    assert_eq!(run(&[3], heads, (0, 1 << 63)), (false, true));
+    assert_eq!(run(&[3], usize::MAX, fits), (false, true));
+    assert_eq!(run(&[3], 0, fits), (true, true));
+    assert_eq!(run(&[1, 2], heads, fits), (true, false));
+}
+
 /// What a pass over drafts leaves of a row that stands is what a pass that
 /// ends at that row leaves, and keeping it changes nothing.
 #[test]

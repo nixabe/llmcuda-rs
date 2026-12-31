@@ -74,13 +74,14 @@ fn load_weights(file: &GgufFile, cfg: &VisionConfig) -> vision::VisionWeights {
 
     // Still images run the same frame through both temporal conv slices and
     // sum the results, so the two weights fold into one matrix.
-    let mut patch_embed = global(PatchEmbed0);
-    for (a, b) in patch_embed.iter_mut().zip(global(PatchEmbed1)) {
-        *a += b;
-    }
+    // Two video frames take one each.
+    let slices = [global(PatchEmbed0), global(PatchEmbed1)];
+    let sum = slices[0].iter().zip(&slices[1]).map(|(a, b)| a + b);
+    let patch_embed = sum.collect();
 
     vision::VisionWeights {
         patch_embed,
+        patch_embed_frames: Some(slices),
         patch_bias: global(PatchBias),
         pos_embed: global(PositionEmbed),
         blocks: (0..cfg.num_layers)
@@ -308,4 +309,45 @@ fn reference_tower_matches_llama_cpp_on_synthetic_images() {
     }
     assert!(compared > 0, "golden dir set but no logs found");
     println!("compared {compared} golden logs");
+}
+
+/// Pairs of video frames, as llama.cpp's own `ffmpeg` path cut them from a
+/// clip (`tools/oracle/capture_qwen_video.cpp`), through the reference and
+/// through llama.cpp's graph. Small ones alone: the reference is scalar.
+///
+/// SKIPS without the captures (`LLMCUDA_QWEN_VIDEO_GOLDEN_DIR`) or the mmproj
+/// they were made with (`LLMCUDA_MMPROJ`).
+#[test]
+fn reference_encodes_a_pair_of_frames_as_llama_cpp_does() {
+    const MOST_PATCHES: u32 = 64;
+    let captures = llmcuda_kernels::capture::captures_in("LLMCUDA_QWEN_VIDEO_GOLDEN_DIR");
+    if captures.is_empty() || !mmproj_path().exists() {
+        println!("SKIPPED: no captures, or no mmproj");
+        return;
+    }
+    let file = GgufFile::open(mmproj_path()).expect("mmproj parses");
+    let cfg = VisionConfig::qwen3_6_35b_a3b();
+    let weights = load_weights(&file, &cfg);
+    let mut compared = 0;
+    for (name, capture) in captures {
+        for p in 0.. {
+            let Some(input) = capture.get(&format!("inp_raw.{p}")) else {
+                break;
+            };
+            let (w, h) = (input.ne[0] as u32, input.ne[1] as u32);
+            let pair = vision::video::pair_from_raster(&cfg, &input.f32(), w, h);
+            if pair.grid_h * pair.grid_w > MOST_PATCHES {
+                break;
+            }
+            let output = capture.get(&format!("output.{p}")).expect("its rows");
+            let got = vision::encode(&cfg, &weights, &pair.patches, pair.grid_h, pair.grid_w);
+            let r = llmcuda_kernels::compare::compare(&got, &output.f32());
+            println!("{name} pair {p}, {w}x{h} of {} frames: {r}", input.ne[3]);
+            // Measured: max_abs 4.1e-4 at worst, cosine 1.000000.
+            assert!(r.cosine_similarity > 0.99999, "{name} pair {p}: {r}");
+            assert!(r.max_abs_error < 2e-3, "{name} pair {p}: {r}");
+            compared += 1;
+        }
+    }
+    assert!(compared > 0, "no pair small enough");
 }

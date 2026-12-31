@@ -37,12 +37,16 @@ pub struct VisionBlockWeights {
 /// (`v.patch_embd.weight` + `v.patch_embd.weight.1`): a still image feeds
 /// the same frame through both and the results are added
 /// (`build_inp_with_temporal_merge`, `tools/mtmd/models/qwen2vl.cpp`), so
-/// for image-only serving the sum can be folded at load time.
+/// for an image the sum can be folded at load time. Two frames of a video go
+/// through one each, `patch_embed_frames`.
 #[derive(Debug, Clone)]
 pub struct VisionWeights {
     /// Summed patch conv, `[patch_elems/2, hidden]` = `[768, 1152]` rows.
     /// Row layout per patch: `x + 16*y + 256*c`.
     pub patch_embed: Vec<f32>,
+    /// The two slices by themselves, laid out as their sum; `None` where no
+    /// video is to be encoded.
+    pub patch_embed_frames: Option<[Vec<f32>; 2]>,
     /// `v.patch_embd.bias`.
     pub patch_bias: Vec<f32>,
     /// `v.position_embd.weight` `[hidden, 48*48]` — raw grid order,
@@ -177,13 +181,41 @@ pub fn resized_pos_embed(
     out
 }
 
-/// Encode one image through the tower and projector.
+/// The patch embedding with its bias, `hidden` a patch: of an image, whose
+/// patches both temporal slices would see, or of two frames of a video, the
+/// first one's patches and then the second's, a slice each.
+fn embed_patches(w: &VisionWeights, patches: &[f32], n: usize, len: usize) -> Vec<Vec<f32>> {
+    let hidden = w.patch_bias.len();
+    let through = |slice: &[f32], bias: &[f32], patches: &[f32]| -> Vec<Vec<f32>> {
+        let each = patches.chunks_exact(len);
+        each.map(|patch| matvec(slice, bias, patch, hidden))
+            .collect()
+    };
+    if patches.len() == n * len {
+        return through(&w.patch_embed, &w.patch_bias, patches);
+    }
+    assert_eq!(patches.len(), 2 * n * len, "patch buffer size");
+    let slices = w.patch_embed_frames.as_ref();
+    let [first, second] = slices.expect("the slices of a tower that takes video");
+    let mut rows = through(first, &w.patch_bias, &patches[..n * len]);
+    let others = through(second, &vec![0.0; hidden], &patches[n * len..]);
+    for (row, other) in rows.iter_mut().zip(others) {
+        for (a, b) in row.iter_mut().zip(other) {
+            *a += b;
+        }
+    }
+    rows
+}
+
+/// Encode one image, or one pair of video frames, through the tower and
+/// projector.
 ///
 /// `patches` holds `grid_h * grid_w` flattened normalized patches in
 /// **cell order** (see [`cell_order_index`]), each of
 /// `3 * patch_size * patch_size` elements laid out `x + 16*y + 256*c` to
-/// match the conv weight. Returns `output_tokens * projection_dim` f32
-/// embeddings, row-major over merged 2×2 cells.
+/// match the conv weight; of a pair, twice that, the first frame's and then
+/// the second's. Returns `output_tokens * projection_dim` f32 embeddings,
+/// row-major over merged 2×2 cells.
 pub fn encode(
     cfg: &VisionConfig,
     w: &VisionWeights,
@@ -194,13 +226,12 @@ pub fn encode(
     let hidden = cfg.hidden_size as usize;
     let n_patches = (grid_h * grid_w) as usize;
     let patch_len = (cfg.patch_elems() / cfg.temporal_patch_size) as usize;
-    assert_eq!(patches.len(), n_patches * patch_len, "patch buffer size");
     assert!(
         grid_h.is_multiple_of(cfg.spatial_merge) && grid_w.is_multiple_of(cfg.spatial_merge),
         "grid must be a multiple of the merge size"
     );
 
-    // Patch embedding (summed temporal conv) + bias + position embedding.
+    // Patch embedding + bias + position embedding.
     let pos = resized_pos_embed(
         &w.pos_embed,
         hidden,
@@ -208,20 +239,12 @@ pub fn encode(
         grid_h,
         grid_w,
     );
-    let mut x: Vec<Vec<f32>> = (0..n_patches)
-        .map(|p| {
-            let mut row = matvec(
-                &w.patch_embed,
-                &w.patch_bias,
-                &patches[p * patch_len..(p + 1) * patch_len],
-                hidden,
-            );
-            for (c, r) in row.iter_mut().enumerate() {
-                *r += pos[p * hidden + c];
-            }
-            row
-        })
-        .collect();
+    let mut x = embed_patches(w, patches, n_patches, patch_len);
+    for (row, pos) in x.iter_mut().zip(pos.chunks_exact(hidden)) {
+        for (r, p) in row.iter_mut().zip(pos) {
+            *r += p;
+        }
+    }
 
     // Patch (row, col) per sequence position — the same walk that fills the
     // `positions` input in clip.cpp, inverted through cell_order_index.

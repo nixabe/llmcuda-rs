@@ -36,7 +36,8 @@ use llmcuda_model::vision::{VisionRole, VisionWeightSchema};
 /// vectors); [`VisionForward::new`] rounds back to f16 on upload, so the
 /// device sees exactly the file's f16 matrix values. The two temporal
 /// patch-conv slices are summed here — still images feed both the same
-/// frame (see `llmcuda_kernels::vision::tower::VisionWeights`).
+/// frame (see `llmcuda_kernels::vision::tower::VisionWeights`) — and kept
+/// apart too for a tower that takes `video`.
 ///
 /// Q8_0 matrices (a `convert_hf_to_gguf.py --mmproj --outtype q8_0` export:
 /// `attn_qkv`, `attn_out`, `ffn_up` and the merger; `ffn_down` stays f16
@@ -46,7 +47,11 @@ use llmcuda_model::vision::{VisionRole, VisionWeightSchema};
 /// Q8_0's own `d / 2`, and bit-identical to llama.cpp's CUDA `to_fp16`
 /// (`dequantize_block_q8_0_f16`, one correctly rounded `__hmul2`). The
 /// device tower therefore stays f16: a Q8_0 file saves disk, not VRAM.
-pub fn load_vision_weights(file: &GgufFile, cfg: &VisionConfig) -> Result<VisionWeights, String> {
+pub fn load_vision_weights(
+    file: &GgufFile,
+    cfg: &VisionConfig,
+    video: bool,
+) -> Result<VisionWeights, String> {
     let schema = VisionWeightSchema::new(cfg);
     if let Err(errors) = schema.resolve(file) {
         let mut msg = format!(
@@ -93,12 +98,14 @@ pub fn load_vision_weights(file: &GgufFile, cfg: &VisionConfig) -> Result<Vision
     };
 
     use VisionRole::*;
-    let mut patch_embed = tensor_f32(PatchEmbed0, None)?;
-    for (a, b) in patch_embed.iter_mut().zip(tensor_f32(PatchEmbed1, None)?) {
-        *a += b;
-    }
+    let slices = [
+        tensor_f32(PatchEmbed0, None)?,
+        tensor_f32(PatchEmbed1, None)?,
+    ];
+    let sum = slices[0].iter().zip(&slices[1]).map(|(a, b)| a + b);
     Ok(VisionWeights {
-        patch_embed,
+        patch_embed: sum.collect(),
+        patch_embed_frames: video.then_some(slices),
         patch_bias: tensor_f32(PatchBias, None)?,
         pos_embed: tensor_f32(PositionEmbed, None)?,
         blocks: (0..cfg.num_layers)
@@ -137,6 +144,8 @@ pub enum VisionForwardError {
     Driver(super::device::DeviceError),
     /// An image exceeds the pre-allocated patch budget.
     TooManyPatches { patches: usize, max: usize },
+    /// A pair of video frames, and the tower was loaded for images alone.
+    NoVideo,
     /// The weights disagree with the config's shapes.
     WrongWeights { what: &'static str },
 }
@@ -146,6 +155,7 @@ impl std::fmt::Display for VisionForwardError {
         match self {
             Self::Kernels(e) => write!(f, "vision kernels: {e}"),
             Self::Driver(e) => write!(f, "driver: {e}"),
+            Self::NoVideo => f.write_str("the tower was not loaded for video"),
             Self::TooManyPatches { patches, max } => write!(
                 f,
                 "image has {patches} patches, above the pre-allocated budget of {max}"
@@ -169,6 +179,13 @@ impl From<super::device::DeviceError> for VisionForwardError {
     }
 }
 
+/// What two frames of a video take beside an image: a slice of the patch
+/// embedding each, and room for the second one's patches.
+struct Frames {
+    slices: [Buffer<f16>; 2],
+    second_in: Buffer<f16>,
+}
+
 /// The vision tower resident on one device.
 pub struct VisionForward {
     blocks: VisionBlocks,
@@ -178,6 +195,8 @@ pub struct VisionForward {
 
     // Weights, f16.
     patch_embed: Buffer<f16>,
+    /// What a pair of video frames needs, in a tower that takes them.
+    frames: Option<Frames>,
     patch_bias: Buffer<f16>,
     post_ln_w: Buffer<f16>,
     post_ln_b: Buffer<f16>,
@@ -238,9 +257,21 @@ impl VisionForward {
         })?;
         let up = |v: &[f32]| upload_half(&stream, v);
         let max_tokens = max_patches / merge;
+        let frames = match &weights.patch_embed_frames {
+            Some([first, second]) => {
+                check("patch_embed_frames", first.len(), patch_len * hidden)?;
+                check("patch_embed_frames", second.len(), patch_len * hidden)?;
+                Some(Frames {
+                    slices: [up(first)?, up(second)?],
+                    second_in: Device::alloc_zeros(&stream, max_patches * patch_len)?,
+                })
+            }
+            None => None,
+        };
 
         Ok(Self {
             patch_embed: up(&weights.patch_embed)?,
+            frames,
             patch_bias: up(&weights.patch_bias)?,
             blocks: VisionBlocks::new(ctx, &stream, cfg, &weights.blocks, max_patches)?,
             post_ln_w: up(&weights.post_ln_w)?,
@@ -276,8 +307,10 @@ impl VisionForward {
         &self.cfg
     }
 
-    /// Encode one preprocessed image; the embeddings land in the returned
-    /// device buffer's first `output_tokens * projection_dim` floats.
+    /// Encode one preprocessed image, or a pair of video frames, whose
+    /// patches are the first one's and then the second's; the embeddings land
+    /// in the returned device buffer's first `output_tokens * projection_dim`
+    /// floats.
     ///
     /// Synchronizes the stream before returning, so the buffer is
     /// immediately consumable (and re-entrant use of the shared activation
@@ -297,15 +330,34 @@ impl VisionForward {
                 max: self.max_patches,
             });
         }
-        assert_eq!(image.patches.len(), n * patch_len, "patch buffer size");
+        let (first, second) = match image.patches.len() {
+            len if len == n * patch_len => (&image.patches[..], None),
+            len if len == 2 * n * patch_len => {
+                let (first, second) = image.patches.split_at(n * patch_len);
+                let frames = self.frames.as_mut();
+                (
+                    first,
+                    Some((second, frames.ok_or(VisionForwardError::NoVideo)?)),
+                )
+            }
+            len => panic!("{len} floats of patches for a grid of {gh}x{gw}"),
+        };
         let stream = &self.stream;
 
         // Host-side per-image inputs, in cell order: patches, and what is of
         // the grid alone, the resized position grid and (row, col) rope
         // positions, which stay for the next image of the same grid.
-        self.stage_f16.resize(image.patches.len(), f16::ZERO);
-        self.stage_f16.convert_from_f32_slice(&image.patches);
+        self.stage_f16.resize(first.len(), f16::ZERO);
+        self.stage_f16.convert_from_f32_slice(first);
         Device::copy_from_host(stream, &self.stage_f16, &mut self.patches_in, 0)?;
+        let pair = match second {
+            Some((second, frames)) => {
+                self.stage_f16.convert_from_f32_slice(second);
+                Device::copy_from_host(stream, &self.stage_f16, &mut frames.second_in, 0)?;
+                Some(&*frames)
+            }
+            None => None,
+        };
 
         if self.laid_out != Some((gh, gw)) {
             // Not laid out if an upload here fails.
@@ -333,7 +385,7 @@ impl VisionForward {
         let rows = &mut self.blocks;
         rows.kernels.proj(
             &self.patches_in,
-            &self.patch_embed,
+            pair.map_or(&self.patch_embed, |frames| &frames.slices[0]),
             Some(&self.patch_bias),
             &mut rows.x,
             n,
@@ -341,6 +393,19 @@ impl VisionForward {
             hidden,
             0.0,
         )?;
+        if let Some(frames) = pair {
+            // The second frame's on top of the first one's.
+            rows.kernels.proj(
+                &frames.second_in,
+                &frames.slices[1],
+                None,
+                &mut rows.x,
+                n,
+                patch_len,
+                hidden,
+                1.0,
+            )?;
+        }
         rows.kernels
             .add_assign(stream, &mut rows.x, &self.pos_embed_img, n * hidden)?;
         rows.run(n, Some(&self.positions), Activation::Tanh)?;

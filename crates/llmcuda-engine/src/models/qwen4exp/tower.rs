@@ -43,7 +43,7 @@ fn build(
     config: &VisionConfig,
     patches: usize,
 ) -> Result<VisionForward, RuntimeError> {
-    let weights = load_vision_weights(file, config).map_err(failed)?;
+    let weights = load_vision_weights(file, config, false).map_err(failed)?;
     VisionForward::new(ctx, Arc::clone(stream), config, &weights, patches).map_err(failed)
 }
 

@@ -32,7 +32,7 @@ use llmcuda_kernels::compare::compare;
 use llmcuda_kernels::inkling_vision::attention as reference_attention;
 use llmcuda_kernels::rng::Xorshift64Star;
 use llmcuda_kernels::vision::tower::{VisionBlockWeights, VisionWeights, encode};
-use llmcuda_kernels::vision::{PreprocessedImage, preprocess};
+use llmcuda_kernels::vision::{PreprocessedImage, preprocess, video};
 use llmcuda_model::VisionConfig;
 
 const DEFAULT_MMPROJ_PATH: &str = concat!(
@@ -94,6 +94,7 @@ fn tiny_weights(cfg: &VisionConfig, seed: u64) -> VisionWeights {
     let mut v = |n: usize| rng.vec_f32(n, -0.08, 0.08);
     VisionWeights {
         patch_embed: v(patch * h),
+        patch_embed_frames: None,
         patch_bias: v(h),
         pos_embed: v(edge * edge * h),
         blocks: (0..cfg.num_layers)
@@ -185,6 +186,103 @@ fn device_tower_matches_the_reference_at_a_synthetic_geometry() {
     assert!(result.max_abs_error < 8e-3, "max_abs degraded");
 }
 
+/// [`tiny_weights`] of a tower that takes video: two slices of the patch
+/// embedding that have nothing to do with each other.
+fn tiny_video_weights(cfg: &VisionConfig, seed: u64) -> VisionWeights {
+    let mut weights = tiny_weights(cfg, seed);
+    let mut rng = Xorshift64Star::new(seed + 1);
+    let slices = [(); 2].map(|()| rng.vec_f32(weights.patch_embed.len(), -0.06, 0.06));
+    let sum = slices[0].iter().zip(&slices[1]).map(|(a, b)| a + b);
+    weights.patch_embed = sum.collect();
+    weights.patch_embed_frames = Some(slices);
+    weights
+}
+
+/// Two frames, through a slice each, and an image after them, through the
+/// sum: neither may see what the other left.
+#[test]
+fn a_pair_of_frames_matches_the_reference_at_a_synthetic_geometry() {
+    let Some(ctx) = setup() else { return };
+    let cfg = tiny_cfg();
+    let weights = tiny_video_weights(&cfg, 17);
+    let tower = |weights: &VisionWeights| {
+        VisionForward::new(&ctx, Device::default_stream(&ctx), &cfg, weights, 64)
+            .expect("device tower builds")
+    };
+    let mut fwd = tower(&weights);
+    let patch_len = (cfg.patch_elems() / cfg.temporal_patch_size) as usize;
+    let (gh, gw) = (4u32, 8u32);
+    let mut rng = Xorshift64Star::new(29);
+    let mut input = |frames: usize| PreprocessedImage {
+        patches: rng.vec_f32(frames * (gh * gw) as usize * patch_len, -1.0, 1.0),
+        grid_h: gh,
+        grid_w: gw,
+    };
+    let (pair, image) = (input(2), input(1));
+    for (what, input) in [("pair", &pair), ("image", &image), ("pair again", &pair)] {
+        let device = fwd.encode_to_host(input).expect("device encode");
+        let reference = encode(&cfg, &weights, &input.patches, gh, gw);
+        let r = compare(&device, &reference);
+        println!("tiny {what}: {r}");
+        // As an image alone measures.
+        assert!(r.cosine_similarity > 0.9999, "{what}: {r}");
+        assert!(r.max_abs_error < 8e-3, "{what}: {r}");
+    }
+    // The frames are told apart, and a tower for images refuses them.
+    let n = pair.patches.len() / 2;
+    let (first, second) = pair.patches.split_at(n);
+    let turned = PreprocessedImage {
+        patches: [second, first].concat(),
+        ..pair.clone()
+    };
+    let (one, other) = (fwd.encode_to_host(&pair), fwd.encode_to_host(&turned));
+    assert_ne!(one.unwrap(), other.unwrap());
+    let mut blind = tower(&tiny_weights(&cfg, 17));
+    assert!(blind.encode_to_host(&pair).is_err());
+}
+
+/// Pairs of frames of real clips through the real mmproj, against
+/// llama.cpp's own rows of them (`tools/oracle/capture_qwen_video.cpp`).
+///
+/// SKIPS without the captures (`LLMCUDA_QWEN_VIDEO_GOLDEN_DIR`) or the mmproj
+/// they were made with (`LLMCUDA_MMPROJ`).
+#[test]
+fn a_pair_of_frames_matches_llama_cpp_on_the_real_mmproj() {
+    let Some(ctx) = setup() else { return };
+    let captures = llmcuda_kernels::capture::captures_in("LLMCUDA_QWEN_VIDEO_GOLDEN_DIR");
+    let path = std::env::var_os("LLMCUDA_MMPROJ").map_or(DEFAULT_MMPROJ_PATH.into(), PathBuf::from);
+    if captures.is_empty() || !path.exists() {
+        println!("SKIPPED: no captures, or no mmproj at {}", path.display());
+        return;
+    }
+    let file = llmcuda_gguf::GgufFile::open(&path).expect("mmproj parses");
+    let cfg = file_cfg(&file);
+    let weights = load_vision_weights(&file, &cfg, true).expect("mmproj loads");
+    let stream = Device::default_stream(&ctx);
+    let mut fwd = VisionForward::new(&ctx, stream, &cfg, &weights, 1024).expect("it builds");
+    let mut compared = 0;
+    for (name, capture) in captures {
+        for p in 0.. {
+            let Some(input) = capture.get(&format!("inp_raw.{p}")) else {
+                break;
+            };
+            let (w, h) = (input.ne[0] as u32, input.ne[1] as u32);
+            let pair = video::pair_from_raster(&cfg, &input.f32(), w, h);
+            let got = fwd.encode_to_host(&pair).expect("device encode");
+            let want = capture.get(&format!("output.{p}")).expect("its rows").f32();
+            let r = compare(&got, &want);
+            println!("{name} pair {p}, {w}x{h} of {} frames: {r}", input.ne[3]);
+            assert_eq!(r.non_finite_count, 0);
+            // Measured: cosine 0.999977 and max_abs 9.6e-3 at worst, on a
+            // pair of 80 rows.
+            assert!(r.cosine_similarity > 0.9998, "{name} pair {p}: {r}");
+            assert!(r.max_abs_error < 5e-2, "{name} pair {p}: {r}");
+            compared += 1;
+        }
+    }
+    assert!(compared > 0, "the captures have no encoded pair");
+}
+
 /// Every size of head an encoder here has, and one that no kernel is made
 /// for; all rows together and windows of them, of counts that fill the
 /// kernel's tiles of 128 and 256 queries by 32 keys and that do not.
@@ -267,7 +365,7 @@ fn device_tower_matches_the_reference_on_the_real_mmproj() {
     }
     let file = llmcuda_gguf::GgufFile::open(&path).expect("mmproj parses");
     let cfg = file_cfg(&file);
-    let weights = load_vision_weights(&file, &cfg).expect("mmproj loads");
+    let weights = load_vision_weights(&file, &cfg, false).expect("mmproj loads");
 
     let stream = Device::default_stream(&ctx);
     let mut fwd =
@@ -349,8 +447,8 @@ fn q8_0_mmproj_tracks_its_f16_export() {
         .count();
     assert!(quantized > 0, "LLMCUDA_MMPROJ_Q8_0 holds no Q8_0 matrix");
 
-    let q8 = load_vision_weights(&q8_file, &cfg).expect("q8_0 mmproj loads");
-    let f16 = load_vision_weights(&f16_file, &cfg).expect("f16 mmproj loads");
+    let q8 = load_vision_weights(&q8_file, &cfg, false).expect("q8_0 mmproj loads");
+    let f16 = load_vision_weights(&f16_file, &cfg, false).expect("f16 mmproj loads");
 
     // Q8_0 rounds to the nearest step `d = amax_block / 127`, then stores
     // `d` as f16: |error| <= d/2 + 127 * 2^-11 * d < 0.57 d, and

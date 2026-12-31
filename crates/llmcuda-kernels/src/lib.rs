@@ -42,6 +42,7 @@
 //!   test inputs.
 
 pub mod attention;
+pub mod capture;
 pub mod compare;
 pub mod conv;
 pub mod decision;

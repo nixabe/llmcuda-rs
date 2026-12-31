@@ -96,7 +96,7 @@ fn encoder<'a>(streams: &'a [Arc<CudaStream>], model: &Path, mmproj: &Path) -> R
         }
         _ => {
             let cfg = VisionConfig::from_gguf(&file, &config)?;
-            let weights = load_vision_weights(&file, &cfg)?;
+            let weights = load_vision_weights(&file, &cfg, false)?;
             let mut tower = VisionForward::new(ctx, stream.clone(), &cfg, &weights, patches)?;
             Ok(Box::new(move |w, h, repeats| {
                 let image = vision::preprocess_bounded(&cfg, &picture(w, h), w, h, TOKENS);

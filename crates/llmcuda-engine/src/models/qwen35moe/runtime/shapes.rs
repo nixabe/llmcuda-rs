@@ -339,7 +339,7 @@ impl Loader<'_> {
         let vision_cfg = llmcuda_model::VisionConfig::from_gguf(&vision_file, self.config)
             .map_err(|e| RuntimeError::Vision(e.to_string()))?;
         let vision_weights =
-            load_vision_weights(&vision_file, &vision_cfg).map_err(RuntimeError::Vision)?;
+            load_vision_weights(&vision_file, &vision_cfg, false).map_err(RuntimeError::Vision)?;
         let tower = VisionForward::new(
             &self.ctx,
             Arc::clone(&self.stream),

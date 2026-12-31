@@ -718,6 +718,32 @@ CUDA_VISIBLE_DEVICES= ./capture_pixtral <NemoChonk-*.gguf> /dev/shm/mmproj-f16.g
 Of the model only the vocabulary is read. The captures are 0.6 GB and took 27
 minutes on 12 busy cores, nearly all of it the two largest images.
 
+## Video on the Qwen tower
+
+`tools/oracle/capture_qwen_video.cpp` runs llama.cpp's whole path over clips:
+its own `ffprobe` and `ffmpeg` subprocesses, sampling, sizing, stamps and
+tokenizer, and the vision graph on the CPU over the first pairs of frames. For
+each clip it writes a copy of it and, beside that, the prompt it becomes, the
+grid of every pair, and of those encoded the graph's input and output.
+
+```sh
+cd tools/oracle
+make capture_qwen_video LLAMA=<llama.cpp at 79513e8>    # a CPU build is enough
+clip() { ffmpeg -f lavfi -i "testsrc2=size=$2:rate=$3:duration=$4" -c:v libx264 -pix_fmt yuv420p $1; }
+clip tiny.mp4 96x64 10 2; clip odd.mp4 128x96 3 1; clip mid.mp4 320x240 24 5
+clip wide.mp4 1280x720 30 2; clip long.mp4 640x360 15 60
+./capture_qwen_video <qwen4 shard 1> <mmproj-F16.gguf> $LLMCUDA_QWEN_VIDEO_GOLDEN_DIR 2 \
+  tiny.mp4 odd.mp4 mid.mp4
+./capture_qwen_video <qwen4 shard 1> <mmproj-F16.gguf> $LLMCUDA_QWEN_VIDEO_GOLDEN_DIR 0 \
+  wide.mp4 long.mp4
+```
+
+Of the model only the vocabulary is read. All of it takes under a minute. With
+`ffprobe` before 5.0 llama.cpp opens no clip, for it asks for a section that
+version does not know: put a wrapper before it on `PATH` that takes
+`:stream_side_data=rotation` out of its arguments. The pixels are `ffmpeg`'s, so
+the server's test has to run with the version the captures were made with.
+
 ---
 
 ## Appendix A: `capture.cpp`

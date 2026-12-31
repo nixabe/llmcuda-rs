@@ -17,6 +17,7 @@ VISION_OUT ?= capture_inkling2v
 MUSE_VISION_OUT ?= capture_muse_vision
 HY4_VISION_OUT ?= capture_hy4_vision
 PIXTRAL_OUT ?= capture_pixtral
+QWEN_VIDEO_OUT ?= capture_qwen_video
 WIDEN_OUT ?= widen_gguf
 
 $(OUT): capture.cpp
@@ -62,6 +63,14 @@ $(PIXTRAL_OUT): capture_pixtral.cpp
 	    -L$(LLAMA_BUILD)/bin -lmtmd -lllama -lggml-base -lggml \
 	    -Wl,-rpath,$(LLAMA_BUILD)/bin
 
+# Video on the Qwen tower (`qwen3vl_merger`), from the clip on. Needs a
+# llama.cpp as new as 79513e8; a build without CUDA is enough.
+$(QWEN_VIDEO_OUT): capture_qwen_video.cpp
+	g++ -O2 -std=c++17 -Wno-deprecated-declarations capture_qwen_video.cpp -o $(QWEN_VIDEO_OUT) \
+	    -I$(LLAMA)/include -I$(LLAMA)/ggml/include -I$(LLAMA)/tools/mtmd \
+	    -L$(LLAMA_BUILD)/bin -lmtmd -lllama -lggml-base -lggml \
+	    -Wl,-rpath,$(LLAMA_BUILD)/bin
+
 $(WIDEN_OUT): widen_gguf.cpp
 	g++ -O2 -std=c++17 widen_gguf.cpp -o $(WIDEN_OUT) \
 	    -I$(LLAMA)/ggml/include \
@@ -69,6 +78,6 @@ $(WIDEN_OUT): widen_gguf.cpp
 	    -Wl,-rpath,$(LLAMA_BUILD)/bin
 
 clean:
-	rm -f $(OUT) $(BENCH_OUT) $(VISION_OUT) $(MUSE_VISION_OUT) $(HY4_VISION_OUT) $(PIXTRAL_OUT) $(WIDEN_OUT)
+	rm -f $(OUT) $(BENCH_OUT) $(VISION_OUT) $(MUSE_VISION_OUT) $(HY4_VISION_OUT) $(PIXTRAL_OUT) $(QWEN_VIDEO_OUT) $(WIDEN_OUT)
 
 .PHONY: clean

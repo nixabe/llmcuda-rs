@@ -14,6 +14,7 @@
 
 pub mod preprocess;
 pub mod tower;
+pub mod video;
 
 pub use preprocess::{
     HF_MAX_PIXELS, HF_MIN_PIXELS, PreprocessedImage, preprocess, preprocess_bounded, preprocess_hf,

@@ -103,6 +103,7 @@ fn tiny_weights(cfg: &VisionConfig, seed: u64) -> VisionWeights {
     let mut v = |n: usize| rng.vec_f32(n, -0.1, 0.1);
     VisionWeights {
         patch_embed: v(patch * h),
+        patch_embed_frames: None,
         patch_bias: v(h),
         pos_embed: v(edge * edge * h),
         blocks: (0..cfg.num_layers)
@@ -175,4 +176,35 @@ fn attention_mixes_across_every_patch() {
     let b = encode(&cfg, &w, &patches2, 2, 4);
     let first_token = cfg.projection_dim as usize;
     assert_ne!(&a[..first_token], &b[..first_token]);
+}
+
+/// A tower whose two slices differ, their sum the image's.
+fn with_frames(mut w: VisionWeights) -> VisionWeights {
+    let first: Vec<f32> = w.patch_embed.iter().map(|v| (v * 64.0).round()).collect();
+    let second: Vec<f32> = first.iter().map(|v| 3.0 - v * 2.0).collect();
+    // Whole numbers, so that the sum is exact.
+    w.patch_embed = first.iter().zip(&second).map(|(a, b)| a + b).collect();
+    w.patch_embed_frames = Some([first, second]);
+    w
+}
+
+#[test]
+fn a_pair_of_one_frame_is_that_image() {
+    let cfg = tiny_cfg();
+    let w = with_frames(tiny_weights(&cfg, 21));
+    let patch = (cfg.patch_elems() / cfg.temporal_patch_size) as usize;
+    let mut rng = crate::rng::Xorshift64Star::new(4);
+    let mut frame = || -> Vec<f32> {
+        // Eighths, exact as well.
+        let v = rng.vec_f32(8 * patch, -8.0, 8.0);
+        v.iter().map(|v| v.round() / 8.0).collect()
+    };
+    let (a, b) = (frame(), frame());
+    let pair = |a: &[f32], b: &[f32]| encode(&cfg, &w, &[a, b].concat(), 2, 4);
+    let image = encode(&cfg, &w, &a, 2, 4);
+    let r = crate::compare::compare(&pair(&a, &a), &image);
+    assert!(r.max_abs_error < 1e-4, "{r}");
+    // Each frame goes through a slice of its own.
+    assert_ne!(pair(&a, &b), pair(&b, &a));
+    assert_ne!(pair(&a, &b), image);
 }

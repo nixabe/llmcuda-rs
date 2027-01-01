@@ -55,6 +55,10 @@ pub struct MusePass {
     /// Prefill attention's runs' parts (`MuseKernels::prefill_runs`).
     pub(super) attn_runs: CudaSlice<f32>,
     pub(super) logits: CudaSlice<f32>,
+    /// Rows of [`Self::logits`] that the last pass left: none while a pass
+    /// runs, so none after one that failed, or that was to leave none.
+    live: usize,
+    vocab: usize,
     pub(super) ids: CudaSlice<i32>,
     pub(super) tokens: CudaSlice<i32>,
     pub(super) table: CudaSlice<u64>,
@@ -166,6 +170,8 @@ impl MusePass {
             attn_splits: splits,
             attn_runs: a(prefill_workspace(width, model.q_heads))?,
             logits: a(b * model.vocab)?,
+            live: 0,
+            vocab: model.vocab,
             ids: Cuda::alloc_zeros::<i32>(stream, b).map_err(err)?,
             tokens: Cuda::alloc_zeros::<i32>(stream, wide).map_err(err)?,
             table: Cuda::alloc_zeros::<u64>(stream, model.layer_count() * segments * 2)
@@ -230,6 +236,24 @@ impl MusePass {
         &self.logits
     }
 
+    /// Rows of [`Self::logits`] that are the last pass's: one after a prefill
+    /// piece whose logits were asked for and none after another, a row a
+    /// sequence after a decode step, and none after a pass that failed.
+    pub fn logits_rows(&self) -> usize {
+        self.live
+    }
+
+    /// How long a row of logits is.
+    pub fn vocab(&self) -> usize {
+        self.vocab
+    }
+
+    /// What a pass begins with: the logits of the one before are no longer
+    /// any pass's.
+    pub(super) fn begin(&mut self) {
+        self.live = 0;
+    }
+
     /// Fill the cache table for `states` (segment `i` is `states[i]`). The
     /// card has the table of the pass before, which for the same sequences is
     /// this one's.
@@ -285,16 +309,25 @@ impl MusePass {
             model.muse.logit_scale(),
             model.muse.softcap(),
         )
-        .map_err(err)
+        .map_err(err)?;
+        self.live = rows;
+        Ok(())
     }
 
-    /// The likeliest token of each of the first `rows` rows of logits.
+    /// The likeliest token of each of the first `rows` rows of logits, of
+    /// which the last pass must have left as many.
     pub fn greedy(
         &mut self,
         stream: &Arc<CudaStream>,
         model: &MuseModel,
         rows: usize,
     ) -> Res<&[i32]> {
+        if rows > self.live {
+            return Err(err(format!(
+                "{rows} rows to choose tokens from, and the last pass left {}",
+                self.live
+            )));
+        }
         model
             .kernels
             .argmax(stream, &self.logits, rows, model.vocab, &mut self.ids)

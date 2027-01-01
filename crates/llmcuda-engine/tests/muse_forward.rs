@@ -22,7 +22,8 @@ use cudarc::driver::{CudaContext, CudaStream};
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::device::driver_available;
-use llmcuda_engine::models::muse_glimmer::cuda::{HostRow, MuseModel, MusePass, MuseState};
+use llmcuda_engine::models::muse_glimmer::MuseError;
+use llmcuda_engine::models::muse_glimmer::cuda::{HostRow, MuseModel, MusePass, MuseState, Tap};
 use llmcuda_gguf::GgufFile;
 use llmcuda_kernels::compare::compare;
 
@@ -313,7 +314,9 @@ fn matrices_kept_in_binary16_change_no_bit() {
 }
 
 /// A row of logits comes to page-locked memory as it comes to ordinary, and a
-/// row the pass did not leave is refused.
+/// row the last pass did not leave is refused: past its own, those of a wider
+/// pass before it, any after a piece nobody samples from or a pass that was
+/// refused, and every one by a row that is not as long as the pass's.
 #[test]
 fn a_row_of_logits_in_page_locked_memory_is_the_passes() {
     let Some(s) = setup() else { return };
@@ -328,15 +331,52 @@ fn a_row_of_logits_in_page_locked_memory_is_the_passes() {
     let want = logits(&s, &pass, 3);
     let mut row = HostRow::new(&s.stream, vocab).unwrap();
     for at in [0, 2, 1] {
-        let got = row.read(&s.stream, &pass, at, 3).unwrap();
+        let got = row.read(&s.stream, &pass, at).unwrap();
         let same = |(a, b): (&f32, &f32)| a.is_finite() && a.to_bits() == b.to_bits();
         assert_eq!(got.len(), vocab);
         assert!(got.iter().zip(&want[at * vocab..]).all(same), "row {at}");
         // A sampler works in the row; the next is read over it.
         got.fill(f32::NEG_INFINITY);
     }
-    for (at, live) in [(3, 3), (0, 0), (usize::MAX, 3), (1 << 20, usize::MAX)] {
-        assert!(row.read(&s.stream, &pass, at, live).is_err(), "row {at}");
+    let mut left = |pass: &mut MusePass, live: usize| {
+        assert_eq!(pass.logits_rows(), live);
+        for at in [live, live + 1, 7, usize::MAX] {
+            assert!(row.read(&s.stream, pass, at).is_err(), "row {at} of {live}");
+        }
+        assert!(pass.greedy(&s.stream, &s.model, live + 1).is_err());
+        for vocab in [vocab / 2, vocab - 1, vocab + 1, 2 * vocab] {
+            let mut other = HostRow::new(&s.stream, vocab).unwrap();
+            let read = other.read(&s.stream, pass, 0);
+            assert!(read.is_err(), "a row of {vocab}");
+        }
+        if live > 0 {
+            let want = logits(&s, pass, live);
+            let got = row.read(&s.stream, pass, live - 1).unwrap();
+            assert!(got == &want[(live - 1) * vocab..]);
+            assert_eq!(pass.greedy(&s.stream, &s.model, live).unwrap().len(), live);
+        }
+    };
+    left(&mut pass, 3);
+    // A piece that leaves one row over the three, and one that leaves none.
+    for asked in [true, false] {
+        pass.prefill(&s.stream, &s.model, &mut state, &[13, 220], asked, None)
+            .unwrap();
+        left(&mut pass, usize::from(asked));
+    }
+    // After a step, a pass that is refused and one that fails on its way.
+    let mut fails =
+        |_: usize, _: &cudarc::driver::CudaSlice<f32>| Err(MuseError("a tap".to_string()));
+    for refused in [true, false] {
+        pass.decode(&s.stream, &s.model, &mut [&mut state], &[13])
+            .unwrap();
+        left(&mut pass, 1);
+        let (tokens, tap): (&[u32], Option<Tap<'_>>) = match refused {
+            true => (&[13; 64], None),
+            false => (&[13; 2], Some(&mut fails)),
+        };
+        let ran = pass.verify(&s.stream, &s.model, &mut state, tokens, tap);
+        assert!(ran.is_err());
+        left(&mut pass, 0);
     }
 }
 

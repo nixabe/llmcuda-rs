@@ -15,27 +15,24 @@ pub struct HostRow(<Device as Backend>::HostBuffer<f32>);
 impl HostRow {
     /// Room for a row of `vocab` logits.
     pub fn new(stream: &Arc<Stream>, vocab: usize) -> Res<Self> {
-        // SAFETY: any bits are a float, and nobody is given the row before
-        // `read` has filled it.
-        let row = unsafe { Device::alloc_host::<f32>(Device::stream_device(stream), vocab) };
+        let row = Device::alloc_host_zeros::<f32>(Device::stream_device(stream), vocab);
         Ok(Self(row.map_err(err)?))
     }
 
-    /// Row `row` of the `live` that the pass before left, for a sampler or a
-    /// grammar to work in.
-    pub fn read(
-        &mut self,
-        stream: &Arc<Stream>,
-        pass: &MusePass,
-        row: usize,
-        live: usize,
-    ) -> Res<&mut [f32]> {
-        let (logits, vocab) = (pass.logits(), Device::host_len(&self.0));
-        let held = live.min(Device::buffer_len(logits) / vocab.max(1));
-        if row >= held {
-            return Err(err(format!("row {row} of {held} rows of logits")));
+    /// Row `row` of those the last pass left ([`MusePass::logits_rows`]), for
+    /// a sampler or a grammar to work in. Refused where that pass left fewer,
+    /// and where this is not as long as a row of it.
+    pub fn read(&mut self, stream: &Arc<Stream>, pass: &MusePass, row: usize) -> Res<&mut [f32]> {
+        let (room, vocab, live) = (Device::host_len(&self.0), pass.vocab(), pass.logits_rows());
+        if room != vocab {
+            return Err(err(format!("rows of {vocab} logits, and room for {room}")));
         }
-        Device::copy_to_pinned(stream, logits, row * vocab, &mut self.0, 0, vocab)
+        if row >= live {
+            return Err(err(format!(
+                "row {row} of logits, and the last pass left {live}"
+            )));
+        }
+        Device::copy_to_pinned(stream, pass.logits(), row * vocab, &mut self.0, 0, vocab)
             // For the stream and not for the buffer, which puts the thread to
             // sleep: a step is over before it has woken up.
             .and_then(|()| Device::synchronize(stream))

@@ -289,7 +289,7 @@ impl ModelRuntime for MuseGlimmerRuntime {
                     let token = if seq.picker.greedy() {
                         self.pass.greedy(&self.stream, &self.model, 1)?[0]
                     } else {
-                        let logits = self.host_logits.read(&self.stream, &self.pass, 0, 1)?;
+                        let logits = self.host_logits.read(&self.stream, &self.pass, 0)?;
                         seq.picker.pick(logits, &mut self.scratch)
                     };
                     seq.output

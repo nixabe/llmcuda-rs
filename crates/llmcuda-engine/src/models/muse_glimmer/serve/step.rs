@@ -92,12 +92,11 @@ impl MuseGlimmerRuntime {
             }
         }
         if outcome.is_ok() {
-            let rows = taken.len();
             for (row, ((id, seq), &(_, token))) in taken.iter_mut().zip(group).enumerate() {
                 let chosen = if seq.picker.greedy() {
                     greedy[row]
                 } else {
-                    match self.host_logits.read(&self.stream, &self.pass, row, rows) {
+                    match self.host_logits.read(&self.stream, &self.pass, row) {
                         Ok(logits) => seq.picker.pick(logits, &mut self.scratch),
                         Err(e) => {
                             outcome = Err(e.into());
@@ -219,7 +218,7 @@ impl MuseGlimmerRuntime {
             let chosen = if seq.picker.greedy() {
                 greedy[row]
             } else {
-                let logits = (self.host_logits).read(&self.stream, &self.pass, row, rows)?;
+                let logits = (self.host_logits).read(&self.stream, &self.pass, row)?;
                 seq.picker.pick(logits, &mut self.scratch)
             };
             seq.output.emit(&self.eos, id, chosen, generated, stopped);
@@ -358,7 +357,7 @@ impl MuseGlimmerRuntime {
                     greedy[first + row]
                 } else {
                     let row = first + row;
-                    let logits = (self.host_logits).read(&self.stream, &self.pass, row, rows)?;
+                    let logits = (self.host_logits).read(&self.stream, &self.pass, row)?;
                     seq.picker.pick(logits, &mut self.scratch)
                 };
                 seq.output.emit(&self.eos, *id, chosen, generated, stopped);

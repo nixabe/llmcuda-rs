@@ -34,6 +34,7 @@ impl MusePass {
         tokens: &[u32],
         tap: Option<Tap<'_>>,
     ) -> Res<()> {
+        self.begin();
         let m = tokens.len();
         if m == 0 || m != states.len() || m > MAX_BATCHED_DECODES {
             return Err(err(format!(
@@ -74,6 +75,7 @@ impl MusePass {
         tokens: &[u32],
         tap: Option<Tap<'_>>,
     ) -> Res<()> {
+        self.begin();
         let m = tokens.len();
         if m == 0 || m > MAX_BATCHED_DECODES {
             return Err(err(format!(
@@ -106,6 +108,7 @@ impl MusePass {
         counts: &[usize],
         tap: Option<Tap<'_>>,
     ) -> Res<()> {
+        self.begin();
         let m = tokens.len();
         if m == 0
             || m > self.rows

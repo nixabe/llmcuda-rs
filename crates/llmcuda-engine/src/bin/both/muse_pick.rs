@@ -70,7 +70,7 @@ pub fn steps(
             token = pass.greedy(stream, model, 1)?[0] as u32;
         } else {
             let logits = match way % 2 {
-                0 => locked.read(stream, pass, 0, 1)?,
+                0 => locked.read(stream, pass, 0)?,
                 _ => {
                     Device::copy_to_host(stream, pass.logits(), 0, &mut ordinary)?;
                     &mut ordinary[..]

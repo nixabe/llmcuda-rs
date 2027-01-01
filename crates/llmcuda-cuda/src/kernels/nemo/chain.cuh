@@ -23,17 +23,19 @@
 // times a power of two that keeps it within binary16. A chunk has three: of
 // the state as it is read, of the differences and corrections, and of the
 // state as it is left, which is the next one's first. They come from bounds,
-// for there is nothing to look at yet. A step takes a column's part along a
-// key some of the way to a value and leaves the rest, so it adds no more than
-// that value's square to the square of the column's norm. Let `held` be the
-// most that a column's norm can be before a chunk, `top` its largest value and
-// `first` the decay up to its first token. With no decay above one, no
-// difference and no correction is above
+// for there is nothing to look at yet. A step of the rate `b` takes a column's
+// part `p` along a key to `(1 - b) p + b v`, whose square is no more than
+// `(1 - b) p^2 + b v^2`: it adds no more than `b v^2` to the square of the
+// column's norm. It may well add more than `b v` to the norm of a state that
+// other steps have left, as many small ones along one key do. Let `held` be
+// the most that a column's norm can be before a chunk, `top` the largest value
+// that it goes to and `first` the decay up to its first token. With no decay
+// above one, no difference and no correction is above
 //
 //   first held + sqrt(steps) top + top.
 //
-// With the chunk's own decay `left`, and `after` the largest value as it has
-// decayed at the end, nothing that is added to the state is above
+// With the chunk's own decay `left`, and `after` the largest `sqrt(b) v` as it
+// has decayed at the end, nothing that is added to the state is above
 //
 //   left held + sqrt(steps) after + after,
 //
@@ -41,14 +43,21 @@
 // is forgotten takes its power of two with it. What is 2^-28 of a bound still
 // has all of its bits.
 //
-// If the first bound is far above the second, tokens on either side of a
-// great decay share a chunk, and with it the products by `T`, where what is
-// rounded of the ones may be more than there is of the others. Such a chunk is
-// walked, a token at a time in fp32. So is one with a decay above one, where
-// neither bound holds.
-#define NC_BOUND(norm, value) ((norm) + 8.0f * (value))
-#define NC_GROWS 7.0f     // sqrt(NC_T ND_R) = 6.93
-#define NC_APART 1024.0f  // how far is far
+// Within a chunk a great decay, a value far larger than others, or a large one
+// that next to nothing is taken of may be between two tokens. They share the
+// products by `T`, where what is rounded of the one may be more than there is
+// of the other. So where the first bound is over NC_APART times what the state
+// can be at any of the chunk's tokens, the chunk is walked: a token at a time,
+// in fp32. So is one with a decay above one, where neither bound holds. What a
+// state can be at a token is, of `held` and of what each step has given it, `b
+// v`, the most that is left there; `nemo_chunk` has made of it which `held` a
+// chunk is taken at once for.
+//
+// What is read at a token is then within 2^-10 of that, and so is the state
+// that is left. If steps undo each other there may be less of a state than it
+// can be. A walk does no better then: a key's square is one to within 2^-11,
+// and with it what a step takes back.
+#define NC_GROWS 7.0f  // sqrt(NC_T ND_R) = 6.93
 static_assert(NC_T * ND_R <= 49, "NC_GROWS and NC_BOUND");
 
 // What a lane has of a warp's sixteen columns of the state: two, `g` and
@@ -209,11 +218,11 @@ extern "C" __global__ void __launch_bounds__(256) nemo_chain(
         if (brings) {
             if (c + 1 < count) bring(c + 1);
         } else {
-            const float left = own[NC_LEFT];
-            const float first = NC_BOUND(own[NC_FROM] * my.held, own[NC_TOP]);
-            const float then = NC_BOUND(left * my.held, own[NC_AFTER]);
-            // Not a number is not under either.
-            if (own[NC_MOST] <= 1.0f && first <= NC_APART * then && first < 1e36f) {
+            // Not a number is neither.
+            if (my.held >= own[NC_LEAST] && my.held <= own[NC_MOST]) {
+                const float left = own[NC_LEFT];
+                const float first = NC_BOUND(own[NC_FROM] * my.held, own[NC_TOP]);
+                const float then = NC_BOUND(left * my.held, own[NC_AFTER]);
                 float x[2 * NC_TURNS][4] = {};
                 {
                     unsigned h[16][2];

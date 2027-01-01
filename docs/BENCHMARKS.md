@@ -4289,7 +4289,8 @@ passes that wait for each other. What was dropped is turned into binary16 for
 each product again, to the same bits. A request within its share is not checked:
 its room was set aside, and the check would wait for the passes under way. A
 server whose pieces are under 512 rows keeps none, for they never reach the
-library.
+library. An encoder on demand changes nothing here, for it works in a pass's
+scratch.
 
 A decode step has the opposite trouble. It was 1,078 launches, most of them
 a layer's projections: matrices that read the same row, each too small to

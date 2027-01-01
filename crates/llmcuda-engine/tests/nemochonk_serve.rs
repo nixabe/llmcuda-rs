@@ -621,6 +621,64 @@ fn a_request_longer_than_its_share_finds_room_beside_others() {
     }
 }
 
+/// Requests of a share each find the room that was left for them, and nothing
+/// of what is kept goes for it; if somebody else has taken that room, what is
+/// kept makes way. Pictures come from an encoder that is in host memory and
+/// goes through the card on demand: it works in the passes' memory, and needs
+/// none beside it.
+#[test]
+fn slots_find_the_room_that_was_left_for_them() {
+    const LITTLE: usize = 256 << 20;
+    let _cards = nemochonk_common::alone();
+    let Some((path, mut model, cards)) = there() else {
+        return;
+    };
+    let Some(mmproj) = nemochonk_common::projector() else {
+        return;
+    };
+    // What `--mmproj-on-demand` sets, of the configuration a server serves by.
+    let nemo: &mut NemoConfig = model.get_mut().expect("a nemochonk configuration");
+    nemo.vision_on_demand = true;
+    let split = match (cards.len(), nemochonk_common::halves()) {
+        (1, _) => SplitMode::None,
+        (2, true) => SplitMode::Tensor,
+        _ => SplitMode::Layer,
+    };
+    let mut s = Tight::load(&path, &model, (&cards, split), 4, Some(mmproj));
+    let share = s.share;
+    let shown = |s: &mut Tight, first, second| {
+        let (tokens, images) = pictures(first, second);
+        let id = s.served.place((&tokens, &images), 12);
+        let (mut said, begun) = s.served.run(&[id]);
+        assert_eq!(begun[&id], 0);
+        said.remove(0)
+    };
+    let said = [shown(&mut s, 0, 1), shown(&mut s, 3, 2)];
+    assert!(!said[0].is_empty() && said[0] != said[1], "{said:?}");
+    let text = s.place(&prompt(2, 40));
+    s.served.run(&[text]);
+    let given = s.given(3 * share);
+    println!("{split:?}: {said:?}, {given:?} bytes given back");
+    assert!(given.iter().all(|given| given.abs() < 128 << 20));
+
+    // Half of the fourth slot's caches are left.
+    let half: Vec<usize> = s.each.iter().map(|each| share * each / 2).collect();
+    s.others.leave(&half);
+    let text = s.place(&prompt(4, 40));
+    let (texts, begun) = s.served.run(&[text]);
+    assert_eq!((texts[0].len(), begun[&text]), (6, 0));
+    let free = s.others.free();
+    println!("{split:?}: {half:?} bytes were left, and {free:?} beside one more");
+
+    // Next to nothing is, for a picture in the place of the first ones.
+    s.others.leave(&vec![LITTLE; cards.len()]);
+    let again = shown(&mut s, 2, 0);
+    assert!(!again.is_empty() && !said.contains(&again), "{again:?}");
+    let free = s.others.free();
+    println!("{split:?}: {again:?}, {free:?} bytes free");
+    assert!(free.iter().all(|&free| free < 2 * LITTLE), "{free:?}");
+}
+
 #[test]
 fn company_resuming_and_drafts_change_no_token() {
     let _cards = nemochonk_common::alone();

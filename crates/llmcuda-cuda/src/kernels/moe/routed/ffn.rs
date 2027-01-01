@@ -7,7 +7,7 @@ use super::path::FfnPath;
 
 impl MoeKernels {
     /// Launch the gate and up projections on the path chosen for them. `flat`
-    /// is whether the dispatch table is one pair a block.
+    /// is whether the dispatch table is in pair order.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn routed_ffn(
         &self,

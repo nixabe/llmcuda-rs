@@ -38,6 +38,10 @@ const FFN_RPW16: u32 = 2;
 
 const DOWN_RPW16: u32 = 4;
 
+/// Most dispatch blocks a table laid in pair order has. Mirrors
+/// `KQ16_FLAT_BLOCKS`.
+pub(crate) const FLAT_BLOCKS: usize = 512;
+
 /// Groups of rows a warp of the integer down kernel walks. Mirrors
 /// `KQ16_DOWN_GROUPS`.
 const DOWN_GROUPS16: u32 = 2;
@@ -117,9 +121,10 @@ impl MoeKqKernels {
 
     /// What [`Self::ffn_gemv`]'s integer form needs of a step, in one
     /// launch: `hidden_states` quantized into `act`, and the dispatch table
-    /// laid in pair order from `topk_ids` — block `p` holding pair `p`
-    /// alone — in place of the sorted one two launches build. The table
-    /// must hold a block a pair.
+    /// laid in pair order from `topk_ids` — block `p` holding pair `p` and
+    /// every later token's pair of the same expert — in place of the sorted
+    /// one two launches build. The table must hold a block a pair, and a
+    /// block a slot a token.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn quantize_flat(
         &self,
@@ -135,7 +140,12 @@ impl MoeKqKernels {
         let rows = act.rows.min(hidden_states.len() / act.k);
         let k = act.k as i32;
         let blocks = shape.expert_blocks as i32;
-        debug_assert!(rows * shape.top_k as usize <= shape.expert_blocks as usize);
+        assert!(
+            rows * shape.top_k as usize <= shape.expert_blocks as usize
+                && shape.expert_blocks as usize <= FLAT_BLOCKS
+                && rows <= shape.block_size as usize,
+            "a table laid in pair order has a block a pair and a slot a token"
+        );
         let cfg = LaunchDims {
             grid_dim: (rows as u32, (act.k / 256) as u32, 1),
             block_dim: (256, 1, 1),
@@ -158,9 +168,10 @@ impl MoeKqKernels {
             .arg(sorted_token_ids)
             .arg(expert_ids);
         // SAFETY: as `quantize16`; the first block
-        // writes `expert_blocks` expert ids and `block_size` slots of each,
-        // the two tables' lengths, and reads a pair's id only below
-        // `valid_tokens * top_k`, inside `topk_ids`.
+        // writes `expert_blocks` expert ids and at most `block_size` slots
+        // of each, the two tables' lengths, stages as many ids as its shared
+        // array holds, and reads a pair's id only below `valid_tokens *
+        // top_k`, inside `topk_ids`.
         unsafe { builder.launch(cfg) }
     }
 

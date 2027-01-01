@@ -49,7 +49,7 @@ impl MoeKernels {
             );
         }
 
-        // Whether the table is one pair a block, laid by the quantizer.
+        // Whether the table is in pair order, laid by the quantizer.
         let flat = matches!(ffn, FfnPath::KqGemv(_))
             && self.lays_flat_table(buffers, [gate.quant, up.quant, down.quant]);
         self.routed_ffn(stream, buffers, ffn, flat, gate, up, hidden_states)?;
@@ -60,7 +60,7 @@ impl MoeKernels {
         // and clearing it first is redundant. Bucketed and tiled paths keep
         // the defensive clear: a dispatch bug there could drop a slot and
         // otherwise surface a plausible contribution from the previous step.
-        // A table laid flat names every live pair by its block as well, and
+        // A table laid in pair order names every live pair once as well, and
         // the narrow kernels that read it write that pair's whole row.
         let overwrites = match last {
             DownPath::Flat => true,

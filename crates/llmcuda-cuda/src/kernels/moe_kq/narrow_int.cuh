@@ -384,17 +384,26 @@ __global__ void kq_quant16_slots(
     }
 }
 
-// `kq_quant16` over the token rows, and the dispatch table laid flat: pair
-// `p` of `topk_ids` is block `p`'s one slot, and its expert the block's.
+// `kq_quant16` over the token rows, and the dispatch table laid in pair
+// order: pair `p` of `topk_ids` is block `p`'s, with the later tokens' pairs
+// of the same expert in the block's next slots, whose own blocks are left
+// empty.
 //
 // A narrow pass's kernels walk a block's slots one after another, each
-// reading its expert whole, so sorting the pairs into an expert's blocks
-// buys them nothing; laid in pair order the table needs no count, no prefix
-// sum and no launch of its own. Every entry is written, a padding slot and
-// a block past the live pairs as the sorted table marks them: a step may
-// have left the other layout here.
+// reading its expert whole, so the sorted table's other merit, full blocks,
+// buys them nothing, and this one needs no count, no prefix sum and no launch
+// of its own. What tokens share is worth joining: the second slot finds its
+// rows of the weights where the first left them. Two blocks apart they were
+// read from memory twice; of the pairs of three sequences' texts a twelfth
+// name an expert an earlier one does.
 //
-// The grid's first block lays it. `blocks >= max_tokens * top_k`.
+// Every block's expert is written, and its slots up to a padding one, which
+// ends the walk: a step may have left the other layout here.
+//
+// The grid's first block lays it. `max_tokens * top_k <= blocks <=
+// KQ16_FLAT_BLOCKS`, and `max_tokens <= block_size`. A token's own experts
+// are distinct.
+#define KQ16_FLAT_BLOCKS 512
 __global__ void kq_quant16_flat(
     const float* __restrict__ x, signed char* __restrict__ hi, unsigned char* __restrict__ mid,
     unsigned char* __restrict__ lo, float* __restrict__ d, float* __restrict__ fsum,
@@ -402,14 +411,28 @@ __global__ void kq_quant16_flat(
     int top_k, int k, int block_size, int blocks,
     int* __restrict__ sorted_token_ids, int* __restrict__ expert_ids
 ) {
+    __shared__ int ids[KQ16_FLAT_BLOCKS];
     if (blockIdx.x == 0 && blockIdx.y == 0) {
         int numel = (*valid_tokens) * top_k;
-        for (int s = threadIdx.x; s < blocks * block_size; s += blockDim.x) {
-            int p = s / block_size;
-            sorted_token_ids[s] = (s == p * block_size && p < numel) ? p : 0x7fffffff;
-        }
         for (int p = threadIdx.x; p < blocks; p += blockDim.x) {
-            expert_ids[p] = p < numel ? topk_ids[p] : -1;
+            ids[p] = p < numel ? topk_ids[p] : -1;
+        }
+        __syncthreads();
+        for (int p = threadIdx.x; p < blocks; p += blockDim.x) {
+            int* slots = sorted_token_ids + (long long)p * block_size;
+            int e = ids[p];
+            int token = p / top_k * top_k;
+            bool first = e >= 0;
+            for (int q = 0; q < token; ++q) first = first && ids[q] != e;
+            int n = 0;
+            if (first) {
+                slots[n++] = p;
+                for (int q = token + top_k; q < numel; ++q) {
+                    if (ids[q] == e) slots[n++] = q;
+                }
+            }
+            if (n < block_size) slots[n] = 0x7fffffff;
+            expert_ids[p] = first ? e : -1;
         }
     }
     kq_quant16_row(x, hi, mid, lo, d, fsum, blockIdx.x, k);

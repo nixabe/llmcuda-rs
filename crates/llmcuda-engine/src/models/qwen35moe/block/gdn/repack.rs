@@ -6,6 +6,7 @@ use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::kernels::mma::MMA_SPLIT_TOKENS;
+use llmcuda_cuda::kernels::qwen4_wide::{GATED_ROW, Qwen4WideKernels};
 use llmcuda_gguf::GgmlType;
 use llmcuda_model::weights::Role;
 
@@ -32,6 +33,9 @@ impl GdnBlock {
                 .map_err(GdnBlockError::Half)?;
         }
         self.half = Some(half);
+        if g.sigmoid_gate && g.head_dim == GATED_ROW {
+            self.sigmoid_half = Some(Qwen4WideKernels::new(ctx).map_err(GdnBlockError::Qwen4)?);
+        }
         Ok(())
     }
 

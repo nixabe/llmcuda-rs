@@ -2122,3 +2122,54 @@ fn the_fused_combine_norm_f16_matches_combine_norm_and_to_half() {
         );
     }
 }
+
+/// `Qwen4WideKernels::norm_sigmoid_half` is `Qwen4Kernels::rms_norm_sigmoid`
+/// rounded to binary16, to the bit, over a count of rows that leaves its
+/// last block part empty.
+#[test]
+fn the_gated_norm_in_binary16_is_the_fp32_one_rounded() {
+    use llmcuda_cuda::kernels::qwen4_wide::{GATED_ROW, Qwen4WideKernels};
+
+    let Some(ctx) = setup() else { return };
+    let stream = ctx.default_stream();
+    let kernels = Qwen4Kernels::new(&ctx).expect("kernels load");
+    let fused = Qwen4WideKernels::new(&ctx).expect("wide kernels compile");
+    let mut rng = Xorshift64Star::new(0x516_401D);
+    for rows in [1usize, 32 * 70, 1021] {
+        let n = rows * GATED_ROW;
+        let mut x = rng.vec_f32(n, -1.0, 1.0);
+        for (i, v) in x.iter_mut().enumerate() {
+            *v *= 1.0e-2 * (1 + i / GATED_ROW % 900) as f32;
+        }
+        let d_x = Cuda::upload(&stream, &x).unwrap();
+        let d_w = Cuda::upload(&stream, &rng.vec_f32(GATED_ROW, 0.5, 1.5)).unwrap();
+        let d_z = Cuda::upload(&stream, &rng.vec_f32(n, -8.0, 8.0)).unwrap();
+        let mut normed = Cuda::alloc_zeros::<f32>(&stream, n).unwrap();
+        let mut out = Cuda::alloc_zeros::<f32>(&stream, n).unwrap();
+        kernels
+            .rms_norm_sigmoid(
+                &stream,
+                &d_x,
+                &d_w,
+                &d_z,
+                &mut normed,
+                &mut out,
+                rows,
+                GATED_ROW,
+                EPS,
+            )
+            .unwrap();
+        let mut got = Cuda::upload(&stream, &vec![u16::MAX; n]).unwrap();
+        fused
+            .norm_sigmoid_half(&stream, &d_x, &d_w, &d_z, &mut got, rows, EPS)
+            .unwrap();
+        let want = Cuda::download(&stream, &out).unwrap();
+        let differ = Cuda::download(&stream, &got)
+            .unwrap()
+            .iter()
+            .zip(&want)
+            .filter(|&(&h, &v)| h != half::f16::from_f32(v).to_bits())
+            .count();
+        assert_eq!(differ, 0, "{rows} rows: of {n} elements");
+    }
+}

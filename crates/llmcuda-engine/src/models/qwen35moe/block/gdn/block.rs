@@ -9,6 +9,7 @@ use llmcuda_cuda::kernels::gdn::{GdnKernels, GdnScratch};
 use llmcuda_cuda::kernels::gdn_chunked::{GdnChunkedKernels, GdnChunkedScratch};
 use llmcuda_cuda::kernels::layer_ops::LayerOpsKernels;
 use llmcuda_cuda::kernels::mma::MmaKernels;
+use llmcuda_cuda::kernels::qwen4_wide::Qwen4WideKernels;
 
 use super::error::GdnBlockError;
 use super::scratch::Scratch;
@@ -113,6 +114,9 @@ pub struct GdnBlock {
     pub(super) geometry: GdnGeometry,
     /// The sigmoid output gate's kernel, when the geometry asks for it.
     pub(super) sigmoid_tail: Option<llmcuda_cuda::kernels::qwen4::Qwen4Kernels>,
+    /// Its tail as the output projection's fp16 operand, in one launch, where
+    /// the fp16 path serves that projection ([`Self::enable_half_gemm`]).
+    pub(super) sigmoid_half: Option<Qwen4WideKernels>,
     /// Whether a forward writes `out`. See [`Self::set_residual_sum`].
     pub(super) residual_sum: bool,
 }
@@ -342,6 +346,7 @@ impl GdnBlock {
             } else {
                 None
             },
+            sigmoid_half: None,
             residual_sum: true,
             mma: MmaKernels::new(ctx).map_err(GdnBlockError::Mma)?,
             xq: None,

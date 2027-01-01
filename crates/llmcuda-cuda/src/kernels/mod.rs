@@ -45,6 +45,7 @@ pub mod q8_repack;
 pub mod qwen4;
 pub mod qwen4_attn;
 pub mod qwen4_step;
+pub mod qwen4_wide;
 pub mod vision;
 pub mod vision_attention;
 mod vision_gemm;

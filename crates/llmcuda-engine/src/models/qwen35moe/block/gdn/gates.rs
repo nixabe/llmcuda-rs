@@ -184,8 +184,10 @@ impl GdnBlock {
                 self.half.as_mut(),
             ) {
                 (Some(hw), Some(h)) => {
-                    h.stage(stream, &s.final_output, tokens * g.value_dim())
-                        .map_err(GdnBlockError::Half)?;
+                    if !staged {
+                        h.stage(stream, &s.final_output, tokens * g.value_dim())
+                            .map_err(GdnBlockError::Half)?;
+                    }
                     h.project(
                         stream,
                         hw,
@@ -295,28 +297,53 @@ impl GdnBlock {
         Ok(())
     }
 
-    /// The output norm, its SwiGLU and the output projection's activation
-    /// quantization in one launch, when this block is set up for it.
+    /// The output norm, its gate and the output projection's operand in one
+    /// launch, when this block is set up for it: int8 for `silu(z)` on the
+    /// integer tensor cores, fp16 for `sigmoid(z)` on the fp16 ones.
     ///
-    /// `Ok(true)` means the int8 operand [`Self::project_staged`] reads is
+    /// `Ok(true)` means the operand [`Self::project_out_residual`] reads is
     /// staged and `core_norm` and `final_output` were **not** written;
     /// `Ok(false)` means nothing was launched and the caller runs the norm
-    /// and the staging itself. It stands down for the fp16 projection path,
-    /// whose operand is not int8, and when turned off
-    /// ([`Self::set_fused_tail`]).
-    pub(super) fn norm_swiglu_staged(
+    /// and the staging itself. It stands down for the other two pairings,
+    /// for an output projection with no weight on that path, and when turned
+    /// off ([`Self::set_fused_tail`]).
+    pub(super) fn norm_gate_staged(
         &mut self,
         stream: &Arc<CudaStream>,
         w: &GdnLayerWeights,
+        tc: Option<&GdnLayerInt8>,
         s: &Scratch,
         tokens: usize,
     ) -> Result<bool, GdnBlockError> {
-        // The fused form quantizes `silu(z) * norm`; the sigmoid gate takes
-        // the two-launch path.
-        if !self.fused_tail || self.half.is_some() || self.geometry.sigmoid_gate {
+        let g = self.geometry;
+        let out_i8 = tc.and_then(|t| t.out_opt());
+        if !self.fused_tail {
             return Ok(false);
         }
-        let g = self.geometry;
+        if let Some(h) = self.half.as_mut() {
+            let (Some(kernels), Some(_), Some(staged)) = (
+                &self.sigmoid_half,
+                gdn_half_weight(out_i8, w.out.as_ref(), w.out_fmt),
+                h.staged_mut(),
+            ) else {
+                return Ok(false);
+            };
+            kernels
+                .norm_sigmoid_half(
+                    stream,
+                    &s.core,
+                    &w.ssm_norm,
+                    &s.z,
+                    staged,
+                    tokens * g.value_heads,
+                    g.rms_eps,
+                )
+                .map_err(GdnBlockError::Qwen4)?;
+            return Ok(true);
+        }
+        if g.sigmoid_gate || out_i8.is_none() {
+            return Ok(false);
+        }
         self.ensure_xq(stream, tokens, g.value_dim())?;
         let (q, sc) = self.xq.as_mut().expect("just allocated");
         Ok(self.layer_ops.rms_norm_swiglu_quantize(

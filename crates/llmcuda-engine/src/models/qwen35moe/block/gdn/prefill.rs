@@ -419,12 +419,10 @@ impl GdnBlock {
             }
         }
 
-        // At tensor-core width the norm writes the output projection's int8
+        // At tensor-core width the norm writes the output projection's
         // operand itself and `core_norm` and `final_output` are not written:
-        // see `rms_norm_swiglu_q8_rows`.
-        let staged = wide
-            && tc.and_then(|t| t.out_opt()).is_some()
-            && self.norm_swiglu_staged(stream, w, s, tokens)?;
+        // see `norm_gate_staged`.
+        let staged = wide && self.norm_gate_staged(stream, w, tc, s, tokens)?;
         if !staged {
             self.output_gate(stream, w, s, tokens)?;
         }
@@ -582,12 +580,10 @@ impl GdnBlock {
         // 8. final_output-N = ssm_norm(core) * silu(z). One launch: the norm's
         //    grid is one block per head-row and the multiply is elementwise
         //    over the same rows, so it rides along in the norm's second pass.
-        // At tensor-core width the norm writes the output projection's int8
+        // At tensor-core width the norm writes the output projection's
         // operand itself and `core_norm` and `final_output` are not written:
-        // see `rms_norm_swiglu_q8_rows`.
-        let staged = wide
-            && tc.and_then(|t| t.out_opt()).is_some()
-            && self.norm_swiglu_staged(stream, w, s, tokens)?;
+        // see `norm_gate_staged`.
+        let staged = wide && self.norm_gate_staged(stream, w, tc, s, tokens)?;
         if !staged {
             self.output_gate(stream, w, s, tokens)?;
         }

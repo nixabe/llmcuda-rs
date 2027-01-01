@@ -28,9 +28,17 @@
 // chain what a warp reads and makes by some of the chunk's.
 //
 // Keys are not above one, and with decays that are not either no entry of an
-// inverse is. The model has no other decays. A chunk that has one, or that has
+// inverse is. The model has no other decays: its weights are refused if they
+// could make one. A chunk that has one, or that has
 // more between its ends than binary16 can hold, the chain takes a token at a
 // time in fp32; for that it has the tokens' own decays and rates.
+//
+// What it takes then are still these keys and values, in binary16. That is
+// enough where no decay is above one: what is rounded of a step is never more
+// of the state than when it was. A state that grows grows that too, and where a
+// later step takes back most of what has grown there may be more left of it
+// than of the state. A walk only keeps such a state from passing what binary16
+// holds; to have it as fp32 does is for `nemo_turn`, whose keys are.
 #define NC_T 16
 #define NC_TURNS (ND_R + 1)
 #define NC_HALF (NC_T / 2)

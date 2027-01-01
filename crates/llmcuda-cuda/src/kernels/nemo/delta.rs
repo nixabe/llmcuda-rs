@@ -19,10 +19,13 @@ use crate::dev::{Cuda, CudaSlice, CudaStream};
 pub struct DeltaWeights<'a> {
     /// `[channels][4]`, the current token's tap last.
     pub conv: &'a CudaSlice<f32>,
-    /// `[heads]`: the offset and the factor of the log decay.
+    /// `[heads]`: the offset and the factor of the log decay. A factor above
+    /// zero makes a state grow, unless `decay_min` is below zero: a wide pass
+    /// is then not as exact as it is otherwise ([`NemoKernels::delta`]).
     pub dt: &'a CudaSlice<f32>,
     pub a: &'a CudaSlice<f32>,
-    /// Bounds the log decay from below when it is negative.
+    /// Bounds the log decay from below when it is negative, and by zero from
+    /// above.
     pub decay_min: f32,
 }
 
@@ -265,6 +268,17 @@ impl NemoKernels {
     /// Values and a state that binary16 does not hold are taken times a power
     /// of two that brings them within it.
     ///
+    /// How near that is to the rule in fp32 is known for decays of at most one
+    /// alone: every [`DeltaWeights::a`] at most zero, as the model's loader has
+    /// it, or [`DeltaWeights::decay_min`] below zero. What is rounded of a key
+    /// or a value is then never more of the state than when it was. A decay
+    /// above one is taken, a token at a time, so that what fp32 holds of a
+    /// state that grows is finite; but the keys and values are still rounded,
+    /// and what was rounded grows with the state. Where a step then takes back
+    /// most of what has grown, what was rounded may be more than what should be
+    /// left. [`Self::delta_narrow`] has all of it in fp32, which is a thousand
+    /// times as near there. It is not exact either: fp32's rounding grows too.
+    ///
     /// `chunks` is scratch of [`Self::delta_workspace`] floats and `out` of
     /// `rows * heads *` [`DELTA_VALUE`], which is left holding the rule's own
     /// output. What does not fit is refused before the history moves.
@@ -290,6 +304,10 @@ impl NemoKernels {
     /// The first part of [`Self::delta`]: the convolution, and what is of
     /// sixteen rows alone, into `chunks`; and the history moved on. It has
     /// the whole card.
+    ///
+    /// The keys and the values that it leaves are binary16, whatever the decays
+    /// are: see [`Self::delta`] for what that is enough for, which is decays of
+    /// at most one.
     #[allow(clippy::too_many_arguments)]
     pub fn delta_chunks(
         &self,
@@ -345,6 +363,10 @@ impl NemoKernels {
     /// It takes its time for the order of the chunks and not for the card: a
     /// head has a processor, and the others are free for a kernel that begins
     /// beside it on another stream.
+    ///
+    /// Chunks with a decay above one are worked a token at a time in fp32, which
+    /// keeps a state that grows from passing what binary16 holds, and not what
+    /// was rounded of its keys and values from growing too: see [`Self::delta`].
     pub fn delta_chain(
         &self,
         stream: &Arc<CudaStream>,

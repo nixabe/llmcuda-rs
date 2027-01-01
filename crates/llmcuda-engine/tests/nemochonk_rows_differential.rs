@@ -967,8 +967,11 @@ fn what_is_forgotten_leaves_no_error_behind() {
     }
 }
 
-/// A decay above one, which the model has none of and the reference takes as
-/// it is: a state that doubles with every token, past all that binary16 holds.
+/// A state that doubles with every token, past all that binary16 holds, is
+/// finite and the reference's where no step takes back what has grown. The
+/// model has no decay above one, and its loader none of a file. Where steps do
+/// take it back nothing is promised of a wide pass: its keys and values are
+/// rounded to binary16, and what was rounded of them has grown as well.
 #[test]
 fn a_state_that_grows_is_the_reference_s() {
     let Some(device) = device() else {

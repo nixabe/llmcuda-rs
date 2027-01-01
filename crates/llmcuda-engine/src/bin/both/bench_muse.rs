@@ -15,8 +15,9 @@
 //! then times, at `N` = 1, verify passes of `m` rows of the one sequence
 //! after its prefill, each taken back before the next: a drafted step's
 //! trunk at that depth. `LLMCUDA_BENCH_PICK=<prompt.ids>`, a file of token
-//! ids between spaces, then times, at `N` = 1, `TG` steps after that prompt
-//! whose tokens are picked on the host (`muse_pick.rs`).
+//! ids between spaces, each of the model's vocabulary, then times, at `N` = 1,
+//! `TG` steps after that prompt whose tokens are picked on the host
+//! (`muse_pick.rs`).
 //! `LLMCUDA_BENCH_CHUNK` caps the prefill pieces (the pass's width) below
 //! 2048, as the server's `--prefill-chunk`; `LLMCUDA_BENCH_KEPT=<MiB>` keeps
 //! matrices in binary16 beside their blocks in so much memory, as the server
@@ -80,6 +81,15 @@ fn run(args: &[String], profile: Option<Profiler>) -> Result<()> {
         info!("matrices in binary16 too: {} MiB", kept >> 20);
     }
     let vocab = model.vocab();
+    // Read now, so that a file that will not do is refused before anything is
+    // timed.
+    let pick = match std::env::var("LLMCUDA_BENCH_PICK") {
+        Ok(path) => Some(super::muse_pick::prompt(
+            &std::fs::read_to_string(path)?,
+            vocab,
+        )?),
+        Err(_) => None,
+    };
     let token = |i: usize| (((i as u64 * 2_654_435_761) >> 7) % (vocab as u64 - 1000)) as u32;
     let width = pp.clamp(1, chunk.clamp(1, SERVING_PASS_ROWS));
     let max_seq = depth + pp + tg + 1;
@@ -184,14 +194,9 @@ fn run(args: &[String], profile: Option<Profiler>) -> Result<()> {
         }
         if n == 1 {
             verify_steps(&stream, &model, &mut pass, &mut states[0], depth + pp, tg)?;
-            if let Ok(ids) = std::env::var("LLMCUDA_BENCH_PICK") {
-                let ids = std::fs::read_to_string(ids)?;
-                let ids: Vec<u32> = ids
-                    .split_whitespace()
-                    .map(str::parse)
-                    .collect::<std::result::Result<_, _>>()?;
+            if let Some(ids) = &pick {
                 pass.reserve(&stream, &model, ids.len() + tg + 1)?;
-                super::muse_pick::steps(&stream, &model, &mut pass, &file, &ids, tg)?;
+                super::muse_pick::steps(&stream, &model, &mut pass, &file, ids, tg)?;
             }
         }
     }

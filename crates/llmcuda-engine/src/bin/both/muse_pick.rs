@@ -23,6 +23,22 @@ const WAYS: [&str; 5] = [
     "constrained from page-locked",
 ];
 
+/// The token ids in `text`, between spaces. Refused where there are none, for
+/// there would be no logits to pick the first token from, and where one is not
+/// of the `vocab` tokens of the model, whose embedding a kernel reads without
+/// asking.
+pub fn prompt(text: &str, vocab: usize) -> Result<Vec<u32>> {
+    let ids = text.split_whitespace().map(str::parse);
+    let ids: Vec<u32> = ids.collect::<std::result::Result<_, _>>()?;
+    if ids.is_empty() {
+        return Err("a prompt without a token".into());
+    }
+    match ids.iter().find(|&&id| id as usize >= vocab) {
+        Some(id) => Err(format!("token {id}, and the model has {vocab}").into()),
+        None => Ok(ids),
+    }
+}
+
 /// Milliseconds of a step of one row until its token is there, picked each
 /// of the [`WAYS`] in turns, there and back, over `tokens` steps after
 /// `prompt`: the medians of each third of them. The copy of the row and the
@@ -100,4 +116,17 @@ pub fn steps(
         info!("a step {} ms, its token {way}", thirds.join(" "));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::prompt;
+
+    #[test]
+    fn a_prompt_is_of_the_models_tokens_and_not_empty() {
+        assert_eq!(prompt(" 3 0\n9\t", 10).unwrap(), [3, 0, 9]);
+        for text in ["", " \n", "3 10", "4294967295", "4294967296", "-1", "3,4"] {
+            assert!(prompt(text, 10).is_err(), "{text:?}");
+        }
+    }
 }

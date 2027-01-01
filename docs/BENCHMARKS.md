@@ -196,6 +196,13 @@ deeper contexts.
 - **Numbers need the whole box, not just the card.** Never bench two GPUs at
   once (~6% host contention). Inside a pairs window nothing else runs
   anywhere, correctness runs and builds included.
+- **Arms of one process share the box's state, and differ by where their
+  buffers lie.** Two sets of passes alike in everything are up to 0.3% apart
+  at prefill and 0.5% at decode, the later of a round the slower. Under that,
+  balance them: four sets in the order A, B, B, A, the round reversed each
+  time, the middle two against the outer two (`LLMCUDA_BENCH_AB` in
+  `bench_qwen4`), which leaves 0.2% a round, of either sign. An absolute rate
+  still wants the box to itself.
 - **Re-measure after a rebase.** A +1.1% branch landed on a `main` that had
   meanwhile gone −5.0%.
 - **CUDA events, not `Instant`**, inside a pass.
@@ -745,11 +752,13 @@ What the thinnest cell is made of:
 - **A step of three reads three times the experts**, and they are the
   largest part of what a batched step adds: 3.7 ms of a 16 ms step, at
   about three quarters of the card's streaming rate where llama.cpp's
-  int8 kernels are near all of it
-  ([WHY](#qwen4exp-a-narrow-passs-experts-are-bound-by-instructions-so-count-in-integers)).
+  int8 kernels are near all of it. The cells and that share are of the
+  kernels as they were before they took IQ4_XS's sixteen weights a thread
+  ([WHY](#qwen4exp-a-narrow-passs-experts-are-bound-by-instructions-so-count-in-integers))
+  and have not been retaken.
 - **Decode is greedy here.** Both servers choose the token on the device.
   A sampled or grammar-constrained request copies its logits to the host
-  in this engine, and that step was 9% slower at three sequences
+  in this engine, which adds a tenth to a sixth to a step of three
   ([WHY](#sampling-select-on-the-way-past-and-land-the-row-in-pinned-memory)).
 
 ### The QUASAR quants
@@ -764,19 +773,20 @@ expert's gate and up in two formats. Every one of them has a kernel that names i
 Not compared with llama.cpp, nor with `UD-Q4_K_M` in the same session:
 the engine's own figures, `bench_qwen4` on one card, `--engram host`,
 2,048-row passes over `docs/*.md` through the file's vocabulary, three
-processes each. A `bench_qwen4` rate has no server around it, so read it
-apart from the head-to-head above.
+processes each. Q4_K_XL's are an earlier build's: the two columns are not
+each other's comparison. A `bench_qwen4` rate has no server around it, so
+read it apart from the head-to-head above.
 
 | Cell | Q4_K_M | Q4_K_XL |
 | --- | --- | --- |
-| Prefill to 2,048, tok/s | 3,409–3,540 | 3,526–3,642 |
-| Prefill 2,048 → 32,768, tok/s | 3,309–3,317 | 3,405–3,410 |
-| Prefill to 2,048, three sequences, tok/s | 3,656–3,697 | 3,716–3,762 |
-| Prefill 2,048 → 32,768, three sequences, tok/s | 3,248–3,250 | 3,327–3,334 |
-| Decode N=1 at 2,048, tok/s | 97.2–97.5 | 93.5–93.8 |
-| Decode N=1 at 32,768, tok/s | 94.1–94.4 | 91.3–91.7 |
-| Decode N=3 at 2,048, aggregate tok/s | 198.0–198.6 | 194.5–194.7 |
-| Decode N=3 at 32,768, aggregate tok/s | 185.3–185.9 | 182.3–182.5 |
+| Prefill to 2,048, tok/s | 3,928–4,023 | 3,526–3,642 |
+| Prefill 2,048 → 32,768, tok/s | 3,752–3,755 | 3,405–3,410 |
+| Prefill to 2,048, three sequences, tok/s | 3,976–4,060 | 3,716–3,762 |
+| Prefill 2,048 → 32,768, three sequences, tok/s | 3,721–3,725 | 3,327–3,334 |
+| Decode N=1 at 2,048, tok/s | 98.9–99.0 | 93.5–93.8 |
+| Decode N=1 at 32,768, tok/s | 97.5–97.7 | 91.3–91.7 |
+| Decode N=3 at 2,048, aggregate tok/s | 204.5–205.2 | 194.5–194.7 |
+| Decode N=3 at 32,768, aggregate tok/s | 198.5–199.8 | 182.3–182.5 |
 
 ### Three slots of 262,144 on the card
 
@@ -2873,8 +2883,10 @@ of argmax in an 18.0 ms step of three (`Instant` around each, the stream
 drained first). `bench_qwen4`, 512 positions, three alternating pairs of
 processes, the same tokens generated in every run: **164.5–166.7 →
 178.5–179.9 tok/s** at three sequences and **89.7–89.8 → 92.8–93.6** at
-one. A sampled or constrained `qwen4exp` sequence still takes the pageable
-copy.
+one. A step's rows are chosen in two launches however many they are, a
+plane of blocks a row (`q4s_argmax_parts`, `q4s_argmax_rows`), where each
+took two of its own: 0.2% of a step of three, which is the four launches, in
+balanced arms over six rounds (+0.04 to +0.28%), and nothing at one.
 
 One card, `-c 405504 -s 3`, 200 tokens after a ~2K prompt, median inter-token latency in ms; three rounds per arm with greedy and sampled alternating inside each, one server process per column:
 
@@ -2903,6 +2915,20 @@ loads, ms):
 It is faster in each load, by 0.10 to 0.15 ms. What is left over the card's own
 choice is mostly the sampler: alone on a card, a row takes 0.13 ms to copy, 0.30
 into pageable memory, and 0.64 to sample without a top-k, 0.19 with one of 20.
+
+A sampled or constrained `qwen4exp` sequence lands its row, 248,320 logits,
+in page-locked memory the same way (`HostRow`). `bench_qwen4_read`, QUASAR
+Q4_K_M at 2,048 positions, one card, the ways in turns there and back, the
+ranges over the medians of four stretches of each of three runs, ms a step
+from its launch to its last token:
+
+| Sequences | on the card | top-p 0.95, pageable | page-locked | a tool call's grammar, pageable | page-locked |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 9.75–9.93 | 10.64–10.79 | **10.53–10.70** | 10.41–10.54 | **10.28–10.42** |
+| 3 | 14.16–14.34 | 16.87–17.26 | **16.52–16.84** | 16.17–16.30 | **15.69–15.99** |
+
+Page-locked is ahead in every stretch, by 0.05 to 0.19 ms at one sequence and
+0.30 to 0.68 at three.
 
 **Page-locked memory is cached, not write-combined.** The driver's wrapper
 makes it write-combined (`cudarc`, `alloc_pinned`), which a processor may read
@@ -3250,6 +3276,15 @@ last step's logits the same bits in each: `qwen4exp` 2.1–3.5% more prefill at
 `muse-glimmer` 1.1–1.8% at 8,192 and 1.3–5.3% over 4,096 positions at a
 claimed 131,072 in q8_0 (three each), all in pieces of 512. A prompt of one
 piece gains nothing.
+
+`qwen4exp`'s CUDA forward leaves the same out. On an RTX 8000 in passes of
+2,048, balanced arms of one process over six rounds, asking every pass for its
+logits costs **+1.85 to +2.37%** at 8,192 positions and **+2.63 to +2.92%** at
+24,576. The sequence's state is the same bits either way, with a live MTP
+block and without (`qwen4_pieces.rs`). Holding it to that took one thing: the
+residual the block is given must be made by the launch that makes it for the
+head's mixer, which adds with a fused multiply-add where the plain combine
+rounds twice.
 
 ## `qwen4exp`: a QUASAR quant chooses a format a tensor, so every reader names it
 
@@ -5228,6 +5263,40 @@ three alternating pairs of processes: **181.6–184.1 → 183.1–184.0 tok/s**
 at three sequences (−0.1, +0.8 and +1.2% a pair) and **93.7–94.0 →
 94.0–94.8** at one.
 
+## `qwen4exp`: a wide pass stores what its next product reads, and nothing else
+
+At 2,048 rows the launches between the matrix products are bound by their
+traffic, and much of it was fp32 that only the next launch read, to round it
+to binary16. Each of these leaves some of it out. What a prefill costs without
+it, `bench_qwen4` on QUASAR Q4_K_M, 8,192 positions in passes of 2,048,
+balanced arms of one process, six rounds each, the same tokens:
+
+| Left out | without it |
+| --- | ---: |
+| The normalized streams in fp32, 64 MiB a mixer: the launch that combines and normalizes writes them in binary16 alone, and the mean that read them in fp32 makes them again from the residual and a factor a row (`qwen4_wide.cuh`) | **+1.87 to +2.43%** |
+| The clear of the routed experts' partial rows, 128 MiB a layer: every live pair's row is written whole, and no other is read | **+1.40 to +1.99%** |
+| The Gated DeltaNet's gated norm in fp32, as a norm, a gate and a rounding: one launch to the binary16 its output projection contracts | **+0.90 to +1.09%** |
+| The sum of a block's input and its output, which this model's residual is not, and a copy of that input where the block has no norm of its own | **+0.35 to +0.83%** |
+| Each block's rounding of the mixed streams: the mixer's last launch writes them in both widths | **+0.23 to +0.81%** (+0.30 to +0.55% at 24,576) |
+
+None of it is a change of arithmetic. The binary16 the products contract is the
+rounding of the same fp32, bit for bit
+(`qwen4_cuda_kernels_differential.rs`), and the logits after 32,768 positions are
+the bits they were. That a partial row is never read unwritten is held by
+running each pass of `moe_quant_formats_differential.rs` after one of infinities:
+a kernel made to skip one pair fails it.
+
+Two more are of the arithmetic's shape. The experts' tensor-core blocks carry
+up to 64 tokens and an expert's last is part full; no more than half full, it
+gives its idle warps half the live ones' output rows, and its tiles of padding
+are not run (+0.41 to +0.82% without it at 8,192, +0.60 to +0.80% at 24,576).
+And the masked read's softmax exponentiates with the one instruction `ex2` is,
+without the scaling `exp2f` wraps around it for results below the smallest
+normal: **0.16 to 0.39%** faster at 8,192 and **0.37 to 0.61%** at 24,576, two
+cards, six rounds each, the read itself 6 to 7% by nsys. It is not the
+approximation `__expf` was (WHY NOT): over every float from zero down the two
+differ only where the result is below the smallest normal, which this flushes.
+
 ## `qwen4exp`: a batched block issues its loads before its arithmetic
 
 A thread waits on a load where it first uses the value, so a kernel that
@@ -5300,9 +5369,9 @@ is held to 0.97 and to llama.cpp's top two for this reason; the serving
 cut, which opens with a wide pass, stays at 0.98 and the argmax.
 
 They walk a dispatch block's slots one after another, each reading its
-expert whole, so a table sorted into an expert's blocks buys them nothing.
+expert whole, so a table sorted into an expert's blocks buys them little.
 Their quantizer lays it in pair order instead — pair `p` of the top-k is
-block `p`'s one slot — and the count and the scatter that sort it are two
+block `p`'s — and the count and the scatter that sort it are two
 launches a layer not made. The same arithmetic and the same tokens;
 `bench_qwen4`, 512 positions, `LLMCUDA_KQ_BUCKETED` alternating over six
 pairs of processes, three in each order: **177.9–180.7 → 180.0–180.8
@@ -5318,6 +5387,41 @@ so one shift a word and the masks on sixteen bits give both
 (`vec_dot_q4_K_q8_1` again). The same values; **183.6–185.5 → 185.6–186.2
 tok/s** at three sequences and **94.6–94.9 → 94.8–95.4** at one, ahead in
 each of three interleaved rounds.
+
+What sorting did buy is a shared expert. Of the pairs three sequences route
+8.7% name an expert an earlier one does, and of four 13.8% (counted over their
+decoding); in blocks of their own those read its weights from memory twice. So
+the table in pair order puts a later token's pair in the block of the first
+that names its expert and leaves its own block empty. The same bits. Balanced
+arms of one process, 512 positions, six rounds, what a step costs without it:
+**+0.65 to +0.81%** at two sequences, **+0.39 to +0.63%** at three, **+0.76 to
++1.00%** at four, and nothing at one, where nothing is shared. The first layout
+of it walked the ids in device memory and was 1.6 to 2.3% slower than none at
+three: the walk is quadratic in the pairs, and wants them in shared memory.
+
+Three more things the instruction count was hiding, a layer of IQ4_XS gate and
+up with a Q4_K down (`bench_moe_mma`, real weights, ms at one, three and four
+tokens):
+
+| | 1 | 3 | 4 |
+| --- | ---: | ---: | ---: |
+| eight weights a thread | 0.052 | 0.115 | 0.145 |
+| IQ4_XS sixteen a thread | 0.049 | 0.106 | 0.132 |
+| the down projection keeps its activations | 0.046 | 0.096 | 0.121 |
+| a block quantizes its own slots | 0.046 | 0.0945 | 0.118 |
+| the table in pair order at one token too | 0.044 | 0.094 | 0.118 |
+
+- **IQ4_XS has no minimum**, so a thread can take two sub-blocks' words in one
+  8-byte load where Q4_K spends the instructions on its header. Sixteen products
+  pass an int in the value, not in the planes: the high plane's sum and the lower
+  two's are each exact, and are combined in fp32.
+- **A down projection's input is 512 wide**, one trip of the loop, and was read
+  again for every group of output rows. A warp keeps it in registers over two
+  groups, in a body compiled for the one trip; with a test at run time for
+  whether to read again, half of that was lost (0.101).
+- **The slots were quantized a block for each half of one**, 1,536 launched at
+  three tokens of which 48 had a row. They are quantized a dispatch block at a
+  time.
 
 ## Rejected on measurement
 
@@ -5401,6 +5505,10 @@ Each row gives the decisive measurement and why it lost.
 | `qwen4exp` decode step replayed as captured graphs: the twelve stretches of a step between the n-gram embedding and each attention layer's indexer and read, whose arguments carry a position, each captured the second time a step sees the same sequences | `bench_qwen4`, 512 positions, three sequences, `LLMCUDA_QWEN4_GRAPHS` alternating over three pairs of processes: **166.6, 166.4, 165.5 tok/s** direct against **165.9, 165.2, 165.4** replayed, the same tokens. The host's part of a step fell from 4.6 ms to 1.7 and the device's wait rose by the same 3 ms: the step is bound by its kernels, and on Turing a graph node costs the launch gap it replaces (WHY, "CUDA graph capture"). What the step was losing was the host's argmax (WHY, "Sampling"). |
 | `qwen4exp` batched step with each sequence's attention read on a stream of its own, forked and joined by events as the `qwen35moe` batch step's is, each with its own gathered-rows scratch | `bench_qwen4`, 512 positions, three sequences, one binary with `LLMCUDA_SERIAL_BATCH_ATTENTION` alternating over three pairs of processes: **150.8, 148.8, 150.1 tok/s** serial against **143.4, 141.0, 141.8** concurrent. The reads are 28 us a sequence, three a layer over ten layers; a fork, two joins and the waits cost more than overlapping them returns. Not measured at a depth where the read is sparse. |
 | `qwen4exp` integer narrow expert kernels with activations at sixteen bits, two `dp4a` a word | Faster and outside the gate. `bench_moe_mma`, Q4_K gate and up with a Q5_K down: **0.110–0.112 ms** a layer at three sequences against 0.120 at 22 bits and 0.186 in fp32. Against the scalar reference (`moe_quant_formats_differential`): max_abs up to **8.2e-5** where the fp32 kernels' is 1.6e-6, and IQ4_XS failed the relative bound on an output near zero (-0.053797 against -0.053801, max_rel 1.16 at a limit of 1). At 24 bits a thread's sum passes an int and each term takes two int-to-float conversions: 0.124. |
+| `qwen4exp` IQ4_XS expert gate and up with the weights laid out in the order a warp reads them, as `muse-glimmer`'s are (WHY), in place of the file's | `bench_moe_mma`, a real layer, at one, three and four tokens: **0.049, 0.105 and 0.133 ms** against 0.049, 0.106 and 0.132 in the file's order with the same sixteen weights a thread. Sixteen weights a thread already make a warp's load close to one run, and the stacks in another order would have been a second copy of them beside the one a wide pass reads. |
+| `qwen4exp` quantizer of the gate and up output fused into the launch that makes it (`kq16_ffn_*`), to save a launch a layer and the fp32 rows between | Same harness: **0.047, 0.108 and 0.137 ms** at eight warps of four rows against 0.049, 0.106 and 0.132 apart; 0.050, 0.119 and 0.151 at sixteen of two; 0.065, 0.135 and 0.180 at four of eight. The scale is a block of 32 outputs', so one block must make all 32: 124 registers where 93 did, and a quarter of the blocks to fill the card with. The launch saved pays for that at one token and not at three. |
+| `qwen4exp` expert gate and up with the whole activation row held in registers across a warp's output rows, as the down projection's is (WHY) | Same harness: no change at one, three or four tokens. A row is 2,048 wide, eight trips, where the down projection's 512 are one; the activations are a few kilobytes a token that every block reads from the cache. |
+| `qwen4exp` bf16 mixer's up projection (`q4s_mix_up_bf16`) with the stream mean at its end made by one lane of each warp, where all 32 make it and one stores it | 81 synthetic matrices in turn, the same bits: **11.87 → 11.75 us** a launch at one position, 17.0 or some 20 from run to run either way at three, **18.0–18.2 → 18.6–19.0** at four. Lanes masked off still sit through the instructions, so the sigmoid and the sums cost what they did, and a load every lane makes of one address is one access. What is left is the branch. |
 | The same kernels for a Q6_K down projection, its offset of 32 taken off once a thread | `bench_moe_mma` under nsys, three sequences: **82 us** a layer against 72 for `kq_down_gemv_q6k`. A thread has eight weights for four loads — index word, bit pairs, the sixteen scales, `d` — where the K-quants with a minimum have sixteen for three. It stays fp32. |
 | The same kernels with a trip's weight words loaded a trip ahead | 0.110 against 0.113 ms a layer at four warps, 0.124 against 0.116 at eight (sixteen-bit form). Nor did the block's shape move it: 0.112–0.123 from two to eight warps of two to eight rows, 0.133 at one warp. |
 | `qwen4exp` narrow expert kernel (`kq_row_dot`, Q4_K and Q5_K) with each trip's index words, fifth bits and sixteen header bytes loaded a trip ahead of their use, as the mixer's batched block loads ahead (WHY) | `bench_moe_mma`, layer 10 (Q4_K gate and up, Q5_K down), three alternating pairs of processes: **0.085–0.086 ms** a layer at one sequence against 0.077, **0.212–0.213** at three against 0.186. Loading only the header ahead of the trip's sums: 0.076–0.077 and 0.185–0.186, no change. The kernel is not waiting on its weight loads; a trip's worth of words held across the loop is registers the nibble arithmetic had. |

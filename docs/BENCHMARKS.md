@@ -4179,7 +4179,7 @@ What it took, in the order found:
 - **Little code.** The first form of the chunks' kernel, unrolled, was 13,456
   instructions and took 640 us for twelve heads. With its loads taken out it was
   still at three quarters of that, and without most of its arithmetic too at two
-  thirds: it waited for its own code. It is loops now, 3,168 instructions. What
+  thirds: it waited for its own code. It is loops now, 3,192 instructions. What
   an idle warp does beside the others counts too: how far a chunk's tokens are
   apart in size, below, was 11 us for twelve heads and 16 for 24 with its loops
   unrolled, and is 2 to 5 as they are.
@@ -4219,10 +4219,13 @@ What it took, in the order found:
   chunk through for a state that is not there. Measured after every chunk it is
   exact, for 12 us of 270; measured only where it would matter, which is nowhere
   in six layers' real inputs, for 16, for the loop then has a branch to wait at.
-  So a chunk's steps have to be near enough to each other by themselves. The
-  bound can only have one walked that need not be. In six layers' real inputs
-  none is, at a limit of 512 neither, and in the ten prompts of text below 15 of
-  9.8 million were: where a chunk's first token gives the state next to nothing.
+  So a chunk's steps have to be near enough to each other by themselves. What a
+  step is counted as giving the state is its value times its rate and its key's
+  square: along a key of zeros one to 2^27 gives nothing, and had vouched for a
+  chunk in which another step was lost. The bound can only have one walked that
+  need not be. In six layers' real inputs none is, at a limit of 512 neither,
+  and in the ten prompts of text below 15 of 9.8 million were: where a chunk's
+  first token gives the state next to nothing.
 - **A rate's power of two stays out of the triangle.** A rate of 2.8e-8 is
   nothing in binary16, and one of 1e-6 is a few per cent off, the same way in
   every chunk. Real text has them: in the ten prompts one chunk of a head in 750

@@ -318,9 +318,9 @@ impl MuseDflash2 {
             .unwrap_or(0);
         let positions = 2 * MAX_RUNS + 2 * block;
         let device = Cuda::stream_device(stream);
-        // SAFETY: any bits are a float, and none is read before a copy has
-        // filled it.
-        let pinned = |len: usize| unsafe { Cuda::alloc_host::<f32>(device, len) }.map_err(err);
+        // Zeros, for a block shorter than the longest fills the first rows
+        // alone of what is read as one slice.
+        let pinned = |len: usize| Cuda::alloc_host_zeros::<f32>(device, len).map_err(err);
         Ok(Self {
             file: Arc::clone(file),
             attn: AttentionKernels::new(ctx, heads, kv_heads, dim).map_err(err)?,
@@ -371,8 +371,7 @@ impl MuseDflash2 {
             .map_err(err)?,
             positions: Cuda::alloc_zeros::<i32>(stream, positions).map_err(err)?,
             host_positions: vec![0; positions],
-            // SAFETY: as `pinned`'s, of integers.
-            host_ids: unsafe { Cuda::alloc_host(device, (block - 1) * top_k) }.map_err(err)?,
+            host_ids: Cuda::alloc_host_zeros(device, (block - 1) * top_k).map_err(err)?,
             host_values: pinned((block - 1) * top_k)?,
             host_gate: pinned((block - 1) * rank)?,
             host_candidates: Vec::with_capacity((block - 1) * top_k),

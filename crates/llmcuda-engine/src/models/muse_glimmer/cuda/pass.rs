@@ -11,7 +11,7 @@ use llmcuda_cuda::kernels::muse::{
 };
 use llmcuda_model::MuseConfig;
 
-use super::super::{MuseError, Res, err};
+use super::super::{MuseError, Res, err, same_vocab};
 use super::model::MuseModel;
 use super::state::MuseState;
 use super::weights::Product;
@@ -248,10 +248,12 @@ impl MusePass {
         self.vocab
     }
 
-    /// What a pass begins with: the logits of the one before are no longer
-    /// any pass's.
-    pub(super) fn begin(&mut self) {
+    /// What a pass of `model` begins with: the logits of the one before are no
+    /// longer any pass's. Refused for a model of another vocabulary than this
+    /// was made for.
+    pub(super) fn begin(&mut self, model: &MuseModel) -> Res<()> {
         self.live = 0;
+        same_vocab(self.vocab, model.vocab)
     }
 
     /// Fill the cache table for `states` (segment `i` is `states[i]`). The
@@ -315,13 +317,15 @@ impl MusePass {
     }
 
     /// The likeliest token of each of the first `rows` rows of logits, of
-    /// which the last pass must have left as many.
+    /// which the last pass must have left as many, for a `model` of its
+    /// vocabulary.
     pub fn greedy(
         &mut self,
         stream: &Arc<CudaStream>,
         model: &MuseModel,
         rows: usize,
     ) -> Res<&[i32]> {
+        same_vocab(self.vocab, model.vocab)?;
         if rows > self.live {
             return Err(err(format!(
                 "{rows} rows to choose tokens from, and the last pass left {}",

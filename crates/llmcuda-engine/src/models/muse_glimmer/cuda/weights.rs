@@ -58,6 +58,16 @@ pub(crate) struct Matrix {
 }
 
 impl Matrix {
+    /// Q4_K blocks of zeros, for a test.
+    #[cfg(test)]
+    pub(super) fn zeros_q4k(stream: &Arc<CudaStream>, bytes: usize) -> Self {
+        Self {
+            bytes: Cuda::alloc_zeros(stream, bytes).unwrap(),
+            iq4: false,
+            kept: None,
+        }
+    }
+
     /// The matrix as the decode and verify products take it.
     pub(crate) fn weight(&self) -> MuseWeight<'_> {
         if self.iq4 {

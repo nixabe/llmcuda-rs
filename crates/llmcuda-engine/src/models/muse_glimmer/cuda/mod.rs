@@ -43,6 +43,8 @@ pub(crate) mod images;
 mod kept;
 mod model;
 mod pass;
+#[cfg(test)]
+mod pass_tests;
 mod prefill;
 #[path = "../save.rs"]
 mod save;

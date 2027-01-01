@@ -40,7 +40,7 @@ impl MusePass {
         logits: bool,
         tap: Option<Tap<'_>>,
     ) -> Res<()> {
-        self.begin();
+        self.begin(model)?;
         let n = tokens.len();
         if n == 0 {
             return Ok(());

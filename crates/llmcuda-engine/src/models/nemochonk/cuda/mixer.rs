@@ -40,8 +40,8 @@ struct RecurrentParts {
     gate: Part<f32>,
     alpha: Part<f32>,
     beta: Part<f32>,
-    /// The convolved inputs.
-    mixed: Part<f32>,
+    /// What a wide pass's chain of chunks reads.
+    chunks: Part<f32>,
 }
 
 /// Where an attention works.
@@ -88,8 +88,9 @@ pub(super) struct MixerPlan {
 impl MixerPlan {
     /// For passes of up to `width` rows over sequences of up to `capacity`
     /// positions.
-    pub(super) fn new(to: &mut Layout, dims: &Dims, width: usize, capacity: usize) -> Self {
+    pub(super) fn new(to: &mut Layout, dims: &Dims, width: usize, capacity: usize) -> Res<Self> {
         let (h, n, budget) = (dims.heads, dims.hidden, dims.budget);
+        let chunks = NemoKernels::delta_workspace(width, h)?;
         // No list is read, and no score made, while every position is.
         let sparse = capacity > budget;
         let read = to.part(width * OUT_WIDTH);
@@ -101,7 +102,7 @@ impl MixerPlan {
             gate: to.part(width * h * DELTA_VALUE),
             alpha: to.part(width * h),
             beta: to.part(width * h * DELTA_STEPS),
-            mixed: to.part(NemoKernels::delta_workspace(width, h)),
+            chunks: to.part(chunks),
         });
         let (attention, index_in) = to.over(|to| {
             let parts = AttentionParts {
@@ -119,7 +120,7 @@ impl MixerPlan {
             (parts, InputPlan::new(to, width, width, n))
         });
         let pick = if sparse { width.min(PICK_ROWS) } else { 0 };
-        Self {
+        Ok(Self {
             read,
             out,
             recurrent,
@@ -127,7 +128,7 @@ impl MixerPlan {
             index_in,
             selected: if sparse { width * budget } else { 1 },
             pick: NemoKernels::pick_workspace(pick).max(1),
-        }
+        })
     }
 
     /// Bytes allocated beside the layout's.
@@ -218,12 +219,19 @@ impl MixerPass {
                 .ok_or_else(|| err("a wide pass of several sequences"))?
                 .of;
             let DeltaCarried { hist, state } = carried;
-            let (mut mixed, mut read) = (p.get(&to.mixed), p.get(&self.read));
-            k.delta_records(
-                stream, projected, rates, weights, hist, &mut mixed, rows, heads,
+            let (mut chunks, mut read) = (p.get(&to.chunks), p.get(&self.read));
+            k.delta_chunks(
+                stream,
+                projected,
+                rates,
+                weights,
+                hist,
+                &mut chunks,
+                rows,
+                heads,
             )?;
             meanwhile(p)?;
-            k.delta_scan(stream, &mixed, state, &mut read, rows, heads)?;
+            k.delta_chain(stream, &chunks, state, &mut read, rows, heads)?;
             if u.is_none() {
                 return Ok(());
             }

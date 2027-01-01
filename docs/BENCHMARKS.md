@@ -1678,7 +1678,10 @@ questions to each text; at 30,000 tokens that is 1 to 3% of a pass. The prefill
 is of a build later still
 ([below](#nemochonk-two-cards-on-one-token-for-what-a-launch-does-not-cost)),
 two texts a length up to 30,000 tokens and one from there on, all of them up to
-six tokens apart from what the tables say. One conversation, tok/s:
+six tokens apart from what the tables say. It is from before a prompt's
+recurrence went in chunks, with which the same two cards read 7% faster without
+a server ([below](#nemochonk-a-prompts-recurrence-is-a-chain-of-chunks)); through
+one it has not been measured. One conversation, tok/s:
 
 | Prompt | Prefill | drafting | Decode | drafting | llama.cpp: prefill | decode |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -1994,7 +1997,9 @@ plain one, token for token.
 
 ### What a longer prompt costs
 
-A pass of 2,048 rows and a decode step on real text, binary16, `82ce288`,
+A pass of 2,048 rows and a decode step on real text, binary16, `82ce288`, from
+before [chunks](#nemochonk-a-prompts-recurrence-is-a-chain-of-chunks) took the
+scan's part of the recurrent layers,
 device time by kernel (events around every launch, which add to a step what its launches would have
 overlapped: without them a step at 32,768 is 9.6 ms):
 
@@ -4184,32 +4189,159 @@ prompts do not show it, for the host is ahead of the cards there; one pass of
 
 ## `nemochonk`: a recurrent layer of 24 heads is short of warps, not of lanes
 
-The scan walks a pass's rows one after another with the state in registers,
-so 24 heads of 64 columns are a few hundred warps whatever the pass, one or
-two to a scheduler, and whatever a warp waits for is time. The layer's
-convolution, scan and history, 2,048 rows, made-up inputs, one RTX 8000: 4.70
-→ 1.75 ms, in this order:
+A narrow pass walks its rows one after another with the state in registers
+(`nemo_turn`), so 24 heads of 64 columns are 192 warps, fewer than the card has
+schedulers, and whatever a warp waits for is time. Wide passes were walked so
+too, before [their chunks](#nemochonk-a-prompts-recurrence-is-a-chain-of-chunks),
+and what made that 4.70 → 1.75 ms for 2,048 rows is what the narrow walk has
+left of it:
 
-- **a token's record is asked for while the one before it is worked**, and
-  the convolution walks sixteen rows a block with the last three in
-  registers: 4.70 → 2.45, the same bits;
 - **one sum a token.** A token has three keys, each corrected against the
   state its predecessors left, and then a query: four sums over the lanes,
   each waiting for the last. But what a key sees of the correction before it
   is that correction times the product of the two keys. With those products
-  taken once a row (`nemo_conv`) all four sums are of the state as the token
-  finds it, and go together. Alone this was worth little, 2.5 → 2.35,
-  because of the next point;
-- **a warp reads a key once.** Its four columns had eight lanes each, so
-  every key was read four times, and those reads were 0.7 to 0.9 ms of the
-  scan's 1.6 to 2.0 (loads taken out). Now a lane has the same rows of every
-  column, and a column's sums are folded into a team of lanes (as
-  `gdn_scan_prefill_fold`). Then eight columns a warp are better than four:
-  one warp a scheduler with twice the work, and nobody shares: 2.35 → 1.75.
+  taken once a row all four sums are of the state as the token finds it, and go
+  together;
+- **a warp reads a key once.** Its four columns had eight lanes each, so every
+  key was read four times. Now a lane has the same rows of every column, and a
+  column's sums are folded into a team of lanes (as `gdn_scan_prefill_fold`).
+  Then eight columns a warp are better than four: one warp a scheduler with
+  twice the work, and nobody shares.
 
-One row takes the same path in one launch and not four (`nemo_turn`): 14.1 →
-7.8 us a layer, the same bits. With the router below, a step at 32,768 tokens
-went from 99.6 to 103.6 tok/s.
+A row is one launch and not four: 14.1 → 7.8 us a layer, the same bits. With
+the router below, a step at 32,768 tokens went from 99.6 to 103.6 tok/s.
+
+## `nemochonk`: a prompt's recurrence is a chain of chunks
+
+A walk takes as long for half of the heads as for all, 1.2 ms a layer for 2,048
+rows, on a card that is nearly idle meanwhile. Beside the experts it stretched
+to 2.9 ms and cost them some 0.6, and the twelve recurrent layers without
+experts had nothing to put beside it: some 27 of a pass's 277 ms, split by
+tensor.
+
+What a row does to the state is linear in it, and so is what sixteen rows do.
+All but the state's own part of that is known before the state is: the products
+of the rows' keys with each other, what each step's correction does to the ones
+after it, the decays. `nemo_chunk` makes these, all of a pass's chunks at once
+on the whole card. What is left to go one after another (`nemo_chain`) is four
+products a chunk, on the tensor cores. The query's read is no case of its own:
+it is a fourth step at the rate 1 toward 0, which the state is never given.
+
+The derivation is that of the chunked Gated DeltaNet
+([which was not worth it there](#prefill-no-gdn-chunking-and-wider-passes), on
+fp32 cores and with 32 heads of 128 columns). One layer's real inputs, 2,048
+rows, one RTX 8000, a program of its own, us:
+
+| | convolution and scan | chunks and chain | |
+| --- | ---: | ---: | ---: |
+| 12 heads, a card's of a tensor split | 293 + 1,010 | **240 + 266** | 2.6× |
+| 24 heads | 580 + 1,086 | **444 + 270** | 2.3× |
+
+What it took, in the order found:
+
+- **No warp tells another anything.** A warp has sixteen columns of the state
+  whole. A tensor-core product leaves its sums in the lanes where the next one
+  wants its first operand, so the chain needs no sum over lanes and no shared
+  memory but for what comes from outside.
+- **Little code.** The first form of the chunks' kernel, unrolled, was 13,456
+  instructions and took 640 us for twelve heads. With its loads taken out it was
+  still at three quarters of that, and without most of its arithmetic too at two
+  thirds: it waited for its own code. It is loops now, 3,192 instructions. What
+  an idle warp does beside the others counts too: how far a chunk's tokens are
+  apart in size, below, was 11 us for twelve heads and 16 for 24 with its loops
+  unrolled, and is 2 to 5 as they are.
+- **Fewer bytes, not fewer products.** The chunks' kernel could make all that
+  the chain adds, 44 KB a head and chunk; the keys, the values and the solved
+  triangles are 27, for a sixth more products in the chain. The kernel is bound
+  by memory, and is faster now than the convolution alone was, which wrote
+  45 KB in fp32.
+- **Two halves.** A chunk's 48 steps are a triangular system. Solved as two of
+  24 with a product between them it is a third of the work, on the two warps
+  that have it.
+- **Decays are multiplied, never divided or subtracted.** Tokens with a log
+  decay of -50,000 are in real text.
+- **Everything times powers of two.** Values and a state that binary16 holds can
+  be too far apart for it: 40,000 where the state has -40,000 is a correction of
+  40,000 at the rate one half, by way of a difference of 80,000, which was
+  infinite and then no number, in its neighbours too. The rule is linear, so what
+  is multiplied may be times a power of two, a chunk three: of the state as it is
+  read, of the differences, and of the state as it is left. They come from bounds
+  that are kept from chunk to chunk: a step adds no more to the square of a
+  column's norm than the square of its value times its rate, so sixteen tokens
+  add at most seven times the largest value times the root of its rate. Times the
+  rate itself is no bound: many small steps along one key pass it, and then
+  binary16. That a chunk has its own is what a state that is forgotten asks for.
+  One for the whole pass was 20 us less, and a state of ten million left nothing
+  of the values behind it.
+- **What no power of two mends is walked.** A chunk's tokens share the product
+  that solves it, and what is rounded of a large one may be more than all there
+  is of a small one: on either side of a great decay, before a value far larger
+  than the state, or beside one that next to nothing is taken of. So what the
+  chunk works with is held against what the state can be at each of its tokens.
+  Where it is over 1,024 times that, the chunk goes a token at a time in fp32:
+  17 us and not 2. To ask for its end alone is not enough. What was read of a
+  state of 0.37 was 2.6% off when a step to 1e10 came later in the chunk.
+- **The bound of a state is no reason to take a chunk at once.** It grows by
+  more than the state does, 227 for a step that leaves 1, and then lets the next
+  chunk through for a state that is not there. Measured after every chunk it is
+  exact, for 12 us of 270; measured only where it would matter, which is nowhere
+  in six layers' real inputs, for 16, for the loop then has a branch to wait at.
+  So a chunk's steps have to be near enough to each other by themselves. What a
+  step is counted as giving the state is its value times its rate and its key's
+  square: along a key of zeros one to 2^27 gives nothing, and had vouched for a
+  chunk in which another step was lost. The bound can only have one walked that
+  need not be. In six layers' real inputs none is, at a limit of 512 neither,
+  and in the ten prompts of text below 15 of 9.8 million were: where a chunk's
+  first token gives the state next to nothing.
+- **A rate's power of two stays out of the triangle.** A rate of 2.8e-8 is
+  nothing in binary16, and one of 1e-6 is a few per cent off, the same way in
+  every chunk. Real text has them: in the ten prompts one chunk of a head in 750
+  has a rate under 2^-14, nearly all of them in layer 1, where one head has one
+  in every chunk. To walk those takes that layer's chain from 264 us to 2,146.
+  The rate is a factor of a whole column of the triangle, so its power of two
+  goes to what the column is multiplied by instead, which the chain has in fp32:
+  3 us.
+- **A state that grows is not the model's.** What is rounded of a key or a value
+  grows with it, and is all that is left when a step takes the state back. The
+  loader refuses a file with a factor of a decay above zero; the kernels walk
+  such a chunk, which keeps it finite and no more.
+- **One loop for the warps that bring and those that work.** They meet at one
+  barrier, which all reach. A load that is made only if a lane has something to
+  load keeps its registers for as long as the loop runs, for all warps: 44 of
+  them, and 23 us, until those lanes loaded what they did not need.
+
+The operands are rounded to binary16 once each and the state is added to in
+fp32. Against the reference in fp64, six layers' real inputs, the output is
+within 7e-4 of its largest value and the state within 4e-4, one less the cosine
+at most 8e-8 and 6e-8. That is the size of what the next product does to the
+output, which reads it in binary16. It was not seen to add up: on the random
+inputs of `nemochonk_rows_differential` a pass of 4,000 rows is as near as one
+of 150. The worst inputs found are of one key at every step, where a chunk's
+corrections mostly undo each other. There the state was as far off as 4.4e-3 and
+3.6e-6, after 16 rows as after 4,000, and the output no further than elsewhere.
+In the whole model, 256 tokens of real text behind each of ten prompts of 8,192
+or 32,768, `MXFP4_MOE`, against the scan:
+
+| | Divergence, mean, nats | Loss of the next token | Likeliest token the same |
+| --- | ---: | ---: | ---: |
+| the scan | | 1.6120 | |
+| the scan, prompts in passes of 1,024 and not 2,048 | 8.2e-4 | 1.6121 | 98.5% |
+| chunks | 1.0e-3 | 1.6117 | 98.4% |
+
+`bench_nemo_mtp`, `MXFP4_MOE` with `q8_0` caches and the MTP block loaded, three
+loads of each in turns, two readings a load and one of the longest, tok/s; the
+gain is that of the medians:
+
+| Prompt | Split by | before | after | |
+| ---: | --- | ---: | ---: | ---: |
+| 16,380 | tensor | 7,219–7,288 | **7,667–7,799** | +6.2% |
+| 16,380 | layer | 7,347–7,409 | **7,726–7,830** | +5.3% |
+| 32,764 | tensor | 7,241–7,332 | **7,693–7,802** | +6.6% |
+| 32,764 | layer | 7,811–7,904 | **8,262–8,362** | +5.8% |
+| 262,140 | tensor | 6,912–6,938 | **7,345–7,372** | +6.2% |
+| 262,140 | layer | 7,813–7,832 | **8,251–8,272** | +5.6% |
+
+A pass of one to six rows, which has none of it, takes what it did.
 
 ## `nemochonk`: a router picks once
 
@@ -4450,14 +4582,13 @@ builds in turns, tok/s):
 Three more are not the split's either, and two of them help on one card and in
 a layer split as well:
 
-- **The scan had the card to itself, and needs little of it.** It walks a pass's
-  tokens one after another, 1.2 ms a layer for all of the heads and for half of
-  them. The experts need nothing it makes, so in a wide pass they are launched
-  right behind it, on the second stream. In front of it they were over before
-  the scan began. Its blocks have four warps, so that fewer processors have
-  one: a block of the scan leaves room for one of the experts' beside it where
-  there would be two, and the scan takes twice as long there. Of the 1.2 ms
-  some 0.4 to 0.6 are gained.
+- **The recurrence had the card to itself, and needs little of it.** The state
+  goes from one chunk of a pass to the next
+  ([above](#nemochonk-a-prompts-recurrence-is-a-chain-of-chunks)), a head on a
+  processor of its own. The experts need nothing it makes, so in a wide pass
+  they are launched beside it, on the second stream. Behind it, a pass of a
+  tensor split takes 259.5, 264.7 and 264.7 ms, and beside it 257.6, 260.2 and
+  258.2.
 - **The MTP block read a prompt to its end, for nothing.** It is one layer. What
   the rows after a row read of it is its keys and values, and its output only
   of the row that is drafted from. So it takes a prompt as far as its caches,
@@ -4531,7 +4662,8 @@ old, new, new, old, tok/s:
 A pass of one to six rows takes what it did, 7.20–7.22 ms for 7.24–7.27 with one
 and 12.02–12.05 for 12.07–12.13 with six, 65,532 tokens in.
 
-The rest is the split's: half of the heads take the scan as long as all.
+The rest is the split's: half of the heads take the recurrence's chain as long
+as all.
 
 ## `moe_low`: a low-bit expert is its unpacking, so unpack into the operand
 
@@ -5197,16 +5329,22 @@ Each row gives the decisive measurement and why it lost.
 | Image encoders' products with an algorithm chosen from all the library offers for the shape, not the one it puts first | Each shape of the three encoders alone, one card: the first is within 3% of the best, but for `nemochonk`'s two products back to its width, where the best would save 4.5 ms of an encode's 240. Not worth timing them at every start. |
 | `nemochonk` image tower warmed up at the start of the server, with a blank picture | The first picture of 640×480 after a start: **145 ms** to encode without, 152 with, one run each, for 388 ms more of start. With the matrix library dropped from memory, on a slow disk, the first picture had its first token after 401 ms and the next of its size after 260: loading the server has read what the tower needs of it. |
 | A step limit under 300 ms for `hy_v4_flash` and `nemochonk`, so that a session beside a long prompt writes more evenly ([the decode share](SCHEDULER.md#the-decode-share) at 50 in all of these) | A prompt of some 30,000 tokens beside one writer, three rounds in turns, at 300, 200, 150 and 100 ms: `hy_v4_flash` writes 45.6, 45.1, 45.1 and 44.6 tok/s and reads **1,040**, 837, 835 and 836; `nemochonk` 56.4, 55.3, 56.0 and 56.3, and reads **1,310**, 925, 896 and 899. The pauses do get shorter, 167 and 151 ms at the least. But a piece of prompt costs some 75 to 90 ms however short it is, for a wide pass reads nearly every expert once, so a piece of 256 tokens, which is the least there is, takes twice the time a token of one of 2,048 does. |
-| `nemochonk` scan (WHY) with the records touched 2, 4, 8 or 16 tokens ahead, a word a cache sector, so that they are in L1 when they are wanted | 2,048 rows, made-up inputs, one RTX 8000: **2.53 ms** a layer without, 2.60 / 2.25–2.57 / 2.57–2.59 / 2.40–2.57 with. One token ahead already hid the wait; what was left was how much the loads moved. |
+| `nemochonk` scan, which wide passes had before their chain of chunks (WHY), with the records touched 2, 4, 8 or 16 tokens ahead, a word a cache sector, so that they are in L1 when they are wanted | 2,048 rows, made-up inputs, one RTX 8000: **2.53 ms** a layer without, 2.60 / 2.25–2.57 / 2.57–2.59 / 2.40–2.57 with. One token ahead already hid the wait; what was left was how much the loads moved. |
 | `nemochonk` indexer keys laid eight positions together, so that a warp's load is 512 bytes in a row (what `hy_pool_at` does) | One layer's picks at 262,144 positions, a real text's keys, three runs: **9.70–9.76 ms** as they are, 9.5–10.2 laid together, the same picks. With every key in L1 the walk is no faster either (6.8–7.8 of 8.1–8.6 ms): a load of sixteen lines is as good as one of four. |
-| `nemochonk` scan with 2, 4 or 16 columns a warp in place of 8, and 2 warps a block | Medians of three runs: 8 columns **1.73–1.98 ms** a layer; 2 columns 2.32–2.72; 4 columns 1.89–2.14; 16 columns 3.31–3.46, whose state spills; 8 columns with two warps a block 2.21, and with four, which it has now for the room they leave (WHY), 1.72–1.81. All give the same bits. |
+| The same scan with 2, 4 or 16 columns a warp in place of 8, and 2 warps a block | Medians of three runs: 8 columns **1.73–1.98 ms** a layer; 2 columns 2.32–2.72; 4 columns 1.89–2.14; 16 columns 3.31–3.46, whose state spills; 8 columns with two warps a block 2.21, and with four, for the room they leave, 1.72–1.81. All give the same bits. |
 | `nemochonk` indexer walk at depth with three or four row sets a warp in place of two | The walk alone, one layer at 262,144 positions, one run each: **8.05 ms** with two, 8.01 and 8.10 with three, 7.65 with four, whose picks as a whole took longer (10.2–10.7 against 9.6–9.9). |
 | `nemochonk` drafts verified from a fixed confidence on, 0.6 and at most two, in place of the rule | Three alternating rounds of 200 tokens, six greedy texts: **1.137** of plain decoding against the rule's 1.155 at three and 1.148 at two; behind on five of the six and level on maths | a fixed bound verifies rows that the text's rate does not pay for, and drafts one token more than it uses |
 | `nemochonk` tensor split (WHY), a card's part of a sum left for the other by the product that makes it, not by the step that reads its own | Ms a pass of one to four rows: **6.85**, and **+0.13 to +0.37** at two to four, against 6.88 and the rest. The step waits for the last block of the product either way, and the product's blocks, which are few and long, now wait for the link too. |
 | `nemochonk` split by tensor or by layer, prompts in passes of 3,072 or 4,096 rows in place of 2,048 | One run each, a prompt of 32,768 with drafts: by tensor **5,895** tok/s at 2,048, 5,610 at 3,072 and 5,589 at 4,096; by layer **6,662** and, at 4,096, 5,815. |
 | `nemochonk` split by layer while it reads a prompt and by tensor while it writes | **An estimate, not built**: every layer would have to be whole on one card and halved on both. That is some 13 GiB more a card, or some 1 GiB if the experts stay halved and are summed over the link in the pipeline too, which then reads slower. To gain is at most what the layer split reads faster now, 16 to 21% from 30,000 tokens on, and only while nobody writes. |
 | `nemochonk` narrow passes with the experts' router launched before the mixer's products, which it otherwise waits behind for some 40 us (WHY) | Ms a pass of one to four rows, medians of three, tensor split: **5.84, 7.73, 9.31, 11.08** as it is; the router first and on the mixer's stream 6.06, 7.79, 9.45, 11.50; the experts on the first stream and the mixer on the second 5.94, 7.70, 9.17, 11.16. By layer both lose more (6.79 → 7.24 and 7.02 at one row, 12.5 → 14.2 and 13.6 at three). What the router gains the mixer waits. |
-| `nemochonk` scan of half the heads with four columns a warp and twice the warps, so that more of the card works on it (WHY) | Prompts of 32,768, one run each: 5,862–5,875 tok/s against 5,874–**5,915** with eight. The experts beside it lose the room that it takes. |
+| The same scan of half the heads with four columns a warp and twice the warps, so that more of the card works on it | Prompts of 32,768, one run each: 5,862–5,875 tok/s against 5,874–**5,915** with eight. The experts beside it lose the room that it takes. |
+| `nemochonk` chunks (WHY) that make all the chain adds, the 48 steps of one solved whole | One layer, 12 heads, 2,048 rows, us: 505 and 262 for the chain, against **226 and 241**. By its phases a quarter of a block's time was the inverse, on two of its eight warps, and it writes 44 KB a chunk and not 27. |
+| `nemochonk` chain (WHY) with the state read in two planes of binary16 in place of one | **In numpy, not built**, six layers' real inputs: the output 2.5e-4 to 1.1e-3 from the reference's and not 3.8e-4 to 9.7e-4, one less the cosine down by 8 to 43%. What is left is the rounding of the corrections, and the output is rounded behind it as much. |
+| `nemochonk` chain (WHY) with one power of two for a whole pass, from its largest value and the state it begins with | One layer, 12 heads, 2,048 rows, us of the chain: 247 against **268**. It holds no state that is forgotten: from 1e7, and values of 1 behind a decay to nothing, a step of 0.37 came out as 0, for the values' own share of that power is no longer a binary16. |
+| `nemochonk` chunks (WHY) that take the largest value of each of four tokens over sixteen lanes in sixteen shuffles, and not in four of the exponents, four to a word | The same, us of the chunks: 251 against **236**; without any 230. |
+| `nemochonk` chain (WHY) that asks for the next chunk's values behind the products that add to the state, where both of its ways meet, and not before them | The same, us of the chain: 300 against **268**. |
+| `nemochonk` chunks (WHY) with the table of decays 17, 18, 20 or 24 words a row and not 16, so that a column is not all in two banks | The same, us of the chunks: 231 to 233 for each and **231 to 232** as it is; with 24 heads 430 to 431 for all. |
 | `nemochonk` single narrow products of two to four rows with four matrix rows a warp, as the stacks have (WHY) | Ms a pass, tensor split: 8.34, 9.95 and 11.90 → **8.24, 9.97 and 11.87**: noise. They are done in one length of tile all the same, for one kernel in place of two. |
 | `nemochonk` stacks of narrow products (WHY) with kernels of their own for a file whose matrices are all Q8_0 (`MXFP4_MOE`), without the other formats, so that a thread has 64 to 80 registers in place of 128 to 168 and a processor twice the blocks at once | `MXFP4_MOE`, ms a pass of one to four rows, tensor split, two loads of each in the order old, new, new, old and three rounds a load, medians: **7.05, 8.13, 9.13, 10.29** as it is, 7.13, 8.25, 9.27, 10.76 with them; the same bits. nsys, a recurrent layer's projections 58.6 → 63.6 us at one row and 63.5 → 79.4 at four, the head 662 → 674 and 678 → 734. The head was at 94 to 96% of the bus already. More blocks at once put no more on it, and most likely crowd each other's activations out of L1, as `h4_gemv`'s do. Kernels that take more registers for fewer blocks are what gains (WHY). |
 | `nemochonk` kernels for Q8_0 alone (WHY) with two and with three rows too | The launches by themselves gain: a recurrent layer's projections 56.8 → 55.0 us at two rows, a dense block's up projection 43.1 → 38.2 at three. The pass does not, two loads of each, medians of six: **8.12 and 9.12 ms** without, 8.14 and 9.15 with them. Of three rows the stack of many matrices is slower even alone, 55.7 → 57.0. |

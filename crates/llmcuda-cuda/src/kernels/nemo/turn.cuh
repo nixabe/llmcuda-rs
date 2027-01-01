@@ -1,8 +1,7 @@
-// The recurrent layer of a narrow pass in one launch: what `nemo_conv`,
-// `nemo_carry`, `nemo_scan` and `nemo_gated_norm` do (`delta.cuh`), of which
-// each is over for a row or a few before the next has begun. Same pieces,
-// same order of every sum: the state, the history and the output are their
-// bits.
+// The recurrent layer of a narrow pass in one launch: the convolution, the
+// rule, the norm and the history, of which each would be over for a row or a
+// few before the next had begun. All of it in fp32, where a wide pass rounds
+// what it multiplies to binary16 (`chain.cuh`).
 //
 // A pass's rows are one sequence's, or those of several, one's after the
 // other's: a block has a head of one sequence, and walks down its rows alone.
@@ -108,7 +107,7 @@ extern "C" __global__ void __launch_bounds__(256) nemo_turn(
                 h[row] = x1;
                 h[2 * row] = x2;
             }
-            after += 3 * heads * ND_REC + ((long long)head * ND_V + first) * ND_K;
+            after += 3LL * heads * ND_REC + ((long long)head * ND_V + first) * ND_K;
 #pragma unroll
             for (int c = 0; c < ND_COLS; ++c)
                 ((float4*)after)[(c ^ team) * (ND_K / 4) + lane] = s[c];

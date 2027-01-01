@@ -88,6 +88,21 @@ fn is_bf16(bytes: &[u8]) -> bool {
     words.all(|word| word[..2] == [0, 0])
 }
 
+/// That no head's state grows from one token to the next: the log of its decay
+/// is a positive number times its factor of `name`, and every factor is finite
+/// and not above zero. `NemoKernels::delta` is only as exact as it says for
+/// such a state, and a file may have no bound of its own (`ssm.decay_min`).
+fn check_decays(name: &str, factors: &[f32]) -> Res<()> {
+    let falls = |a: f32| a.is_finite() && a <= 0.0;
+    match factors.iter().position(|&a| !falls(a)) {
+        None => Ok(()),
+        Some(head) => Err(err(format!(
+            "{name} is {} for head {head}: a recurrent state that grows is not supported",
+            factors[head]
+        ))),
+    }
+}
+
 fn upper_halves(bytes: &[u8]) -> Vec<u8> {
     let words = bytes.as_chunks::<4>().0.iter();
     words.flat_map(|word| [word[2], word[3]]).collect()
@@ -459,6 +474,8 @@ impl<'a, P: Place> Loader<'a, P> {
             channels.extend(behind(&k, h * DELTA_KEY));
             channels.extend(behind(&v, h * DELTA_KEY + keys));
             let (width, all) = (h * DELTA_VALUE, h * DELTA_RECORD);
+            let factors = name("ssm_a");
+            check_decays(&factors, &fp32(self.fp32_bytes(&factors, h)?))?;
             Mixer::Recurrent(Box::new(Recurrent {
                 q: self.part(&name("attn_q"), (h * DELTA_KEY, n), &q, 0..n)?,
                 k: self.part(&name("attn_k"), (keys, n), &k, 0..n)?,
@@ -474,7 +491,7 @@ impl<'a, P: Place> Loader<'a, P> {
                 beta: self.part(&name("ssm_beta"), (h * DELTA_STEPS, n), &steps, 0..n)?,
                 conv: self.floats_of(&name("ssm_conv1d"), all, 4, &channels)?,
                 dt: self.floats_of(&format!("blk.{l}.ssm_dt.bias"), h, 1, &heads)?,
-                a: self.floats_of(&name("ssm_a"), h, 1, &heads)?,
+                a: self.floats_of(&factors, h, 1, &heads)?,
                 norm: self.floats_of(&name("ssm_norm"), width, 1, &gate)?,
             }))
         };
@@ -538,5 +555,27 @@ impl<'a, P: Place> Loader<'a, P> {
             write: write(self, "attn")?,
             ffn,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_factor_that_would_make_a_state_grow_is_refused() {
+        let check = |factors: &[f32]| check_decays("blk.0.ssm_a", factors);
+        assert!(check(&[-2549.7, -7.4e-6, -1e-45, -0.0, 0.0, f32::MIN]).is_ok());
+        assert!(check(&[]).is_ok());
+        let grows = [1e-45, 7.4e-6, 1.0, f32::MAX];
+        let none = [f32::INFINITY, f32::NEG_INFINITY, f32::NAN];
+        for a in grows.into_iter().chain(none) {
+            for head in 0..3 {
+                let mut factors = [-1.0; 3];
+                factors[head] = a;
+                let refused = check(&factors).unwrap_err().to_string();
+                assert!(refused.contains(&format!("blk.0.ssm_a is {a} for head {head}")));
+            }
+        }
     }
 }

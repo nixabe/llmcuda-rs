@@ -57,6 +57,20 @@ fn error(got: &[f32], want: &[f32]) -> f32 {
     worst / top
 }
 
+/// One less the cosine between them: nothing has turned from nothing, and
+/// anything has from it.
+fn turned(got: &[f32], want: &[f32]) -> f64 {
+    let dot = |a: &[f32], b: &[f32]| -> f64 {
+        let products = a.iter().zip(b).map(|(&a, &b)| f64::from(a) * f64::from(b));
+        products.sum()
+    };
+    let (g, w) = (dot(got, got).sqrt(), dot(want, want).sqrt());
+    if g == 0.0 || w == 0.0 {
+        return if g == w { 0.0 } else { 1.0 };
+    }
+    1.0 - dot(got, want) / (g * w)
+}
+
 fn check(name: &str, got: &[f32], want: &[f32], bound: f32) {
     let e = error(got, want);
     println!("{name}: {e:.2e}");
@@ -438,6 +452,15 @@ impl Recurrent {
         (out, next)
     }
 
+    /// What the gated norm makes of the rule's output.
+    fn normed(&self, rule: &[f32]) -> Vec<f32> {
+        let gated = rule.iter().zip(&self.gate).map(|(x, g)| x * silu(*g));
+        let gated: Vec<f32> = gated.collect();
+        let norm = self.norm.chunks(DELTA_VALUE).cycle();
+        let heads = gated.chunks(DELTA_VALUE).zip(norm);
+        heads.flat_map(|(x, w)| rms_norm(x, w, 1e-5)).collect()
+    }
+
     /// The same on the device, `passes` rows at a time, in the launches of a
     /// wide pass or the one of a narrow pass.
     fn device(
@@ -519,7 +542,7 @@ impl Recurrent {
                 k.delta_narrow(stream, x, rates, w, g, runs, kept, o, to, h)
                     .unwrap();
             } else {
-                let mixed = NemoKernels::delta_workspace(rows, h);
+                let mixed = NemoKernels::delta_workspace(rows, h).unwrap();
                 let mut mixed = Cuda::alloc_zeros::<f32>(stream, mixed).unwrap();
                 let mut read = Cuda::alloc_zeros::<f32>(stream, rows * n).unwrap();
                 k.delta(stream, x, rates, w, of, &mut mixed, &mut read, rows, h)
@@ -544,8 +567,10 @@ impl Recurrent {
     }
 }
 
+/// A narrow pass is the reference in fp32, and the same bits however the
+/// rows are cut.
 #[test]
-fn the_recurrent_layer_matches_and_a_pass_resumes_another() {
+fn a_narrow_recurrent_pass_matches_and_resumes_another() {
     let Some(device) = device() else {
         return;
     };
@@ -555,26 +580,1011 @@ fn the_recurrent_layer_matches_and_a_pass_resumes_another() {
         let hist = rng.vec_f32(3 * heads * DELTA_RECORD, -2.0, 2.0);
         let start = rng.vec_f32(heads * DELTA_KEY * DELTA_VALUE, -1.0, 1.0);
         let mut state = start.clone();
-        let (out, next) = x.reference(rows, floor, &hist, &mut state);
-        let whole = x.device(&device, (&[rows], false), floor, &hist, &start);
-        check("delta output", &whole.rule, &out, 3e-6);
+        let (rule, next) = x.reference(rows, floor, &hist, &mut state);
+        let whole = x.device(&device, (&[rows], true), floor, &hist, &start);
+        check("delta output", &whole.out, &x.normed(&rule), 3e-6);
         assert_eq!(whole.hist, next, "the history is the inputs' own bits");
         check("delta state", &whole.state, &state, 3e-6);
         if rows == 65 {
-            // The same bits however the rows are cut, down to passes
-            // shorter than the convolution.
-            let parts = x.device(&device, (&[1, 2, 1, 28, 33], false), floor, &hist, &start);
+            // Down to passes shorter than the convolution.
+            let few = &[1, 4, 1, 3, 2, 30, 24];
+            let parts = x.device(&device, (few, true), floor, &hist, &start);
             assert!(parts == whole, "a pass did not resume another");
         }
-        // And in one launch a pass: a row at a time, a few, or all.
-        let few: &[usize] = match rows {
-            65 => &[1, 4, 1, 3, 2, 30, 24],
-            _ => &[rows],
-        };
-        let mut one = x.device(&device, (few, true), floor, &hist, &start);
-        one.rule.clone_from(&whole.rule);
-        assert!(one == whole, "the one launch is not the four");
     }
+}
+
+/// How far a wide pass's output and state may be from the reference, of its
+/// largest value and in direction: its products' operands are rounded to
+/// binary16, once each. The cases here of 4,000 rows are as near as those of
+/// 150.
+const WIDE: (f32, f64) = (1.5e-3, 5e-7);
+/// And the state after a pass with one key at every step. A chunk's 48
+/// corrections are then all of one number for a column, and mostly undo each
+/// other, so that what is rounded of each is more of what is left. Over eight
+/// draws each of 16 to 4,000 rows it was 4.4e-3 and 3.6e-6 at most, and no
+/// more for more rows.
+const ONE_KEY: (f32, f64) = (6e-3, 5e-6);
+
+/// What a wide pass left against the reference's.
+fn check_near(name: &str, got: &[f32], want: &[f32], within: (f32, f64)) {
+    let (far, turned) = (error(got, want), turned(got, want));
+    println!("{name}: {far:.2e}, 1 - cos {turned:.2e}");
+    assert!(far < within.0 && turned < within.1, "{name}");
+}
+
+impl Recurrent {
+    /// Wide passes of `passes` rows, one after another, against the
+    /// reference, from a history and a state of its own making.
+    fn check_wide(&self, device: &Device, rng: &mut Xorshift64Star, passes: &[usize], floor: f32) {
+        let start = rng.vec_f32(self.heads * DELTA_KEY * DELTA_VALUE, -1.0, 1.0);
+        self.check_wide_from(device, rng, passes, floor, &start, WIDE);
+    }
+
+    /// The same from the state `start`, to one that is within `held` of the
+    /// reference's; and what the passes leave.
+    fn check_wide_from(
+        &self,
+        device: &Device,
+        rng: &mut Xorshift64Star,
+        passes: &[usize],
+        floor: f32,
+        start: &[f32],
+        held: (f32, f64),
+    ) -> Left {
+        let (rows, heads) = (passes.iter().sum(), self.heads);
+        let hist = rng.vec_f32(3 * heads * DELTA_RECORD, -2.0, 2.0);
+        let mut state = start.to_vec();
+        let (rule, next) = self.reference(rows, floor, &hist, &mut state);
+        let got = self.device(device, (passes, false), floor, &hist, start);
+        assert_eq!(got.hist, next, "the history is the inputs' own bits");
+        let of = format!("{passes:?} rows of {heads} heads");
+        check_near(&format!("{of}, output"), &got.rule, &rule, WIDE);
+        check_near(&format!("{of}, state"), &got.state, &state, held);
+        // The norm is fp32, of whatever the rule left it.
+        check("its norm", &got.out, &self.normed(&got.rule), 3e-6);
+        got
+    }
+
+    /// The keys as they are projected, with nothing of the rows before.
+    fn keys_as_given(&mut self) {
+        let keys = self.heads * DELTA_KEY * 4..self.heads * DELTA_KEY * (1 + DELTA_STEPS) * 4;
+        for taps in self.conv[keys].chunks_mut(4) {
+            taps.copy_from_slice(&[0.0, 0.0, 0.0, 1.0]);
+        }
+    }
+}
+
+#[test]
+fn a_wide_recurrent_pass_matches_and_resumes_another() {
+    let Some(device) = device() else {
+        return;
+    };
+    let mut rng = Xorshift64Star::new(58);
+    // Within a chunk of sixteen, at its ends, and past them.
+    let cases: [(&[usize], usize, f32); 10] = [
+        (&[1], 24, 0.0),
+        (&[7], 3, -0.05),
+        (&[8], 12, 0.0),
+        (&[16], 24, 0.0),
+        (&[17], 5, 0.0),
+        (&[65], 24, 0.0),
+        (&[7, 16, 33, 9], 12, 0.0),
+        (&[2048], 12, 0.0),
+        (&[1000, 41, 1007], 24, -0.05),
+        (&[4000], 4, 0.0),
+    ];
+    for (passes, heads, floor) in cases {
+        let x = Recurrent::new(&mut rng, passes.iter().sum(), heads);
+        x.check_wide(&device, &mut rng, passes, floor);
+    }
+}
+
+/// A prompt and the steps behind it, and a prompt behind those: a pass of
+/// either kind takes up what one of the other left.
+#[test]
+fn passes_of_both_widths_resume_each_other() {
+    let Some(device) = device() else {
+        return;
+    };
+    let mut rng = Xorshift64Star::new(60);
+    for (passes, heads) in [([40, 4, 23], 24), ([16, 1, 16], 12), ([129, 6, 7], 12)] {
+        let x = Recurrent::new(&mut rng, passes.iter().sum(), heads);
+        let mut hist = rng.vec_f32(3 * heads * DELTA_RECORD, -2.0, 2.0);
+        let mut state = rng.vec_f32(heads * DELTA_KEY * DELTA_VALUE, -1.0, 1.0);
+        let (first_hist, mut want) = (hist.clone(), state.clone());
+        let mut first = 0;
+        for (rows, narrow) in passes.into_iter().zip([false, true, false]) {
+            let own = x.part(first, rows);
+            let mut after = state.clone();
+            let (rule, next) = own.reference(rows, 0.0, &hist, &mut after);
+            let got = own.device(&device, (&[rows], narrow), 0.0, &hist, &state);
+            assert_eq!(got.hist, next, "the history is the inputs' own bits");
+            println!("{rows} rows, narrow: {narrow}, of {passes:?}");
+            if narrow {
+                check("output", &got.out, &own.normed(&rule), 3e-6);
+                check("state", &got.state, &after, 3e-6);
+            } else {
+                check_near("output", &got.rule, &rule, WIDE);
+                check_near("state", &got.state, &after, WIDE);
+                check("its norm", &got.out, &own.normed(&got.rule), 3e-6);
+            }
+            (hist, state) = (got.hist, got.state);
+            first += rows;
+        }
+        // And from end to end.
+        let (_, next) = x.reference(first, 0.0, &first_hist, &mut want);
+        assert_eq!(hist, next);
+        check_near("state after all", &state, &want, WIDE);
+    }
+}
+
+/// Inputs at the ends of what a head may be given.
+#[test]
+fn a_wide_recurrent_pass_holds_at_the_edges() {
+    let Some(device) = device() else {
+        return;
+    };
+    let mut rng = Xorshift64Star::new(59);
+    let (rows, heads) = (150, 4);
+    let every = |x: &mut [f32], width: usize, nth: usize, to: f32| {
+        for row in x.chunks_mut(width).skip(3).step_by(nth) {
+            row.fill(to);
+        }
+    };
+    let fresh = |rng: &mut Xorshift64Star| Recurrent::new(rng, rows, heads);
+    println!("a state that is forgotten at once, now and then, and one that is not at all");
+    let mut x = fresh(&mut rng);
+    every(&mut x.alpha, heads, 5, 6e4);
+    x.check_wide(&device, &mut rng, &[rows], 0.0);
+    x.alpha.fill(-80.0);
+    x.check_wide(&device, &mut rng, &[rows], 0.0);
+    println!("rates of one, of next to nothing and of nothing");
+    let mut x = fresh(&mut rng);
+    x.beta.fill(40.0);
+    x.check_wide(&device, &mut rng, &[rows], 0.0);
+    every(&mut x.beta, heads, 2, -40.0);
+    x.check_wide(&device, &mut rng, &[rows], 0.0);
+    assert_eq!(sigmoid(-200.0), 0.0);
+    every(&mut x.beta, heads, 2, -200.0);
+    x.check_wide(&device, &mut rng, &[rows], 0.0);
+    x.beta.fill(-200.0);
+    x.check_wide(&device, &mut rng, &[rows], 0.0);
+    println!("one key at every step of every token, at rates of any size and of one");
+    let width = heads * DELTA_KEY;
+    for rows in [rows, 4000] {
+        let mut x = Recurrent::new(&mut rng, rows, heads);
+        x.keys_as_given();
+        let first = x.k[..width].to_vec();
+        for step in x.k.chunks_mut(width) {
+            step.copy_from_slice(&first);
+        }
+        let start = rng.vec_f32(width * DELTA_VALUE, -1.0, 1.0);
+        x.check_wide_from(&device, &mut rng, &[rows], 0.0, &start, ONE_KEY);
+        x.beta.fill(40.0);
+        x.check_wide_from(&device, &mut rng, &[rows], 0.0, &start, ONE_KEY);
+    }
+    println!("no key at all, and none now and then");
+    let mut x = fresh(&mut rng);
+    x.keys_as_given();
+    every(&mut x.k, width, 2, 0.0);
+    x.check_wide(&device, &mut rng, &[rows], 0.0);
+    x.k.fill(0.0);
+    x.check_wide(&device, &mut rng, &[rows], 0.0);
+}
+
+/// Values and a state that binary16 holds, whose difference it does not: a
+/// value of 40,000 where the state has -40,000. The correction, 40,000 at the
+/// rate one half, is finite, and so must everything be that shares a product
+/// with it.
+#[test]
+fn a_difference_past_binary16_is_a_finite_correction() {
+    let Some(device) = device() else {
+        return;
+    };
+    let mut rng = Xorshift64Star::new(61);
+    let (heads, large) = (3, 40_000.0f32);
+    for rows in [1, 8, 9, 16, 40] {
+        let mut x = Recurrent::new(&mut rng, rows, heads);
+        // Values, too, as they are projected.
+        x.keys_as_given();
+        let values = heads * DELTA_KEY * (1 + DELTA_STEPS) * 4..;
+        for taps in x.conv[values].chunks_mut(4) {
+            taps.copy_from_slice(&[0.0, 0.0, 0.0, 1.0]);
+        }
+        // No decay and rates of one half, along the first coordinate alone.
+        x.alpha.fill(-200.0);
+        x.beta.fill(0.0);
+        for key in x.k.chunks_mut(DELTA_KEY) {
+            key.fill(0.0);
+            key[0] = 1_000.0;
+        }
+        // One head's column 5 has the difference, all else is as it was.
+        let (head, column) = (1, 5);
+        for step in x.v.chunks_mut(heads * DELTA_VALUE) {
+            step[head * DELTA_VALUE + column] = large;
+        }
+        let mut start = rng.vec_f32(heads * DELTA_KEY * DELTA_VALUE, -1.0, 1.0);
+        let row = (head * DELTA_VALUE + column) * DELTA_KEY;
+        start[row] = -large;
+        println!("{rows} rows with a difference of {}", 2.0 * large);
+        let got = x.check_wide_from(&device, &mut rng, &[rows], 0.0, &start, WIDE);
+        // Three corrections toward the value halve what is left of it.
+        let left = 2.0 * large * 0.5f32.powi((rows * DELTA_STEPS).min(100) as i32);
+        let off = (got.state[row] - (large - left)).abs() / large;
+        assert!(off < WIDE.0, "the state is {} at it", got.state[row]);
+        // What shares a tile with the column has its own size's precision.
+        let hist = vec![0.0; 3 * heads * DELTA_RECORD];
+        let mut state = start.clone();
+        let (rule, _) = x.reference(rows, 0.0, &hist, &mut state);
+        let got = x.device(&device, (&[rows], false), 0.0, &hist, &start);
+        let others = |x: &[f32], wide: usize| -> Vec<f32> {
+            let columns = x.chunks(wide).enumerate();
+            let others = columns.filter(|(i, _)| i % (heads * DELTA_VALUE) != row / DELTA_KEY);
+            others.flat_map(|(_, c)| c.to_vec()).collect()
+        };
+        check_near(
+            "the others' output",
+            &others(&got.rule, 1),
+            &others(&rule, 1),
+            WIDE,
+        );
+        let states = [&got.state, &state].map(|s| others(s, DELTA_KEY));
+        check_near("the others' state", &states[0], &states[1], WIDE);
+    }
+}
+
+/// Values and states of any size, for which binary16 alone is no measure.
+#[test]
+fn a_wide_recurrent_pass_holds_at_any_size() {
+    let Some(device) = device() else {
+        return;
+    };
+    let mut rng = Xorshift64Star::new(62);
+    let (rows, heads) = (100, 3);
+    let state = heads * DELTA_KEY * DELTA_VALUE;
+    let sizes = [
+        (1.0, 1e-6),
+        (1e-6, 1.0),
+        (1e-6, 1e-6),
+        (7e4, 1.0),
+        (1.0, 7e4),
+    ];
+    let more = [
+        (6e4, 6e4),
+        (1e6, 1e6),
+        (1e15, 1.0),
+        (1e15, 1e15),
+        (1e30, 1e30),
+        (1e-30, 1e-30),
+    ];
+    for (values, held) in sizes.into_iter().chain(more) {
+        println!("values of {values:e}, a state of {held:e}");
+        let mut x = Recurrent::new(&mut rng, rows, heads);
+        x.v.iter_mut().for_each(|v| *v *= values);
+        let start = rng.vec_f32(state, -held, held);
+        x.check_wide_from(&device, &mut rng, &[rows], 0.0, &start, WIDE);
+        x.check_wide_from(&device, &mut rng, &[rows - 33, 33], 0.0, &start, WIDE);
+    }
+}
+
+impl Recurrent {
+    /// The log of a row's decay, one for all heads, none of them above zero.
+    fn decays(&mut self, log: impl Fn(usize) -> f32) {
+        self.dt.fill(0.0);
+        self.a.fill(-1.0);
+        for (row, alpha) in self.alpha.chunks_mut(self.heads).enumerate() {
+            // `softplus` of a large number is that number, and of -200 zero.
+            let log = log(row);
+            assert!(log == 0.0 || log < -20.0);
+            alpha.fill(if log == 0.0 { -200.0 } else { -log });
+        }
+    }
+
+    /// One head of which every step has the same unit key, every query is that
+    /// key and every value one, and the convolution gives them as they are.
+    /// All rates are zero, and nothing is forgotten after the first row, where
+    /// everything is.
+    fn along_one_key(rng: &mut Xorshift64Star, rows: usize) -> Self {
+        let mut x = Self::new(rng, rows, 1);
+        for taps in x.conv.chunks_mut(4) {
+            taps.copy_from_slice(&[0.0, 0.0, 0.0, 1.0]);
+        }
+        x.decays(|row| if row == 0 { -6e4 } else { 0.0 });
+        x.v.fill(1.0);
+        x.beta.fill(-200.0);
+        for key in x.k.chunks_mut(DELTA_KEY).chain(x.q.chunks_mut(DELTA_KEY)) {
+            key.fill(0.0);
+            key[0] = 1_000.0;
+        }
+        x
+    }
+
+    /// The step `of` the row `at` goes to `value` at the rate that `beta` is
+    /// of.
+    fn step(&mut self, (at, of): (usize, usize), value: f32, beta: f32) {
+        let step = at * DELTA_STEPS + of;
+        self.v[step * DELTA_VALUE..][..DELTA_VALUE].fill(value);
+        self.beta[step] = beta;
+    }
+}
+
+/// One half of `silu(1)`: where a step from nothing toward a value of one
+/// leaves the state, at the rate one half.
+const HALF_WAY: f32 = 0.365_529_3;
+
+/// Every column of the one head's state: `want` along the key, and nothing
+/// elsewhere.
+fn check_along_the_key(state: &[f32], want: f32) {
+    for column in state.chunks(DELTA_KEY) {
+        let off = (column[0] / want - 1.0).abs();
+        assert!(off < WIDE.0, "{} and not {want}", column[0]);
+        assert!(column[1..].iter().all(|&s| s == 0.0));
+    }
+}
+
+/// A state of ten million, forgotten at once, and one step toward small
+/// values behind it, along a unit key: the state is that step's, whatever it
+/// was before and wherever in a chunk the step is.
+#[test]
+fn a_step_behind_a_forgotten_state_is_its_own() {
+    let Some(device) = device() else {
+        return;
+    };
+    let mut rng = Xorshift64Star::new(64);
+    let rows = 32;
+    for at in [0, 1, 9, 15, 16, 31] {
+        let mut x = Recurrent::along_one_key(&mut rng, rows);
+        x.step((at, 0), 1.0, 0.0);
+        let start = vec![1e7; DELTA_KEY * DELTA_VALUE];
+        println!("a step at row {at}");
+        let got = x.check_wide_from(&device, &mut rng, &[rows], 0.0, &start, WIDE);
+        check_along_the_key(&got.state, HALF_WAY);
+    }
+}
+
+/// A value that no step goes to is not there, however large it is: it hides
+/// neither a small state nor what was forgotten before it.
+#[test]
+fn a_value_at_a_rate_of_nothing_is_not_there() {
+    let Some(device) = device() else {
+        return;
+    };
+    let mut rng = Xorshift64Star::new(68);
+    let rows = 32;
+    for large in [1e15f32, 1e30, 3e38] {
+        for (at, other) in [(8, 15), (8, 8), (15, 0), (0, 1), (17, 31), (24, 3)] {
+            for start in [large, 0.0, 1.0] {
+                println!("a step at row {at} from {start:e}, and {large:e} at row {other}");
+                let mut x = Recurrent::along_one_key(&mut rng, rows);
+                // It is forgotten where the step is.
+                x.decays(|row| if row == at { -6e4 } else { 0.0 });
+                x.step((other, 2), large, -200.0);
+                x.step((at, 0), 1.0, 0.0);
+                let start = vec![start.min(1e30); DELTA_KEY * DELTA_VALUE];
+                let got = x.check_wide_from(&device, &mut rng, &[rows], 0.0, &start, WIDE);
+                check_along_the_key(&got.state, HALF_WAY);
+                let behind = &got.rule[at * DELTA_VALUE..];
+                let want = HALF_WAY / (DELTA_KEY as f32).sqrt();
+                assert!(behind.iter().all(|o| (o / want - 1.0).abs() < WIDE.0));
+            }
+        }
+    }
+}
+
+/// A large value that next to nothing is taken of: what is, and the small step
+/// beside it, are both there.
+#[test]
+fn a_large_value_at_a_rate_of_next_to_nothing_hides_none_beside_it() {
+    let Some(device) = device() else {
+        return;
+    };
+    let mut rng = Xorshift64Star::new(69);
+    let rows = 32;
+    for (large, beta) in [
+        (1e15f32, -45.0f32),
+        (1e30, -80.0),
+        (1e30, -69.0),
+        (1e6, -14.0),
+        (1e4, -9.5),
+        (2e3, -7.0),
+    ] {
+        for (at, other) in [(8, 15), (8, 8), (9, 1), (15, 0), (17, 31)] {
+            println!("{large:e} at the rate of {beta} at row {other}, and a step at row {at}");
+            let mut x = Recurrent::along_one_key(&mut rng, rows);
+            x.step((other, 2), large, beta);
+            x.step((at, 0), 1.0, 0.0);
+            let start = vec![large; DELTA_KEY * DELTA_VALUE];
+            let got = x.check_wide_from(&device, &mut rng, &[rows], 0.0, &start, WIDE);
+            let taken = silu(large) * sigmoid(beta);
+            let want = if other < at {
+                taken + (silu(1.0) - taken) * 0.5
+            } else {
+                HALF_WAY + (silu(large) - HALF_WAY) * sigmoid(beta)
+            };
+            check_along_the_key(&got.state, want);
+        }
+    }
+}
+
+/// What the queries read before a large value comes is as exact as if it did
+/// not, and so is what they read between two of them.
+#[test]
+fn what_is_read_before_a_large_value_does_not_know_of_it() {
+    let Some(device) = device() else {
+        return;
+    };
+    let mut rng = Xorshift64Star::new(70);
+    let rows = 32;
+    for large in [1e5f32, 1e7, 1e10, 1e15, 1e30] {
+        for (at, other) in [(8, 15), (8, 9), (1, 7), (0, 8), (16, 24)] {
+            for start in [0.0, large] {
+                println!("a step at row {at} from {start:e}, and one to {large:e} at row {other}");
+                let mut x = Recurrent::along_one_key(&mut rng, rows);
+                x.step((at, 0), 1.0, 0.0);
+                x.step((other, 0), large, 0.0);
+                let start = vec![start; DELTA_KEY * DELTA_VALUE];
+                let got = x.check_wide_from(&device, &mut rng, &[rows], 0.0, &start, WIDE);
+                let between = &got.rule[at * DELTA_VALUE..other * DELTA_VALUE];
+                let want = HALF_WAY / (DELTA_KEY as f32).sqrt();
+                let off = between.iter().map(|o| (o / want - 1.0).abs());
+                let off = off.fold(0.0, f32::max);
+                assert!(off < WIDE.0, "{off:.2e} off between them");
+            }
+        }
+    }
+}
+
+/// Values, rates, decays and keys of any size beside each other: what is read at
+/// a token, and the state after them all, is as exact as the largest that the
+/// state can be there asks, whatever else shares a chunk with it.
+#[test]
+fn tokens_of_any_size_are_each_exact_for_their_own() {
+    let Some(device) = device() else {
+        return;
+    };
+    let mut rng = Xorshift64Star::new(72);
+    let (rows, heads) = (64, 4);
+    let n = heads * DELTA_VALUE;
+    // By how many powers of ten values and decays differ, how low rates go, and
+    // down to what keys are as projected, if not all of an ordinary size.
+    for (sizes, falls, low, short) in [
+        (0.0, 1.0, -4.0f32, 0.0f32),
+        (1.0, 1.0, -8.0, 0.0),
+        (2.0, 0.5, -8.0, 0.0),
+        (3.0, 1.0, -12.0, 0.0),
+        (4.0, 1.5, -16.0, 0.0),
+        (8.0, 2.0, -40.0, 0.0),
+        (0.0, 1.0, -4.0, -6.0),
+        (4.0, 1.5, -16.0, -6.0),
+        (8.0, 2.0, -40.0, -6.0),
+    ] {
+        let mut most = (0.0f32, 0.0f32);
+        for _ in 0..12 {
+            let mut x = Recurrent::new(&mut rng, rows, heads);
+            for taps in x.conv.chunks_mut(4) {
+                taps.copy_from_slice(&[0.0, 0.0, 0.0, 1.0]);
+            }
+            x.dt.fill(0.0);
+            x.a.fill(-1.0);
+            for step in x.v.chunks_mut(DELTA_VALUE) {
+                let size = 10f32.powf(rng.vec_f32(1, -sizes, sizes)[0]);
+                step.iter_mut().for_each(|v| *v = v.abs() * size);
+            }
+            x.beta = rng.vec_f32(rows * DELTA_STEPS * heads, low, 4.0);
+            // Of short keys one in four is none at all.
+            let lengths: Vec<f32> = (0..rows * DELTA_STEPS * heads)
+                .map(|_| match rng.vec_f32(2, 0.0, 1.0)[..] {
+                    _ if short == 0.0 => 1.0,
+                    [none, _] if none < 0.25 => 0.0,
+                    [_, size] => 10f32.powf(size * short),
+                    _ => unreachable!(),
+                })
+                .collect();
+            for (key, by) in x.k.chunks_mut(DELTA_KEY).zip(&lengths) {
+                key.iter_mut().for_each(|k| *k *= by);
+            }
+            // A decay in four is a great one.
+            let great = rng.vec_f32(rows * heads, -3.0, 1.0);
+            let log = rng.vec_f32(rows * heads, 0.0, 10f32.powf(falls));
+            let small = rng.vec_f32(rows * heads, -12.0, -3.0);
+            for (i, alpha) in x.alpha.iter_mut().enumerate() {
+                *alpha = if great[i] > 0.0 { log[i] } else { small[i] };
+            }
+            let size = 10f32.powf(rng.vec_f32(1, -sizes, sizes)[0]);
+            let start = rng.vec_f32(n * DELTA_KEY, -size, size);
+            let hist = vec![0.0; 3 * heads * DELTA_RECORD];
+            let mut state = start.clone();
+            let (rule, _) = x.reference(rows, 0.0, &hist, &mut state);
+            let got = x.device(&device, (&[rows], false), 0.0, &hist, &start);
+            // `f32::max` below passes over what is no number.
+            assert!(got.rule.iter().all(|v| v.is_finite()), "the output");
+            assert!(got.state.iter().all(|v| v.is_finite()), "the state");
+            for head in 0..heads {
+                // The state's largest column, and what steps give of a value.
+                let columns = start[head * DELTA_VALUE * DELTA_KEY..].chunks(DELTA_KEY);
+                let norm = |c: &[f32]| c.iter().map(|s| s * s).sum::<f32>().sqrt();
+                let mut can_be = columns.take(DELTA_VALUE).map(norm).fold(0.0, f32::max);
+                let far = |got: &[f32], want: &[f32]| {
+                    let both = got.iter().zip(want);
+                    both.map(|(g, w)| (g - w).abs()).fold(0.0, f32::max)
+                };
+                for row in 0..rows {
+                    can_be *= (-softplus(x.alpha[row * heads + head])).exp();
+                    for step in 0..DELTA_STEPS {
+                        let at = (row * DELTA_STEPS + step) * heads + head;
+                        let values = x.v[at * DELTA_VALUE..][..DELTA_VALUE].iter();
+                        let value = values.map(|&v| silu(v)).fold(0.0, f32::max);
+                        let key = x.k[at * DELTA_KEY..][..DELTA_KEY].iter();
+                        let square: f32 = key.map(|&k| silu(k) * silu(k)).sum();
+                        let length = (square / (square + 1e-6)).sqrt();
+                        can_be = can_be.max(value * sigmoid(x.beta[at]) * length);
+                    }
+                    let of = (row * heads + head) * DELTA_VALUE..;
+                    let of = |x: &[f32]| x[of.clone()][..DELTA_VALUE].to_vec();
+                    let off = far(&of(&got.rule), &of(&rule)) * (DELTA_KEY as f32).sqrt();
+                    most.0 = most.0.max(off / can_be);
+                }
+                let of = head * DELTA_VALUE * DELTA_KEY..;
+                let of = |x: &[f32]| x[of.clone()][..DELTA_VALUE * DELTA_KEY].to_vec();
+                most.1 = most.1.max(far(&of(&got.state), &of(&state)) / can_be);
+            }
+        }
+        let (read, held) = most;
+        println!(
+            "values of 1e{sizes} to 1e-{sizes}, keys to 1e{short}: {read:.1e} off a token, \
+             {held:.1e} the state"
+        );
+        assert!(read < 1e-3 && held < 1e-3, "{read:.1e} and {held:.1e}");
+    }
+}
+
+/// Steps at a rate that binary16 has as nothing, 2.8e-8, behind one at a rate
+/// of 1e-3: that one leaves a state far smaller than the root of its rate says
+/// it may be at most, beside which the others are not nothing.
+#[test]
+fn a_small_step_s_state_is_not_taken_for_a_larger_one() {
+    let Some(device) = device() else {
+        return;
+    };
+    let mut rng = Xorshift64Star::new(73);
+    let rows = 32;
+    let mut x = Recurrent::along_one_key(&mut rng, rows);
+    x.step((0, 0), 1_000.0, -6.9);
+    for row in rows / 2..rows {
+        for of in 0..DELTA_STEPS {
+            x.step((row, of), 16_000.0, -17.4);
+        }
+    }
+    let start = vec![0.0; DELTA_KEY * DELTA_VALUE];
+    for passes in [&[rows][..], &[rows / 2, rows / 2]] {
+        let got = x.check_wide_from(&device, &mut rng, passes, 0.0, &start, WIDE);
+        check_along_the_key(&got.state, 1.028_08);
+    }
+}
+
+/// Steps of one small rate at every token of a pass: whatever is rounded of
+/// them is rounded the same way in every chunk, and must not add up to more of
+/// what they give than it is of one. By themselves, and beside steps of an
+/// ordinary size along another key, for which alone no chunk would be walked.
+#[test]
+fn what_is_rounded_of_a_small_rate_does_not_add_up() {
+    let Some(device) = device() else {
+        return;
+    };
+    let mut rng = Xorshift64Star::new(74);
+    let rows = 2048;
+    let betas = [
+        -20.0f32, -17.4, -17.1, -16.5, -14.0, -11.0, -9.8, -9.6, -8.6, -7.0,
+    ];
+    for (beside, beta) in [false, true]
+        .into_iter()
+        .flat_map(|b| betas.map(|r| (b, r)))
+    {
+        let mut x = Recurrent::along_one_key(&mut rng, rows);
+        x.step((0, 0), 1_000.0, -6.9);
+        for row in 1..rows {
+            for of in 0..DELTA_STEPS {
+                x.step((row, of), 127.0, beta);
+            }
+            if beside {
+                x.step((row, 1), 1.0, 0.0);
+                let key = &mut x.k[(row * DELTA_STEPS + 1) * DELTA_KEY..][..DELTA_KEY];
+                key[0] = 0.0;
+                key[1] = 1_000.0;
+            }
+        }
+        println!(
+            "{rows} rows at the rate {:.2e}, others beside: {beside}",
+            sigmoid(beta)
+        );
+        let start = vec![0.0; DELTA_KEY * DELTA_VALUE];
+        let got = x.check_wide_from(&device, &mut rng, &[rows], 0.0, &start, WIDE);
+        let first = f64::from(silu(1_000.0) * sigmoid(-6.9));
+        let steps = (rows - 1) * (DELTA_STEPS - usize::from(beside));
+        let left = (1.0 - f64::from(sigmoid(beta))).powi(steps as i32);
+        let want = 127.0 + (first - 127.0) * left;
+        for column in got.state.chunks(DELTA_KEY) {
+            let off = |got: f32, want: f64| (f64::from(got) / want - 1.0).abs();
+            assert!(
+                off(column[0], want) < f64::from(WIDE.0),
+                "{} and not {want}",
+                column[0]
+            );
+            let other = f64::from(silu(1.0));
+            assert!(
+                !beside || off(column[1], other) < f64::from(WIDE.0),
+                "{}",
+                column[1]
+            );
+            let rest = 1 + usize::from(beside);
+            assert!(column[rest..].iter().all(|&s| s == 0.0));
+        }
+    }
+}
+
+/// A bound of the state that has grown past it takes no chunk for one that it
+/// is not. Every chunk here has a step that gives the state 0.3 of a far larger
+/// value, each time one that would just be near enough to what the bound has
+/// come to if it were the state; and then there are steps of an ordinary size.
+#[test]
+fn a_bound_past_the_state_does_not_grow_from_itself() {
+    let Some(device) = device() else {
+        return;
+    };
+    let mut rng = Xorshift64Star::new(75);
+    let steps = [
+        (1.0e+03f32, -6.9f32),
+        (3.1e+08, -20.8),
+        (8.2e+13, -33.2),
+        (2.2e+19, -45.7),
+        (5.6e+24, -58.2),
+        (1.5e+30, -70.7),
+        (1.0, -3.0),
+        (3.0, -2.0),
+    ];
+    let rows = 16 * steps.len();
+    for each in [0, 7, 15] {
+        let mut x = Recurrent::along_one_key(&mut rng, rows);
+        let mut want = 0.0f64;
+        for (chunk, (value, beta)) in steps.into_iter().enumerate() {
+            x.step((chunk * 16 + each, 1), value, beta);
+            want += (f64::from(silu(value)) - want) * f64::from(sigmoid(beta));
+        }
+        println!("at row {each} of every chunk, to {want:.4}");
+        let start = vec![1.0; DELTA_KEY * DELTA_VALUE];
+        let got = x.check_wide_from(&device, &mut rng, &[rows], 0.0, &start, WIDE);
+        check_along_the_key(&got.state, want as f32);
+    }
+}
+
+/// Chunks that are all just near enough to be taken at once, with a large value
+/// at a small rate beside an ordinary step at every token. They take the bound
+/// of a state of one to 30,000 within a pass, and nothing of its bits.
+#[test]
+fn a_bound_far_past_the_state_takes_no_bits_of_it() {
+    let Some(device) = device() else {
+        return;
+    };
+    let mut rng = Xorshift64Star::new(76);
+    let rows = 2048;
+    for (large, beta) in [(4e5f32, -13.8f32), (1e5, -12.4), (3e6, -18.5)] {
+        let mut x = Recurrent::along_one_key(&mut rng, rows);
+        for row in 0..rows {
+            x.step((row, 0), 1.0, 0.0);
+            x.step((row, 1), large, beta);
+        }
+        println!("{large:e} at the rate {:.1e} at every token", sigmoid(beta));
+        let start = vec![0.0; DELTA_KEY * DELTA_VALUE];
+        x.check_wide_from(&device, &mut rng, &[rows], 0.0, &start, WIDE);
+        // And for keys of any direction.
+        let any = Recurrent::new(&mut rng, rows, 1);
+        (x.q, x.k) = (any.q, any.k);
+        x.check_wide_from(&device, &mut rng, &[rows], 0.0, &start, WIDE);
+    }
+}
+
+/// A step gives the state no more than its key is long. One to a large value
+/// along no key at all, along one that binary16 has as none and along a very
+/// short one, before a step whose value is far larger and whose rate next to
+/// nothing: that one leaves 0.91, whatever the other seems to have given.
+#[test]
+fn a_step_along_a_short_key_hides_none_beside_it() {
+    let Some(device) = device() else {
+        return;
+    };
+    let mut rng = Xorshift64Star::new(77);
+    let rows = 16;
+    let (first, second) = (2f32.powi(27), 2f32.powi(72));
+    for at in [0, 5, 15] {
+        for short in [0.0f32, 1e-14, 1e-7] {
+            let mut x = Recurrent::along_one_key(&mut rng, rows);
+            x.step((at, 0), first, 40.0);
+            x.step((at, 1), second, -50.0);
+            // Along the second coordinate, so that the two do not meet.
+            let key = &mut x.k[at * DELTA_STEPS * DELTA_KEY..][..DELTA_KEY];
+            (key[0], key[1]) = (0.0, short);
+            println!("at row {at}, a key of {short:e}");
+            let start = vec![0.0; DELTA_KEY * DELTA_VALUE];
+            let got = x.check_wide_from(&device, &mut rng, &[rows], 0.0, &start, WIDE);
+            let want = silu(second) * sigmoid(-50.0);
+            assert!((want - 0.910_826).abs() < 1e-5);
+            let far = |got: f32, want: f32| (got / want - 1.0).abs();
+            for column in got.state.chunks(DELTA_KEY) {
+                assert!(
+                    far(column[0], want) < WIDE.0,
+                    "{} and not {want}",
+                    column[0]
+                );
+            }
+            let read = want / (DELTA_KEY as f32).sqrt();
+            for &o in &got.rule[at * DELTA_VALUE..] {
+                assert!(far(o, read) < WIDE.0, "{o} read and not {read}");
+            }
+        }
+    }
+}
+
+/// Many small steps along one key add up to more than any of them gives: the
+/// state they leave is within what the kernel takes it to be at most.
+#[test]
+fn small_steps_along_one_key_add_up() {
+    let Some(device) = device() else {
+        return;
+    };
+    let mut rng = Xorshift64Star::new(71);
+    let rows = 48;
+    for beta in [-2.0f32, -4.6, -6.0, -6.9, -9.0, -12.0] {
+        println!("steps at the rate {:.1e}", sigmoid(beta));
+        let mut x = Recurrent::along_one_key(&mut rng, rows);
+        x.beta.fill(beta);
+        let got = x.check_wide_from(
+            &device,
+            &mut rng,
+            &[rows],
+            0.0,
+            &vec![0.0; DELTA_KEY * DELTA_VALUE],
+            ONE_KEY,
+        );
+        let left = (1.0 - f64::from(sigmoid(beta))).powi((rows * DELTA_STEPS) as i32);
+        let want = f64::from(silu(1.0)) * (1.0 - left);
+        for column in got.state.chunks(DELTA_KEY) {
+            let off = (f64::from(column[0]) / want - 1.0).abs();
+            assert!(off < f64::from(ONE_KEY.0), "{} and not {want}", column[0]);
+        }
+    }
+}
+
+/// States and values that a great decay divides from others of another size:
+/// what is behind it is as exact as if nothing else had been.
+#[test]
+fn what_is_forgotten_leaves_no_error_behind() {
+    let Some(device) = device() else {
+        return;
+    };
+    let mut rng = Xorshift64Star::new(65);
+    let (rows, heads) = (40, 2);
+    let n = heads * DELTA_VALUE;
+    // Of a chunk the first row, the ends of its halves and some between.
+    let places = [0, 3, 7, 8, 14, 15, 16, 21];
+    for (size, log) in [
+        (1e7, -6e4),
+        (1e7, -25.0),
+        (1e15, -40.0),
+        (1e15, -6e4),
+        (1e30, -80.0),
+    ]
+    .into_iter()
+    .chain([(1e30, -6e4), (1e4, -30.0)])
+    {
+        for at in places {
+            println!("{size:e} before row {at}, and a decay of e^{log}");
+            let mut x = Recurrent::new(&mut rng, rows, heads);
+            x.decays(|row| if row == at { log } else { 0.0 });
+            // The values before it are of the state's size, every other time.
+            if at % 2 == 1 {
+                let before = at * DELTA_STEPS * n;
+                x.v[..before].iter_mut().for_each(|v| *v *= size);
+            }
+            // The convolution reads none of the rows before.
+            for taps in x.conv.chunks_mut(4) {
+                taps[..3].fill(0.0);
+            }
+            let start = rng.vec_f32(n * DELTA_KEY, -size, size);
+            let hist = vec![0.0; 3 * heads * DELTA_RECORD];
+            let mut state = start.clone();
+            let (rule, _) = x.reference(rows, 0.0, &hist, &mut state);
+            let got = x.device(&device, (&[rows], false), 0.0, &hist, &start);
+            check_near("output", &got.rule, &rule, WIDE);
+            check_near("state", &got.state, &state, WIDE);
+            let behind = at * n..;
+            check_near("behind it", &got.rule[behind.clone()], &rule[behind], WIDE);
+        }
+    }
+}
+
+/// A state that doubles with every token, past all that binary16 holds, is
+/// finite and the reference's where no step takes back what has grown. The
+/// model has no decay above one, and its loader none of a file. Where steps do
+/// take it back nothing is promised of a wide pass: its keys and values are
+/// rounded to binary16, and what was rounded of them has grown as well.
+#[test]
+fn a_state_that_grows_is_the_reference_s() {
+    let Some(device) = device() else {
+        return;
+    };
+    let mut rng = Xorshift64Star::new(66);
+    let (rows, heads) = (60, 2);
+    let state = heads * DELTA_KEY * DELTA_VALUE;
+    for floor in [0.0, -0.05] {
+        println!("decays of two at every token, bounded from below by {floor}");
+        let mut x = Recurrent::new(&mut rng, rows, heads);
+        x.alpha.fill(0.0);
+        x.dt.fill(0.0);
+        x.a.fill(1.0);
+        x.check_wide(&device, &mut rng, &[rows], floor);
+        x.beta.fill(-200.0);
+        let got = x.check_wide_from(&device, &mut rng, &[rows], floor, &vec![1.0; state], WIDE);
+        // A bound from below is one from above too, at a decay of one.
+        let want = if floor < 0.0 {
+            1.0
+        } else {
+            2f32.powi(rows as i32)
+        };
+        assert!(got.state.iter().all(|s| (s / want - 1.0).abs() < 1e-4));
+    }
+    println!("now and then a decay above one among others");
+    let mut x = Recurrent::new(&mut rng, rows, heads);
+    x.a.copy_from_slice(&[-0.5, 0.5]);
+    x.check_wide(&device, &mut rng, &[rows], 0.0);
+}
+
+/// What does not fit is refused, and nothing has moved.
+#[test]
+fn a_wide_pass_that_does_not_fit_leaves_the_history() {
+    let Some((stream, k)) = device() else {
+        return;
+    };
+    let mut rng = Xorshift64Star::new(63);
+    let (rows, heads) = (20, 3);
+    let x = Recurrent::new(&mut rng, rows, heads);
+    let on = |x: &[f32]| up(&stream, x);
+    let (q, key, v) = (on(&x.q), on(&x.k), on(&x.v));
+    let (alpha, beta) = (on(&x.alpha), on(&x.beta));
+    let (conv, dt, a) = (on(&x.conv), on(&x.dt), on(&x.a));
+    let before = rng.vec_f32(3 * heads * DELTA_RECORD, -2.0, 2.0);
+    let mut hist = on(&before);
+    let words = NemoKernels::delta_workspace(rows, heads).unwrap();
+    let state = heads * DELTA_KEY * DELTA_VALUE;
+    let out = rows * heads * DELTA_VALUE;
+    let mut run = |rows: usize, [words, state, out]: [usize; 3]| {
+        let zeros = |n: usize| Cuda::alloc_zeros::<f32>(&stream, n).unwrap();
+        let (mut chunks, mut state, mut out) = (zeros(words), zeros(state), zeros(out));
+        let x = DeltaInputs {
+            q: &q,
+            k: &key,
+            v: &v,
+        };
+        let r = DeltaRates {
+            alpha: &alpha,
+            beta: &beta,
+        };
+        let w = DeltaWeights {
+            conv: &conv,
+            dt: &dt,
+            a: &a,
+            decay_min: 0.0,
+        };
+        let of = DeltaCarried {
+            hist: &mut hist,
+            state: &mut state,
+        };
+        let done = k.delta(&stream, x, r, w, of, &mut chunks, &mut out, rows, heads);
+        (done.is_ok(), down(&stream, &hist) == before)
+    };
+    assert_eq!(run(rows, [words - 1, state, out]), (false, true));
+    assert_eq!(run(rows, [words, state - 1, out]), (false, true));
+    assert_eq!(run(rows, [words, state, out - 1]), (false, true));
+    assert_eq!(run(rows + 1, [words, state, out]), (false, true));
+    assert_eq!(run(1_048_561, [words, state, out]), (false, true));
+    assert_eq!(run(usize::MAX, [words, state, out]), (false, true));
+    assert_eq!(run(rows, [words, state, out]), (true, false));
+}
+
+/// Shapes that a narrow pass does not take, which leave everything as it
+/// was, and one that is nothing to do.
+#[test]
+fn a_narrow_pass_that_does_not_fit_leaves_the_history() {
+    let Some((stream, k)) = device() else {
+        return;
+    };
+    let mut rng = Xorshift64Star::new(67);
+    let (rows, heads) = (3, 2);
+    let x = Recurrent::new(&mut rng, rows, heads);
+    let on = |x: &[f32]| up(&stream, x);
+    let (q, key, v) = (on(&x.q), on(&x.k), on(&x.v));
+    let (alpha, beta, gate) = (on(&x.alpha), on(&x.beta), on(&x.gate));
+    let (conv, dt, a, norm) = (on(&x.conv), on(&x.dt), on(&x.a), on(&x.norm));
+    let one = heads * (3 * DELTA_RECORD + DELTA_KEY * DELTA_VALUE);
+    let before = rng.vec_f32(3 * heads * DELTA_RECORD, -2.0, 2.0);
+    let run = |each: &[usize], heads: usize, (at, apart): (usize, usize)| {
+        let mut carried: Vec<_> = each
+            .iter()
+            .map(|_| {
+                (
+                    on(&before),
+                    on(&vec![0.5; x.heads * DELTA_KEY * DELTA_VALUE]),
+                )
+            })
+            .collect();
+        let mut runs: Vec<_> = carried
+            .iter_mut()
+            .zip(each)
+            .map(|((hist, state), &rows)| DeltaRun {
+                of: DeltaCarried { hist, state },
+                rows,
+            })
+            .collect();
+        let mut floats = on(&vec![7.0; 3 * one]);
+        let kept = DeltaKept {
+            floats: &mut floats,
+            at,
+            apart,
+        };
+        let x = DeltaInputs {
+            q: &q,
+            k: &key,
+            v: &v,
+        };
+        let r = DeltaRates {
+            alpha: &alpha,
+            beta: &beta,
+        };
+        let w = DeltaWeights {
+            conv: &conv,
+            dt: &dt,
+            a: &a,
+            decay_min: 0.0,
+        };
+        let g = DeltaGate {
+            gate: &gate,
+            norm: &norm,
+            eps: 1e-5,
+        };
+        let done = k.delta_narrow(
+            &stream,
+            x,
+            r,
+            w,
+            g,
+            &mut runs,
+            Some(kept),
+            None,
+            None,
+            heads,
+        );
+        let mut unmoved = down(&stream, &floats).iter().all(|&v| v == 7.0);
+        unmoved &= carried.iter().all(|(h, _)| down(&stream, h) == before);
+        (done.is_ok(), unmoved)
+    };
+    let fits = (0, one);
+    assert_eq!(run(&[0, 3], heads, fits), (false, true));
+    assert_eq!(run(&[2, 0, 1], heads, fits), (false, true));
+    assert_eq!(run(&[0], heads, fits), (false, true));
+    assert_eq!(run(&[3], heads, (0, one - 4)), (false, true));
+    assert_eq!(run(&[3], heads, (one + 4, one)), (false, true));
+    // The card writes four floats at a time, from a multiple of four on.
+    for off in [1, 2, 3] {
+        assert_eq!(run(&[2], heads, (off, one)), (false, true));
+        assert_eq!(run(&[3], heads, (0, one + off)), (false, true));
+    }
+    assert_eq!(run(&[3], heads, (one, usize::MAX - 3)), (false, true));
+    assert_eq!(run(&[3], heads, (0, 1 << 63)), (false, true));
+    assert_eq!(run(&[3], usize::MAX, fits), (false, true));
+    assert_eq!(run(&[3], 0, fits), (true, true));
+    assert_eq!(run(&[1, 2], heads, fits), (true, false));
+    assert_eq!(run(&[2], heads, (4, 1)), (true, false));
+    assert_eq!(run(&[3], heads, (8, one + 4)), (true, false));
 }
 
 /// What a pass over drafts leaves of a row that stands is what a pass that
@@ -664,19 +1674,7 @@ fn sequences_of_a_narrow_pass_do_not_meet() {
             }
             let mut after = state.clone();
             let (rule, next) = own.reference(rows, -4.0, hist, &mut after);
-            let gated: Vec<f32> = rule
-                .iter()
-                .zip(&own.gate)
-                .map(|(x, g)| x * silu(*g))
-                .collect();
-            let want: Vec<f32> = gated
-                .chunks(DELTA_VALUE)
-                .enumerate()
-                .flat_map(|(i, x)| {
-                    let w = &own.norm[i % heads * DELTA_VALUE..][..DELTA_VALUE];
-                    rms_norm(x, w, 1e-5)
-                })
-                .collect();
+            let want = own.normed(&rule);
             assert!(carried.0 == next, "the history is the last three rows");
             worst = worst.max(error(out, &want)).max(error(&carried.1, &after));
             first += rows;

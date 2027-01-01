@@ -2908,7 +2908,10 @@ into pageable memory, and 0.64 to sample without a top-k, 0.19 with one of 20.
 one card, 2,000 tokens in, three processes, 120 steps of each way in each, ms):
 27.08–27.14 with the token picked on the card; 27.99–28.08 with top-p 0.95 from
 pageable memory and **27.83–27.90** page-locked; 27.80–27.87 and **27.65–27.71**
-under a tool call's grammar. It is faster in each process, by 0.15 to 0.18 ms.
+under a grammar. It is faster in each process, by 0.15 to 0.18 ms. The grammar
+is synthetic, that of a call in Qwen's XML: this model writes its calls in ATEM,
+which no grammar here constrains, so those two are what a mask over its
+vocabulary costs and not what its tool calls do.
 
 **Page-locked memory is cached, not write-combined.** The driver's wrapper
 makes it write-combined (`cudarc`, `alloc_pinned`), which a processor may read
@@ -3497,9 +3500,10 @@ several slots nothing to keep. So the matrices make way instead. Before the
 card is asked for a request's caches, its images' rows or a larger workspace,
 they are dropped from the last until that much is free with 1 GiB beside it,
 they count as free where kept conversations are weighed against a new one, and
-what is dropped is turned into binary16 for each product again. An encoder on
-demand gets the card as it was planned, nothing kept, and so does a server
-whose pieces are under 512 rows, which never reach the library.
+what is dropped is turned into binary16 for each product again until the server
+next starts. An encoder on demand gets the card as it was planned, nothing
+kept, and so does a server whose pieces are under 512 rows, which never reach
+the library.
 
 Served so, `-c 32768 -s 1` with the drafter, against the server from before
 this and before an unread piece stopped early: three alternating pairs of
@@ -5684,6 +5688,7 @@ Each row gives the decisive measurement and why it lost.
 | `muse-glimmer` DFlash2 with each drafted sequence verifying alone, in turn, three at once | `spec_decode.py --parallel 3`, three alternating rounds, five groups: **53.5–54.0 tok/s** aggregate against plain decoding's 81.4–81.5, **0.61–0.71** by group; one sequence's rates unchanged. Each sequence's window is a three-row GEMV pass, about what the plain step of all three costs (1.20 of one row's products), for about 2.3 tokens: three windows in turn are three such passes for seven tokens, where the plain step is one for three. Replaced by drafting only while one sequence decodes (WHY): 0.96–0.99. |
 | `muse-glimmer` batched DFlash2 at four drafts a sequence at N=3 (`--spec-draft-n-max 6`, which three sequences' even share of sixteen rows caps at four) | Same session, three alternating rounds: **97.6–98.2 tok/s** aggregate against three drafts' **104.8–105.6**, every group slower (84.2–116.8 against 93.1–121.9); one sequence at six drafts 1.24–2.29× plain against three's 1.46–2.16, ahead on summary, level on arithmetic, behind on code, list and prose. A fifteen-row pass's products are 74.6 ms against twelve's 63.1 (`bench_muse_mma`, before the wide block); the fourth draft is kept too seldom for that. One round each of fewer: two drafts 78.8–106.3, one 96.8–112.9 (a mean of 103.4 against three's 105.5 in its round, and at one sequence 41.0–49.7 against 51.4–74.9). |
 | `muse-glimmer` tensor-core product in blocks of eight warps for o and down (6,656 outputs), and at four rows or fewer | `bench_muse_mma`, one run each form: o and down **1.02–1.05×** four warps' time at nine to twelve rows and 0.96 at sixteen; at one row o **1.13×**, gate and up 1.05×; at four, 0.94–1.06×. Few outputs in big blocks leave the card short of blocks, and a narrow stage costs little. Those keep four warps (WHY). |
+| `muse-glimmer` prefill contracting only the keys and values of the last layer in a piece nobody samples from, 512 rows of its fused 8,704 | By its operations some 2.6 ms more of a piece of 2,048 than stopping after the whole projection (WHY, "a piece nobody samples from"), and other bits: the library picks its summation order by shape, and after 4,796 tokens in three pieces **201,726 of 202,048** logits differed. A prompt's bits would depend on which of its pieces is sampled from, which prefix reuse relies on not being so. Not timed. |
 | `muse-glimmer` decode GEMV at one row asking for a trip's weights a trip ahead (`nemochonk`'s `npl_one`), the same bits | CUDA events, both forms in one process, IQ4_XS: the products of a step **25.17 → 26.25 ms**, and with eight blocks a processor asked for 24.00 against 23.93 (without the head); o and down 1.15–1.17× the time, qkvg 0.94, gate and up and the head level. Whole steps, 0 of 4 rounds won: 27.54 → **28.50** at 2,048 and 29.19 → 30.22 at 65,536, bounded 27.73 and 29.42. Q4_K: products 26.06 → 27.56, a step of 16 layers 9.72 → 10.24. Q8_0 needs no unpacking and has registers to hold a trip; here they are what puts blocks on a processor, and 6,656 outputs are 416 blocks, which then take a second wave. What qkvg gained was that wave, and is had without the prefetch (WHY, "how many blocks a processor holds"). |
 | `muse-glimmer` IQ4_XS GEMV bounded to four blocks a processor at three rows, as at two and four (WHY) | The narrow bench had it win every shape, a step's products **27.52 → 26.73 ms**; in the model it lost, two sessions: three sequences at 2,048 **30.50 → 30.57 ms** (0 of 5 rounds), a verify pass of three rows **30.44 → 30.59** (0 of 5), and won 0.25% at 65,536. The registers are 127 either way: the bound changes how the same operations are scheduled, and what is in the caches decides which order is better. |
 | The same bound, of three blocks, on the Q4_K GEMV at four rows | `muse-glimmer` gained 0.6% by it, 16 layers requantized and four sequences: 17.16 → 17.06 ms (5 of 5 rounds). `nemochonk` contracts on the same entry, and each of the eight Q4_K shapes in its IQ3_S file was slower alone, by 1.5% (the head) to 10% (9,216 by 3,072); none won more than 1 of 6 rounds. |

@@ -1,4 +1,5 @@
-//! A tool call for a bench to pick tokens in.
+//! A tool call for a bench to pick tokens in: one in Qwen's XML, whatever the
+//! model writes its own in.
 
 use std::sync::Arc;
 
@@ -10,14 +11,15 @@ use llmcuda_grammar::{
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-/// A tool call under way: its grammar, and the tokens that spell its start.
+/// A tool call under way: its grammar, and the tokens that spell its start,
+/// one a byte.
 pub struct Call {
     grammar: Arc<ToolGrammar>,
     start: Vec<i32>,
 }
 
 impl Call {
-    /// Of a tool with one argument that is text.
+    /// Of a tool with one argument that is text, `CallSyntax::Xml`.
     pub fn new(file: &GgufFile) -> Result<Self> {
         let pieces = file.get_string_array("tokenizer.ggml.tokens");
         let pieces: Vec<_> = pieces

@@ -14,13 +14,16 @@ use super::on::muse_glimmer::{HostRow, MuseModel, MusePass, MuseState};
 use super::on::{Device, Stream};
 use super::tool_call::Call;
 
-/// Where a step's token is picked, and from what memory.
+/// Where a step's token is picked, and from what memory. The grammar is that
+/// of a call in Qwen's XML ([`Call`]): this model writes its own calls in
+/// ATEM, which no grammar here constrains, so those two say what a mask over
+/// its vocabulary costs and not what its tool calls do.
 const WAYS: [&str; 5] = [
     "on the card",
     "sampled from ordinary memory",
     "sampled from page-locked",
-    "constrained from ordinary",
-    "constrained from page-locked",
+    "constrained (synthetic Qwen XML call) from ordinary",
+    "constrained (synthetic Qwen XML call) from page-locked",
 ];
 
 /// The token ids in `text`, between spaces. Refused where there are none, for

@@ -27,6 +27,10 @@ pub struct RoutingDecision {
 /// entries, select the top `k` by softmax probability, then renormalize
 /// those `k` weights to sum to `1.0`.
 ///
+/// The experts selected are distinct whatever the logits are. A row with a
+/// NaN, a `+inf` or nothing but `-inf` in it has no softmax; it selects the
+/// first `k` experts at equal weights.
+///
 /// # Panics
 /// If `logits` is empty, `k` is zero, or `k > logits.len()`.
 pub fn route_token(logits: &[f32], k: usize) -> RoutingDecision {
@@ -63,9 +67,8 @@ pub fn route_token(logits: &[f32], k: usize) -> RoutingDecision {
     let weights: Vec<f32> = if selected_sum > 0.0 {
         ranked.iter().map(|&(_, p)| p / selected_sum).collect()
     } else {
-        // All-zero probability mass among the selected set cannot happen
-        // with a real softmax (every entry is > 0), but guard division by
-        // zero defensively rather than propagate NaN.
+        // No softmax: every probability is a NaN, and the ranking above left
+        // them in their order.
         vec![1.0 / k as f32; k]
     };
 
@@ -156,6 +159,27 @@ mod tests {
         ids.sort_unstable();
         ids.dedup();
         assert_eq!(ids.len(), k);
+    }
+
+    #[test]
+    fn a_row_with_no_softmax_selects_the_first_experts_evenly() {
+        let (nan, inf) = (f32::NAN, f32::INFINITY);
+        for logits in [
+            [1.0, nan, 3.0, 2.0],
+            [nan; 4],
+            [1.0, 2.0, inf, 3.0],
+            [inf; 4],
+            [-inf; 4],
+            [-inf, nan, inf, 0.0],
+        ] {
+            let decision = route_token(&logits, 2);
+            assert_eq!(decision.expert_ids, [0, 1], "{logits:?}");
+            assert_eq!(decision.weights, [0.5, 0.5], "{logits:?}");
+        }
+        // Some of them `-inf` is a softmax.
+        let decision = route_token(&[-inf, 1.0, -inf, 2.0], 3);
+        assert_eq!(decision.expert_ids, [3, 1, 0]);
+        assert_eq!(decision.weights[2], 0.0);
     }
 
     #[test]

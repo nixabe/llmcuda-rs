@@ -298,7 +298,31 @@ fn check_triple_case(
     num_tokens: usize,
     int8: Option<&Tolerance>,
 ) {
+    let mut rng = Xorshift64Star::new(0x0F17_0005);
+    let logits: Vec<Vec<f32>> = (0..num_tokens)
+        .map(|_| rng.vec_f32(EXPERTS, -1.0, 1.0))
+        .collect();
+    check_routed_case(
+        [gate_quant, up_quant, down_quant],
+        label,
+        force_community,
+        g,
+        &logits,
+        int8,
+    );
+}
+
+/// A case whose tokens, a row of `logits` each, are routed by them.
+fn check_routed_case(
+    [gate_quant, up_quant, down_quant]: [ExpertQuant; 3],
+    label: &str,
+    force_community: bool,
+    g: MoeGeometry,
+    logits: &[Vec<f32>],
+    int8: Option<&Tolerance>,
+) {
     let Some(ctx) = device() else { return };
+    let (num_tokens, num_experts, top_k) = (logits.len(), g.num_experts, g.experts_per_token);
     let (max_tokens, intermediate) = (g.max_tokens, g.intermediate);
     let stream = Cuda::default_stream(&ctx);
     let mut kernels = MoeKernels::new(&ctx, g).expect("kernels compile for sm_75");
@@ -325,9 +349,9 @@ fn check_triple_case(
     let mut buffers = kernels.buffers(&stream).expect("buffers allocate");
 
     // --- weights ----------------------------------------------------------
-    let gate_src = stack(0x6A7E_0001, EXPERTS, intermediate, HIDDEN);
-    let up_src = stack(0x0BE0_0002, EXPERTS, intermediate, HIDDEN);
-    let down_src = stack(0xD0E0_0003, EXPERTS, HIDDEN, intermediate);
+    let gate_src = stack(0x6A7E_0001, num_experts, intermediate, HIDDEN);
+    let up_src = stack(0x0BE0_0002, num_experts, intermediate, HIDDEN);
+    let down_src = stack(0xD0E0_0003, num_experts, HIDDEN, intermediate);
 
     let (gate_bytes, gate_ref) = pack(gate_quant, &gate_src);
     let (up_bytes, up_ref) = pack(up_quant, &up_src);
@@ -337,7 +361,7 @@ fn check_triple_case(
     let nonzero = gate_ref.iter().filter(|v| **v != 0.0).count();
     println!(
         "{label}: {} experts, gate |w| max {amax:.4e}, {:.1}% non-zero",
-        EXPERTS,
+        num_experts,
         100.0 * nonzero as f64 / gate_ref.len() as f64,
     );
     assert!(amax > 0.0, "{label}: requantized gate stack is all zeros");
@@ -362,12 +386,8 @@ fn check_triple_case(
     flat_hidden.resize(max_tokens * HIDDEN, 0.0);
     let d_hidden = Cuda::upload(&stream, &flat_hidden).expect("upload hidden");
 
-    let mut rng = Xorshift64Star::new(0x0F17_0005);
-    let logits: Vec<Vec<f32>> = (0..num_tokens)
-        .map(|_| rng.vec_f32(EXPERTS, -1.0, 1.0))
-        .collect();
     let mut flat_logits: Vec<f32> = logits.concat();
-    flat_logits.resize(max_tokens * EXPERTS, 0.0);
+    flat_logits.resize(max_tokens * num_experts, 0.0);
     let d_logits = Cuda::upload(&stream, &flat_logits).expect("upload logits");
 
     let mut d_out = Cuda::alloc_zeros::<f32>(&stream, max_tokens * HIDDEN).expect("out allocates");
@@ -418,7 +438,7 @@ fn check_triple_case(
     let d_poison = Cuda::upload(&stream, &poison).expect("upload poison");
     forward(&mut buffers, max_tokens, &d_poison);
     let left = Cuda::download(&stream, buffers.partial()).expect("partials back");
-    let pairs = max_tokens * TOP_K * HIDDEN;
+    let pairs = max_tokens * top_k * HIDDEN;
     assert!(
         int8.is_some_and(|_| !runs_fp16(gate_quant, up_quant, down_quant))
             || left[..pairs].iter().all(|x| !x.is_finite()),
@@ -429,8 +449,18 @@ fn check_triple_case(
     let got = Cuda::download(&stream, &d_out).expect("out back");
 
     // --- reference over the dequantized weights ---------------------------
-    let routing = route_batch(&logits, TOP_K);
-    let experts: Vec<ExpertWeights> = (0..EXPERTS)
+    let routing = route_batch(logits, top_k);
+    let ids = Cuda::download(&stream, buffers.topk_ids()).expect("ids back");
+    for (t, decision) in routing.iter().enumerate() {
+        let routed = ids[t * top_k..][..top_k].iter().map(|&e| e as u32);
+        assert!(
+            routed.eq(decision.expert_ids.iter().copied()),
+            "{label}, token {t}: routed to {:?}, not {:?}",
+            &ids[t * top_k..][..top_k],
+            decision.expert_ids
+        );
+    }
+    let experts: Vec<ExpertWeights> = (0..num_experts)
         .map(|e| {
             let gu = intermediate * HIDDEN;
             let dn = HIDDEN * intermediate;
@@ -490,6 +520,89 @@ fn the_community_formats_match_the_reference_on_the_tensor_cores() {
                 Some(&INT8_GATE),
             );
         }
+    }
+}
+
+/// Router logits of `rows` tokens most of which have no softmax, a kind
+/// after another from kind `first` on: a NaN among finite ones, a `+inf`, a
+/// real row, nothing but `-inf`, nothing but NaN.
+fn logits_without_a_softmax(rows: usize, first: usize, experts: usize) -> Vec<Vec<f32>> {
+    let mut rng = Xorshift64Star::new(0x0F17_0006);
+    (first..first + rows)
+        .map(|t| {
+            let mut row = rng.vec_f32(experts, -1.0, 1.0);
+            match t % 5 {
+                0 => row[t % experts] = f32::NAN,
+                1 => row[t % experts] = f32::INFINITY,
+                2 => {}
+                3 => row.fill(f32::NEG_INFINITY),
+                _ => row.fill(f32::NAN),
+            }
+            row
+        })
+        .collect()
+}
+
+/// A token whose router logits are not all numbers is routed to experts there
+/// are, each once, like any other: the kernels read an expert's weights at
+/// its id, and the one of them that writes its pairs' rows over the last
+/// pass's without clearing them has to be given every pair. The rows are
+/// those of a pass of infinities before, as in every case here.
+#[test]
+fn a_token_with_no_softmax_reaches_experts_that_are_there() {
+    use ExpertQuant::{Iq4Xs, Q4K, Q5K, Q6K, Q8_0};
+    for (formats, label) in [
+        ([Iq4Xs, Iq4Xs, Q4K], "iq4_xs/iq4_xs/q4_K"),
+        ([Q4K, Q5K, Q6K], "q4_K/q5_K/q6_K"),
+        ([Q6K, Q6K, Q8_0], "q6_K/q6_K/q8_0"),
+    ] {
+        for (max_tokens, num_tokens) in [(1usize, 1usize), (3, 3), (8, 6), (8, 8)] {
+            for first in 0..5 {
+                check_routed_case(
+                    formats,
+                    &format!("{label} n={num_tokens}/{max_tokens}, no softmax from {first}"),
+                    false,
+                    geometry_at(max_tokens),
+                    &logits_without_a_softmax(num_tokens, first, EXPERTS),
+                    None,
+                );
+            }
+        }
+        for (max_tokens, num_tokens, block_size) in
+            [(64usize, 48usize, 32usize), (64, 64, 32), (160, 140, 64)]
+        {
+            check_routed_case(
+                formats,
+                &format!("{label} n={num_tokens}/{max_tokens} block {block_size}, no softmax"),
+                false,
+                geometry_with(max_tokens, block_size),
+                &logits_without_a_softmax(num_tokens, 0, EXPERTS),
+                Some(&INT8_GATE),
+            );
+        }
+    }
+}
+
+/// The same where a narrow pass lays its table in pair order, which it does
+/// of no more pairs than there are experts: eight tokens of eight pairs,
+/// every one the same row, so that they name the same experts. More of them
+/// would name one than a block has slots, were a token's own not distinct.
+#[test]
+fn a_batch_with_no_softmax_shares_its_experts_blocks() {
+    let g = MoeGeometry {
+        num_experts: 64,
+        experts_per_token: 8,
+        ..geometry_at(8)
+    };
+    for kind in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        check_routed_case(
+            [ExpertQuant::Q4K; 3],
+            &format!("q4_K, eight rows of {kind}"),
+            false,
+            g,
+            &vec![vec![kind; 64]; 8],
+            None,
+        );
     }
 }
 

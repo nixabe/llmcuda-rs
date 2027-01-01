@@ -5284,7 +5284,10 @@ rounding of the same fp32, bit for bit
 (`qwen4_cuda_kernels_differential.rs`), and the logits after 32,768 positions are
 the bits they were. That a partial row is never read unwritten is held by
 running each pass of `moe_quant_formats_differential.rs` after one of infinities:
-a kernel made to skip one pair fails it.
+a kernel made to skip one pair fails it. It asks of the router that every pair
+names an expert there is, whatever its logits are: a row with a NaN or a `+inf`
+in it, or of nothing but `-inf`, has no softmax, and takes the first experts at
+equal weights.
 
 Two more are of the arithmetic's shape. The experts' tensor-core blocks carry
 up to 64 tokens and an expert's last is part full; no more than half full, it

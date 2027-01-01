@@ -433,6 +433,73 @@ fn an_exact_tie_across_every_expert_resolves_to_the_lowest_indices() {
     println!("all-equal logits resolve to experts {expected:?} on every run");
 }
 
+/// Logits that are not all numbers have no softmax. The experts are distinct
+/// and there, the reference's, and the other rows are routed as without
+/// them: by the batch's kernel, and by the one that routes a decode step.
+#[test]
+fn a_row_with_no_softmax_routes_to_experts_that_are_there() {
+    let Some(ctx) = device() else { return };
+    let (nan, inf) = (f32::NAN, f32::INFINITY);
+    let g = geometry();
+    let (mut live, _) = router_logits(&g, ROUTE_SEED);
+    let n = g.num_experts;
+    live[0][n - 1] = nan;
+    live[1][0] = nan;
+    live[2][37] = inf;
+    live[3].fill(inf);
+    live[4].fill(-inf);
+    live[5].fill(nan);
+    live[6][5] = -nan;
+    // A softmax, of fewer experts than are selected.
+    live[7].fill(-inf);
+    live[7][200] = 1.0;
+    live[7][3] = 2.0;
+    live.truncate(12);
+    let reference = route_batch(&live, g.experts_per_token);
+    let first: Vec<u32> = (0..g.experts_per_token as u32).collect();
+    for decision in &reference[..7] {
+        assert_eq!(decision.expert_ids, first);
+    }
+    assert_eq!(reference[7].expert_ids[..3], [3, 200, 0]);
+
+    let stream = Cuda::default_stream(&ctx);
+    let check = |rows: &[Vec<f32>], want: &[RoutingDecision], max_tokens: usize| {
+        let g = MoeGeometry { max_tokens, ..g };
+        let kernels = MoeKernels::new(&ctx, g).expect("compiles");
+        let mut buffers = kernels.buffers(&stream).expect("buffers");
+        let mut flat = rows.concat();
+        flat.resize(max_tokens * n, nan);
+        let d_logits = Cuda::upload(&stream, &flat).expect("upload");
+        kernels
+            .set_valid_tokens(&stream, &mut buffers, rows.len())
+            .expect("valid_tokens");
+        // One token is routed and dispatched by one kernel, more by two.
+        kernels
+            .route_and_dispatch(&stream, &mut buffers, &d_logits, [ExpertQuant::Q4_0; 3])
+            .expect("route");
+        let ids = Cuda::download(&stream, buffers.topk_ids()).expect("ids back");
+        let weights = Cuda::download(&stream, buffers.topk_weights()).expect("weights back");
+        let slots = Cuda::download(&stream, buffers.sorted_token_ids()).expect("slots back");
+        for (t, decision) in want.iter().enumerate() {
+            let got = device_ids_for(&ids, t, g.experts_per_token);
+            assert_eq!(got, decision.expert_ids, "row {t} of {max_tokens}");
+            let got = &weights[t * g.experts_per_token..][..g.experts_per_token];
+            for (got, want) in got.iter().zip(&decision.weights) {
+                assert!((got - want).abs() < 1e-6, "row {t}: {got} against {want}");
+            }
+        }
+        // And every pair has one slot of the table.
+        let pairs = (rows.len() * g.experts_per_token) as i32;
+        let mut placed: Vec<i32> = slots.into_iter().filter(|&s| s < pairs).collect();
+        placed.sort_unstable();
+        assert!(placed.into_iter().eq(0..pairs), "{max_tokens} rows at most");
+    };
+    check(&live, &reference, MAX_TOKENS);
+    for (row, want) in live.iter().zip(&reference) {
+        check(std::slice::from_ref(row), std::slice::from_ref(want), 1);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // (b) dispatch tables
 // ---------------------------------------------------------------------------

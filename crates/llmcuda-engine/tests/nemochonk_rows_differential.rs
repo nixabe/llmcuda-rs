@@ -1117,6 +1117,151 @@ fn tokens_of_any_size_are_each_exact_for_their_own() {
     }
 }
 
+/// Steps at a rate that binary16 has as nothing, 2.8e-8, behind one at a rate
+/// of 1e-3: that one leaves a state far smaller than the root of its rate says
+/// it may be at most, beside which the others are not nothing.
+#[test]
+fn a_small_step_s_state_is_not_taken_for_a_larger_one() {
+    let Some(device) = device() else {
+        return;
+    };
+    let mut rng = Xorshift64Star::new(73);
+    let rows = 32;
+    let mut x = Recurrent::along_one_key(&mut rng, rows);
+    x.step((0, 0), 1_000.0, -6.9);
+    for row in rows / 2..rows {
+        for of in 0..DELTA_STEPS {
+            x.step((row, of), 16_000.0, -17.4);
+        }
+    }
+    let start = vec![0.0; DELTA_KEY * DELTA_VALUE];
+    for passes in [&[rows][..], &[rows / 2, rows / 2]] {
+        let got = x.check_wide_from(&device, &mut rng, passes, 0.0, &start, WIDE);
+        check_along_the_key(&got.state, 1.028_08);
+    }
+}
+
+/// Steps of one small rate at every token of a pass: whatever is rounded of
+/// them is rounded the same way in every chunk, and must not add up to more of
+/// what they give than it is of one. By themselves, and beside steps of an
+/// ordinary size along another key, for which alone no chunk would be walked.
+#[test]
+fn what_is_rounded_of_a_small_rate_does_not_add_up() {
+    let Some(device) = device() else {
+        return;
+    };
+    let mut rng = Xorshift64Star::new(74);
+    let rows = 2048;
+    let betas = [
+        -20.0f32, -17.4, -17.1, -16.5, -14.0, -11.0, -9.8, -9.6, -8.6, -7.0,
+    ];
+    for (beside, beta) in [false, true]
+        .into_iter()
+        .flat_map(|b| betas.map(|r| (b, r)))
+    {
+        let mut x = Recurrent::along_one_key(&mut rng, rows);
+        x.step((0, 0), 1_000.0, -6.9);
+        for row in 1..rows {
+            for of in 0..DELTA_STEPS {
+                x.step((row, of), 127.0, beta);
+            }
+            if beside {
+                x.step((row, 1), 1.0, 0.0);
+                let key = &mut x.k[(row * DELTA_STEPS + 1) * DELTA_KEY..][..DELTA_KEY];
+                key[0] = 0.0;
+                key[1] = 1_000.0;
+            }
+        }
+        println!(
+            "{rows} rows at the rate {:.2e}, others beside: {beside}",
+            sigmoid(beta)
+        );
+        let start = vec![0.0; DELTA_KEY * DELTA_VALUE];
+        let got = x.check_wide_from(&device, &mut rng, &[rows], 0.0, &start, WIDE);
+        let first = f64::from(silu(1_000.0) * sigmoid(-6.9));
+        let steps = (rows - 1) * (DELTA_STEPS - usize::from(beside));
+        let left = (1.0 - f64::from(sigmoid(beta))).powi(steps as i32);
+        let want = 127.0 + (first - 127.0) * left;
+        for column in got.state.chunks(DELTA_KEY) {
+            let off = |got: f32, want: f64| (f64::from(got) / want - 1.0).abs();
+            assert!(
+                off(column[0], want) < f64::from(WIDE.0),
+                "{} and not {want}",
+                column[0]
+            );
+            let other = f64::from(silu(1.0));
+            assert!(
+                !beside || off(column[1], other) < f64::from(WIDE.0),
+                "{}",
+                column[1]
+            );
+            let rest = 1 + usize::from(beside);
+            assert!(column[rest..].iter().all(|&s| s == 0.0));
+        }
+    }
+}
+
+/// A bound of the state that has grown past it takes no chunk for one that it
+/// is not. Every chunk here has a step that gives the state 0.3 of a far larger
+/// value, each time one that would just be near enough to what the bound has
+/// come to if it were the state; and then there are steps of an ordinary size.
+#[test]
+fn a_bound_past_the_state_does_not_grow_from_itself() {
+    let Some(device) = device() else {
+        return;
+    };
+    let mut rng = Xorshift64Star::new(75);
+    let steps = [
+        (1.0e+03f32, -6.9f32),
+        (3.1e+08, -20.8),
+        (8.2e+13, -33.2),
+        (2.2e+19, -45.7),
+        (5.6e+24, -58.2),
+        (1.5e+30, -70.7),
+        (1.0, -3.0),
+        (3.0, -2.0),
+    ];
+    let rows = 16 * steps.len();
+    for each in [0, 7, 15] {
+        let mut x = Recurrent::along_one_key(&mut rng, rows);
+        let mut want = 0.0f64;
+        for (chunk, (value, beta)) in steps.into_iter().enumerate() {
+            x.step((chunk * 16 + each, 1), value, beta);
+            want += (f64::from(silu(value)) - want) * f64::from(sigmoid(beta));
+        }
+        println!("at row {each} of every chunk, to {want:.4}");
+        let start = vec![1.0; DELTA_KEY * DELTA_VALUE];
+        let got = x.check_wide_from(&device, &mut rng, &[rows], 0.0, &start, WIDE);
+        check_along_the_key(&got.state, want as f32);
+    }
+}
+
+/// Chunks that are all just near enough to be taken at once, with a large value
+/// at a small rate beside an ordinary step at every token. They take the bound
+/// of a state of one to 30,000 within a pass, and nothing of its bits.
+#[test]
+fn a_bound_far_past_the_state_takes_no_bits_of_it() {
+    let Some(device) = device() else {
+        return;
+    };
+    let mut rng = Xorshift64Star::new(76);
+    let rows = 2048;
+    for (large, beta) in [(4e5f32, -13.8f32), (1e5, -12.4), (3e6, -18.5)] {
+        let mut x = Recurrent::along_one_key(&mut rng, rows);
+        for row in 0..rows {
+            x.step((row, 0), 1.0, 0.0);
+            x.step((row, 1), large, beta);
+        }
+        println!("{large:e} at the rate {:.1e} at every token", sigmoid(beta));
+        let start = vec![0.0; DELTA_KEY * DELTA_VALUE];
+        x.check_wide_from(&device, &mut rng, &[rows], 0.0, &start, WIDE);
+        // And for keys of any direction.
+        let any = Recurrent::new(&mut rng, rows, 1);
+        (x.q, x.k) = (any.q, any.k);
+        x.check_wide_from(&device, &mut rng, &[rows], 0.0, &start, WIDE);
+    }
+}
+
 /// Many small steps along one key add up to more than any of them gives: the
 /// state they leave is within what the kernel takes it to be at most.
 #[test]

@@ -15,9 +15,10 @@
 //
 // and a read's output is `-d_i`. All but `S k_i` is the chunk's own: `d` is a
 // triangular system's, whose inverse is taken here. No entry of it is above
-// one, for a step only ever takes something of the state away. Every decay is
-// a product of tokens' own, never a quotient or a difference of their
-// logarithms: one of e^-50000 is among them.
+// one, for a step only ever takes something of the state away; nor above two
+// without the power of two in a step's rate (`nc_size`). Every decay is a
+// product of tokens' own, never a quotient or a difference of their logarithms:
+// one of e^-50000 is among them.
 //
 // A chunk is two halves of eight tokens. Each half has an inverse, and between
 // them is a product: two of 24 steps are a third of the work of one of 48.
@@ -27,11 +28,11 @@
 // rounded: here a token's values of a step by one of their own, and in the
 // chain what a warp reads and makes by some of the chunk's.
 //
-// Keys are not above one, and with decays that are not either no entry of an
-// inverse is. The model has no other decays: its weights are refused if they
-// could make one. A chunk that has one, or whose tokens are too far from each
-// other in size for one power of two (`NC_APART`), the chain takes a token at a
-// time in fp32; for that it has the tokens' own decays and rates.
+// That is with decays that are not above one. The model has no other: its
+// weights are refused if they could make one. A chunk that has one, or whose
+// tokens are too far from each other in size for one power of two (`NC_APART`),
+// the chain takes a token at a time in fp32; for that it has the tokens' own
+// decays and rates.
 //
 // What it takes then are still these keys and values, in binary16. That is
 // enough where no decay is above one: what is rounded of a step is never more
@@ -48,10 +49,9 @@
 #define NC_FROM 5248    // the state's decay from the start to a token,
 #define NC_TO 5264      // and from the token to the end
 #define NC_LEFT (NC_FROM + NC_T - 1)  // and over all of it
-#define NC_TOP 5280     // the largest of its values,
-#define NC_AFTER 5281   // and of what they can leave at its end
-#define NC_LEAST 5282   // between what bounds of the state before it
-#define NC_MOST 5283    // it is taken at once
+#define NC_TOP 5280     // the most that its steps can add to the state's norm,
+#define NC_AFTER 5281   // and what is left of that at its end
+#define NC_MOST 5282    // up to what bound of the state before it is taken at once
 #define NC_OWN 5284     // each token's own,
 #define NC_RATE 5300    // its rates, [ND_R][NC_T],
 #define NC_BACK 5348    // and what takes its values back, the same: 0 at a rate of 0
@@ -82,12 +82,22 @@ __device__ __forceinline__ int nc_under(float x) {
 }
 __device__ __forceinline__ float nc_power(int e) { return __int_as_float((127 + e) << 23); }
 
-// How many times the state that is left at a token a chunk may work with at
+// The power of two in a rate. A step's column of an inverse has its rate for a
+// factor, which may be far under what binary16 has: 2.8e-8 is nothing there, and
+// what is rounded of such a one is the same way off in every chunk. So the
+// column has the rest of it, which is one to two, and in the chain the step's
+// difference has this. It is 0 for a rate under what is a normal float.
+__device__ __forceinline__ float nc_size(float rate) {
+    return __int_as_float(__float_as_int(rate) & 0x7f800000);
+}
+
+// How many times what the state can be at a token a chunk may work with at
 // most, for it to be taken at once. An inverse has its entries in binary16,
 // whose smallest is 2^-24 and which is as exact as it gets from 2^-14 on: what
 // is rounded of them is then no more than it is of everything else.
 #define NC_APART 1024.0f
-// The most that may be of a state or of eight values, for the same.
+// The most that may be of a state or of eight times what a step can add to it,
+// for the same.
 #define NC_LARGE 1e36f
 // What is not above a chunk's differences and corrections, nor above the state
 // that it leaves, from a bound of a column's norm and one of a value: the norm
@@ -291,25 +301,24 @@ extern "C" __global__ void __launch_bounds__(256, 2) nemo_chunk(
     if (warp == 2) {
         // A lane a token again. What a step goes to at a rate of 0 is not
         // there, and may be anything: what takes it back is 0 too. Of the
-        // others there is the value itself, what the step gives the state of
-        // it, and what it can add to the state's norm.
+        // others there is what the step gives the state, and what it can add to
+        // the state's norm at most.
         //
         // No loop is unrolled: the two warps that go on are at it for longer,
         // and wait for their instructions when there are more of others.
         const int t = lane % NC_T;
-        float top = 0.0f, given = 0.0f, after = 0.0f;
+        float top = 0.0f, given = 0.0f;
 #pragma unroll 1
         for (int s = 0; s < ND_R; ++s) {
             const float value = tops[s][t], of = rate[s][t];
             if (of > 0.0f) {
-                top = fmaxf(top, value);
+                top = fmaxf(top, value * sqrtf(of));
                 given = fmaxf(given, value * of);
-                after = fmaxf(after, value * sqrtf(of));
             } else if (lane < NC_T) {
                 ((float*)mine)[NC_BACK + s * NC_T + t] = 0.0f;
             }
         }
-        after *= since[t][NC_T - 1];
+        float after = top * since[t][NC_T - 1];
         // What is left at a token of all that was given up to it: of twice as
         // many tokens a time.
         float stands = given;
@@ -322,34 +331,32 @@ extern "C" __global__ void __launch_bounds__(256, 2) nemo_chunk(
         }
         // With `held` the bound of the state before the chunk, that works with
         // `NC_BOUND(start[0] held, top)` at most, and at the token the state
-        // can be `NC_BOUND(start[t] held, stands)`. The one is not over NC_APART
-        // times the other where `over <= room held`: a bound of `held` from
-        // below or from above for a token, and so one of each for all.
-        const float room = NC_APART * start[t] - start[0];
-        const float over = NC_BOUND(0.0f, top - NC_APART * stands);
-        float least = room >= 0.0f && over > 0.0f ? over / room : 0.0f;
-        float most = room < 0.0f ? fminf(over / room, NC_LARGE) : NC_LARGE;
+        // can be `NC_BOUND(start[t] held, stands)`. The one is to be no more
+        // than NC_APART times the other: of what the steps add by itself, for
+        // `held` may be far above the state and is no reason to take a chunk;
+        // and then of both, which is a bound of `held` from above or none.
+        const float room = start[0] - NC_APART * start[t];
+        const float spare = NC_BOUND(0.0f, NC_APART * stands - top);
+        float most = room > 0.0f ? fminf(spare / room, NC_LARGE) : NC_LARGE;
         // No `held` at all, where there are no bounds.
-        if (peak > 1.0f || NC_BOUND(0.0f, top) > NC_LARGE) most = -1.0f;
+        if (!(spare >= 0.0f) || peak > 1.0f || NC_BOUND(0.0f, top) > NC_LARGE) most = -1.0f;
 #pragma unroll 1
-        for (int o = 1; o < NC_T; o <<= 1) {
-            least = fmaxf(least, __shfl_xor_sync(0xffffffff, least, o));
+        for (int o = 1; o < NC_T; o <<= 1)
             most = fminf(most, __shfl_xor_sync(0xffffffff, most, o));
-        }
         if (lane == 0) {
             ((float*)mine)[NC_TOP] = top;
             ((float*)mine)[NC_AFTER] = after;
-            ((float*)mine)[NC_LEAST] = least;
             ((float*)mine)[NC_MOST] = most;
         }
     }
     if (warp >= 2) return;
-    // The inverses, a column a lane: a step's, at its rate. Of the 64 lanes
-    // the last sixteen have none, and go through it with zeros. `y` holds the
-    // turns from the one at hand on.
+    // The inverses, a column a lane: a step's, at its rate but for `nc_size`.
+    // Of the 64 lanes the last sixteen have none, and go through it with zeros.
+    // `y` holds the turns from the one at hand on.
     const int column = threadIdx.x % NC_HALF, half = (threadIdx.x / NC_HALF) & 1;
     const int s = threadIdx.x / NC_T;
-    const float own = s < ND_R ? rate[s][NC_HALF * half + column] : 0.0f;
+    const float of = s < ND_R ? rate[s][NC_HALF * half + column] : 0.0f;
+    const float own = nc_size(of) > 0.0f ? of / nc_size(of) : 0.0f;
     float y[NC_TURNS * NC_HALF];
 #pragma unroll
     for (int i = 0; i < NC_TURNS * NC_HALF; ++i) y[i] = 0.0f;

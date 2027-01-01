@@ -10,7 +10,8 @@
 // is
 //
 //   P = S K^T              what the state holds for every turn's key, 128 mma
-//   X = V - F P            what the values are off by
+//   X = B (V - F P)        what the values are off by, times their steps' rates
+//                          but for what of those is in T (`nc_size`)
 //   D = X T                each half's corrections, and the first's in the
 //                          second's X between them, 36
 //   S = left S + (D to) K  96
@@ -28,14 +29,14 @@
 // `(1 - b) p^2 + b v^2`: it adds no more than `b v^2` to the square of the
 // column's norm. It may well add more than `b v` to the norm of a state that
 // other steps have left, as many small ones along one key do. Let `held` be
-// the most that a column's norm can be before a chunk, `top` the largest value
-// that it goes to and `first` the decay up to its first token. With no decay
-// above one, no difference and no correction is above
+// the most that a column's norm can be before a chunk, `top` the largest
+// `sqrt(b) v` of its steps and `first` the decay up to its first token. With no
+// decay above one, no difference, for it has its rate, and no correction is above
 //
 //   first held + sqrt(steps) top + top.
 //
-// With the chunk's own decay `left`, and `after` the largest `sqrt(b) v` as it
-// has decayed at the end, nothing that is added to the state is above
+// With the chunk's own decay `left`, and `after` the largest `sqrt(b) v` as it has
+// decayed at the end, nothing that is added to the state is above
 //
 //   left held + sqrt(steps) after + after,
 //
@@ -50,8 +51,15 @@
 // can be at any of the chunk's tokens, the chunk is walked: a token at a time,
 // in fp32. So is one with a decay above one, where neither bound holds. What a
 // state can be at a token is, of `held` and of what each step has given it, `b
-// v`, the most that is left there; `nemo_chunk` has made of it which `held` a
-// chunk is taken at once for.
+// v`, the most that is left there.
+//
+// `held` is only ever a bound, and grows by more than the state does: a step to
+// 1,000 at the rate 1/1,000 gives a state of 1, and a bound of 227. To measure
+// the state instead is 12 us of 270. So it is no reason to take a chunk at once:
+// the steps alone have to be near enough to each other at every token, and then
+// `nemo_chunk` says up to which `held` the decays are too. What such a chunk adds
+// to the bound is at most NC_GROWS NC_APART times what a step of it gives the
+// state, and for that binary16 has the room.
 //
 // What is read at a token is then within 2^-10 of that, and so is the state
 // that is left. If steps undo each other there may be less of a state than it
@@ -218,8 +226,8 @@ extern "C" __global__ void __launch_bounds__(256) nemo_chain(
         if (brings) {
             if (c + 1 < count) bring(c + 1);
         } else {
-            // Not a number is neither.
-            if (my.held >= own[NC_LEAST] && my.held <= own[NC_MOST]) {
+            // Not a number is not under it either.
+            if (my.held <= own[NC_MOST]) {
                 const float left = own[NC_LEFT];
                 const float first = NC_BOUND(own[NC_FROM] * my.held, own[NC_TOP]);
                 const float then = NC_BOUND(left * my.held, own[NC_AFTER]);
@@ -276,9 +284,12 @@ extern "C" __global__ void __launch_bounds__(256) nemo_chain(
                     o[half][2] = read[2] * f0;
                     o[half][3] = read[3] * f1;
                     // Three turns' sums and the read's, of eight steps of a kind.
-                    const auto solve = [&](const float(&z)[4], const unsigned* of, float(&r0)[4],
-                                           float(&r1)[4], float(&r2)[4]) {
-                        const unsigned a0 = nc_pack(z[0], z[1]), a1 = nc_pack(z[2], z[3]);
+                    // Each token's are taken times one of `by`.
+                    const auto solve = [&](const float(&z)[4], const float(&by)[2],
+                                           const unsigned* of, float(&r0)[4], float(&r1)[4],
+                                           float(&r2)[4]) {
+                        const unsigned a0 = nc_pack(z[0] * by[0], z[1] * by[1]);
+                        const unsigned a1 = nc_pack(z[2] * by[0], z[3] * by[1]);
                         na_mma(r0, a0, a1, of[0]);
                         na_mma(r1, a0, a1, of[ND_R * 32]);
                         na_mma(r2, a0, a1, of[2 * ND_R * 32]);
@@ -287,13 +298,16 @@ extern "C" __global__ void __launch_bounds__(256) nemo_chain(
                     if (half)
 #pragma unroll
                         for (int k = 0; k < ND_R; ++k)
-                            solve(y[k], tri + (NC_TURNS * ND_R + k) * 32, x[1], x[3], x[5]);
+                            solve(y[k], {1.0f, 1.0f}, tri + (NC_TURNS * ND_R + k) * 32, x[1],
+                                  x[3], x[5]);
 #pragma unroll
                     for (int n = 0; n < ND_R; ++n) y[n][0] = y[n][1] = y[n][2] = y[n][3] = 0.0f;
 #pragma unroll
-                    for (int k = 0; k < ND_R; ++k)
-                        solve(x[2 * k + half], tri + (half * 2 * NC_TURNS * ND_R + k) * 32, y[0],
-                              y[1], y[2]);
+                    for (int k = 0; k < ND_R; ++k) {
+                        const float* rate = own + NC_RATE + k * NC_T + t;
+                        solve(x[2 * k + half], {nc_size(rate[0]), nc_size(rate[1])},
+                              tri + (half * 2 * NC_TURNS * ND_R + k) * 32, y[0], y[1], y[2]);
+                    }
                     const float t0 = own[NC_TO + t] * out0 * out1;
                     const float t1 = own[NC_TO + t + 1] * out0 * out1;
 #pragma unroll

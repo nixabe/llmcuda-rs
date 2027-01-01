@@ -1081,6 +1081,9 @@ fn tokens_of_any_size_are_each_exact_for_their_own() {
             let mut state = start.clone();
             let (rule, _) = x.reference(rows, 0.0, &hist, &mut state);
             let got = x.device(&device, (&[rows], false), 0.0, &hist, &start);
+            // `f32::max` below passes over what is no number.
+            assert!(got.rule.iter().all(|v| v.is_finite()), "the output");
+            assert!(got.state.iter().all(|v| v.is_finite()), "the state");
             for head in 0..heads {
                 // The state's largest column, and what steps give of a value.
                 let columns = start[head * DELTA_VALUE * DELTA_KEY..].chunks(DELTA_KEY);

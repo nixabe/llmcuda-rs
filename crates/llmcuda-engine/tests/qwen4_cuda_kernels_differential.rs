@@ -2199,3 +2199,66 @@ fn the_gated_norm_in_binary16_is_the_fp32_one_rounded() {
         assert_eq!(differ, 0, "{rows} rows: of {n} elements");
     }
 }
+
+/// The greedy choice of every row in two launches is the scalar reference's:
+/// the lowest index among equals, a NaN never, and the first index of a row
+/// that has nothing else — at the vocabulary's size, where a block takes
+/// several strides, and at one of a few blocks.
+#[test]
+fn every_rows_greedy_choice_is_the_references() {
+    use llmcuda_cuda::kernels::lm_head::ARGMAX_BLOCKS;
+    use llmcuda_cuda::kernels::qwen4_step::Qwen4SelectKernels;
+
+    let Some(ctx) = setup() else { return };
+    let stream = Cuda::default_stream(&ctx);
+    let kernels = Qwen4SelectKernels::new(&ctx).expect("kernels compile");
+    const ROWS: usize = 9;
+    for vocab in [248_320usize, 1000, 1] {
+        let mut rng = Xorshift64Star::new(0xA26);
+        let mut logits = rng.vec_f32(ROWS * vocab, -8.0, 8.0);
+        let row = |r: usize| r * vocab..(r + 1) * vocab;
+        if vocab > 1 {
+            // Equal maxima: in neighbours, blocks apart, and the last entry.
+            for (r, at) in [(1, [5, 6]), (2, [300, vocab - 1]), (3, [vocab - 1, 999])] {
+                at.iter().for_each(|&i| logits[r * vocab + i] = 9.0);
+            }
+            logits[row(4)][1..]
+                .iter_mut()
+                .step_by(2)
+                .for_each(|x| *x = f32::NAN);
+            logits[5 * vocab] = f32::NAN;
+        }
+        logits[row(6)].fill(f32::NAN);
+        logits[row(7)].fill(f32::NEG_INFINITY);
+        logits[row(8)].fill(0.0);
+        let want: Vec<i32> = logits
+            .chunks(vocab)
+            .map(|row| llmcuda_kernels::gemv::argmax(row) as i32)
+            .collect();
+
+        let d_logits = Cuda::upload(&stream, &logits).expect("upload");
+        let scratch = ROWS * ARGMAX_BLOCKS;
+        let mut values = Cuda::alloc_zeros::<f32>(&stream, scratch).expect("values");
+        let mut indices = Cuda::alloc_zeros::<i32>(&stream, scratch).expect("indices");
+        for rows in [1, 3, ROWS] {
+            let mut out = Cuda::upload(&stream, &[-1i32; ROWS]).expect("out");
+            kernels
+                .argmax_rows(
+                    &stream,
+                    &d_logits,
+                    rows,
+                    vocab,
+                    &mut values,
+                    &mut indices,
+                    &mut out,
+                )
+                .expect("argmax");
+            let got = Cuda::download(&stream, &out).expect("download");
+            assert_eq!(got[..rows], want[..rows], "{rows} rows of {vocab}");
+            assert!(
+                got[rows..].iter().all(|&i| i == -1),
+                "wrote past {rows} rows"
+            );
+        }
+    }
+}

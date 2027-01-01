@@ -1,10 +1,12 @@
-//! The indexer over one row of each of several sequences.
+//! The indexer over one row of each of several sequences, and the greedy
+//! choice of each row's token.
 
 use std::sync::Arc;
 
 use cudarc::driver::{CudaSlice, CudaStream};
 use llmcuda_backend::{Backend, KernelLaunch, LaunchDims, PushArg};
 
+use super::super::lm_head::ARGMAX_BLOCKS;
 use super::super::qwen4::{Indexer, Qwen4Error};
 use super::select::{
     PICK_SHARED_WORDS, PICK_THREADS, Qwen4SelectKernels, SCORE_THREADS, SCREEN_SHARED_WORDS, need,
@@ -16,6 +18,9 @@ use crate::backend::Cuda;
 /// pointer-slot count. Mirrors `Q4S_SLOTS`, and
 /// [`super::super::attention::STEP_SLOTS`].
 pub const BATCH_SLOTS: usize = 8;
+
+/// Threads of a `q4s_argmax_*` block. Mirrors `Q4S_ARGMAX_THREADS`.
+const ARGMAX_THREADS: usize = 256;
 
 /// A batched step's device pointers, a sequence each, as the pointer slots
 /// a launch carries: the unused slots repeat the first.
@@ -313,6 +318,63 @@ impl Qwen4SelectKernels {
         // sequence's partials as sized above; the rows it reads are the
         // caller's to vouch for.
         unsafe { builder.launch(cfg) }?;
+        Ok(())
+    }
+
+    /// `out[r] = argmax(logits[r])` for the first `rows` rows of
+    /// `[rows][vocab]`, ties to the lower id, in two launches however many
+    /// rows: what [`LmHeadKernels::argmax`](super::super::lm_head::LmHeadKernels::argmax)
+    /// gives a row at a time in two launches each. `values` and `indices`
+    /// are scratch of [`ARGMAX_BLOCKS`] a row.
+    #[allow(clippy::too_many_arguments)]
+    pub fn argmax_rows(
+        &self,
+        stream: &Arc<CudaStream>,
+        logits: &CudaSlice<f32>,
+        rows: usize,
+        vocab: usize,
+        values: &mut CudaSlice<f32>,
+        indices: &mut CudaSlice<i32>,
+        out: &mut CudaSlice<i32>,
+    ) -> Result<(), Qwen4Error> {
+        if rows == 0 || vocab == 0 {
+            return Err(Qwen4Error::UnsupportedShape {
+                what: "logits to choose from",
+                value: rows * vocab,
+            });
+        }
+        need("logits to choose from", rows * vocab, logits.len())?;
+        need("argmax values", rows * ARGMAX_BLOCKS, values.len())?;
+        need("argmax indices", rows * ARGMAX_BLOCKS, indices.len())?;
+        need("argmax choices", rows, out.len())?;
+        let parts = vocab.div_ceil(ARGMAX_THREADS).min(ARGMAX_BLOCKS);
+        let (n, slots, parts_i) = (vocab as i32, ARGMAX_BLOCKS as i32, parts as i32);
+        let cfg = |x: usize, y: usize| LaunchDims {
+            grid_dim: (x as u32, y as u32, 1),
+            block_dim: (ARGMAX_THREADS as u32, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut builder = Cuda::launch(stream, &self.argmax_parts);
+        builder
+            .arg(logits)
+            .arg(&n)
+            .arg(&slots)
+            .arg(&mut *values)
+            .arg(&mut *indices);
+        // SAFETY: a plane a row, its threads striding that row's `vocab`
+        // values, and `parts <= ARGMAX_BLOCKS` blocks a plane, each writing
+        // its own slot; all inside the lengths checked above.
+        unsafe { builder.launch(cfg(parts, rows)) }?;
+        let mut builder = Cuda::launch(stream, &self.argmax_rows);
+        builder
+            .arg(&*values)
+            .arg(&*indices)
+            .arg(&parts_i)
+            .arg(&slots)
+            .arg(out);
+        // SAFETY: a block a row, reading the `parts` slots the first launch
+        // wrote for it and writing its choice.
+        unsafe { builder.launch(cfg(rows, 1)) }?;
         Ok(())
     }
 

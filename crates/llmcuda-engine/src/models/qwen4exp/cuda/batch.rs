@@ -7,7 +7,7 @@ use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::kernels::lm_head::{ARGMAX_BLOCKS, HeadTensor, LmHeadGeometry, LmHeadKernels};
 use llmcuda_cuda::kernels::qwen4_attn;
-use llmcuda_cuda::kernels::qwen4_step::BATCH_SLOTS;
+use llmcuda_cuda::kernels::qwen4_step::{BATCH_SLOTS, Qwen4SelectKernels};
 use llmcuda_model::config::LayerKind;
 use smallvec::SmallVec;
 
@@ -46,44 +46,27 @@ impl Greedy {
     }
 
     /// `host[i] = argmax(logits[i])` for the first `host.len()` rows of
-    /// `[rows][vocab]`, ties to the lower id.
+    /// `[rows][vocab]`, ties to the lower id: two launches and one copy
+    /// back however many rows.
     pub(super) fn choose(
         &mut self,
         stream: &Arc<CudaStream>,
-        kernels: &LmHeadKernels,
+        kernels: &Qwen4SelectKernels,
         logits: &CudaSlice<f32>,
         vocab: usize,
         host: &mut [i32],
     ) -> Result<(), Qwen4Error> {
-        for i in 0..host.len() {
-            // SAFETY: row `i` of `logits`, of the two `[rows][ARGMAX_BLOCKS]`
-            // scratch arrays and of `out`, all owned by the pass and none
-            // used whole while the views are.
-            let row = unsafe {
-                crate::device::cuda::viewslice::subslice(stream, logits, i * vocab, vocab)
-            };
-            let mut values = unsafe {
-                crate::device::cuda::viewslice::subslice(
-                    stream,
-                    &self.values,
-                    i * ARGMAX_BLOCKS,
-                    ARGMAX_BLOCKS,
-                )
-            };
-            let mut indices = unsafe {
-                crate::device::cuda::viewslice::subslice(
-                    stream,
-                    &self.indices,
-                    i * ARGMAX_BLOCKS,
-                    ARGMAX_BLOCKS,
-                )
-            };
-            let mut out =
-                unsafe { crate::device::cuda::viewslice::subslice(stream, &self.out, i, 1) };
-            kernels
-                .argmax(stream, &row, vocab, &mut values, &mut indices, &mut out)
-                .map_err(err)?;
-        }
+        kernels
+            .argmax_rows(
+                stream,
+                logits,
+                host.len(),
+                vocab,
+                &mut self.values,
+                &mut self.indices,
+                &mut self.out,
+            )
+            .map_err(err)?;
         Cuda::copy_to_host(stream, &self.out, 0, host).map_err(err)
     }
 }
@@ -127,7 +110,7 @@ impl Qwen4Pass {
         let mut token = [0i32];
         let vocab = self.logits.len();
         self.greedy
-            .choose(stream, &self.lm_head, &self.logits, vocab, &mut token)?;
+            .choose(stream, &self.select, &self.logits, vocab, &mut token)?;
         Ok(token[0])
     }
 
@@ -151,7 +134,7 @@ impl Qwen4Pass {
         }
         let vocab = head.logits.len() / t;
         head.greedy
-            .choose(stream, &head.lm_head, &head.logits, vocab, out)
+            .choose(stream, &self.select, &head.logits, vocab, out)
     }
 
     /// The logits of the last batched step, `[tokens][vocab]`, row `i` the

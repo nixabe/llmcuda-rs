@@ -80,6 +80,9 @@ pub struct Qwen4SelectKernels {
     pub(super) score_seqs: CudaFunction,
     pub(super) pick_seqs: CudaFunction,
     pub(super) read_seqs: CudaFunction,
+    /// The greedy choice of every row of a step's logits.
+    pub(super) argmax_parts: CudaFunction,
+    pub(super) argmax_rows: CudaFunction,
 }
 
 /// Query rows a block of the wide scoring kernel carries. Mirrors
@@ -117,6 +120,8 @@ impl Qwen4SelectKernels {
             score_seqs: Cuda::kernel(&module, "q4s_index_score_seqs")?,
             pick_seqs: Cuda::kernel(&module, "q4s_index_pick_seqs")?,
             read_seqs: Cuda::kernel(&module, "q4s_decode_rows_seqs")?,
+            argmax_parts: Cuda::kernel(&module, "q4s_argmax_parts")?,
+            argmax_rows: Cuda::kernel(&module, "q4s_argmax_rows")?,
             mrope: Cuda::kernel(&module, "q4s_mrope_rotate")?,
             mtp_input: Cuda::kernel(&module, "q4s_mtp_input")?,
         })

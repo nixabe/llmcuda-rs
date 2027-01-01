@@ -17,7 +17,7 @@ use llmcuda_model::config::LayerKind;
 use super::super::{Qwen4Error, err};
 use super::batch::{BatchHead, Greedy};
 use super::layers::Logits;
-use super::model::Qwen4Model;
+use super::model::{EngramTable, Qwen4Model};
 use super::state::Qwen4State;
 use super::widths::MIN_PARTIAL_ROWS;
 use crate::models::qwen35moe::block::attention::{
@@ -148,6 +148,7 @@ pub struct Qwen4Pass {
     /// (`qwen4_cuda_kernels_differential.rs`).
     pub(super) mask_walk: qwen4_attn::Walk,
 
+    pub(super) host: HostRows,
     pub(super) engram_rows: CudaSlice<i32>,
     pub(super) engram_emb: CudaSlice<f32>,
     pub(super) engram_key: CudaSlice<f32>,
@@ -165,6 +166,33 @@ pub struct Qwen4Pass {
     /// `[tokens][wide]`. One float each without the block.
     pub(super) mtp_cols: CudaSlice<f32>,
     pub(super) mtp_h: CudaSlice<f32>,
+}
+
+/// What a pass uploads, on the host: with room for its widest run from the
+/// start, so that no run allocates.
+pub(super) struct HostRows {
+    /// Token ids, and the table rows a kernel gathers.
+    pub(super) ids: Vec<i32>,
+    /// The n-gram table rows the positions hash to, `heads` a position.
+    pub(super) table: Vec<u32>,
+    /// One position's window: its token and the ones before it.
+    pub(super) window: Vec<Option<u32>>,
+    /// Those table rows' floats, for a table the host reads.
+    pub(super) embedding: Vec<f32>,
+}
+
+impl HostRows {
+    fn new(tokens: usize, model: &Qwen4Model) -> Self {
+        let e = model.engram.as_ref();
+        let heads = e.map_or(0, |e| e.shape.heads);
+        let read_here = e.filter(|e| !matches!(e.table, EngramTable::Device(_)));
+        Self {
+            ids: Vec::with_capacity(tokens * heads.max(1)),
+            table: Vec::with_capacity(tokens * heads),
+            window: Vec::with_capacity(e.map_or(0, |e| e.config.ngram as usize)),
+            embedding: Vec::with_capacity(read_here.map_or(0, |e| tokens * e.shape.embedding())),
+        }
+    }
 }
 
 impl Qwen4Pass {
@@ -408,6 +436,7 @@ impl Qwen4Pass {
                 _ if MaskedAttention::lists(model.indexer) => qwen4_attn::Walk::Rows,
                 _ => qwen4_attn::Walk::Skip,
             },
+            host: HostRows::new(tokens, model),
             engram_rows: Cuda::alloc_zeros::<i32>(stream, (tokens * heads).max(1)).map_err(err)?,
             engram_emb: zeros((tokens * emb).max(1))?,
             engram_key: zeros(engram_wide.max(1))?,

@@ -55,8 +55,9 @@ mod tests;
 #[cfg(test)]
 use half::f16;
 pub use iq4::{
-    BLOCK_IQ4_NL_BYTES, BLOCK_IQ4_XS_BYTES, IQ4NL_VALUES, QK4_NL, dequantize_row_iq4_nl,
-    dequantize_row_iq4_xs, half_row_iq4_xs, iq4_codes, iq4_xs_scales, quantize_iq4_xs,
+    BLOCK_IQ4_NL_BYTES, BLOCK_IQ4_XS_BYTES, IQ4NL_VALUES, QK4_NL, append_row_iq4_nl,
+    dequantize_row_iq4_nl, dequantize_row_iq4_xs, half_row_iq4_xs, iq4_codes, iq4_xs_scales,
+    quantize_iq4_xs,
 };
 pub(crate) use k_quants::get_scale_min_k4;
 pub use k_quants::{

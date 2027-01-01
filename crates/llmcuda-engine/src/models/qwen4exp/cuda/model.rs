@@ -353,7 +353,7 @@ impl Qwen4Model {
         };
         for &r in rows {
             let bytes = &table[r as usize * row_bytes..][..row_bytes];
-            out.extend(quant::dequantize_row_iq4_nl(bytes).expect("whole blocks"));
+            quant::append_row_iq4_nl(bytes, out).expect("whole blocks");
         }
     }
 }

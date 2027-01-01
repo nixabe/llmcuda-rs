@@ -74,8 +74,10 @@ impl Qwen4Pass {
         }
 
         // --- inputs -------------------------------------------------------
-        let ids: Vec<i32> = tokens.iter().map(|&id| id as i32).collect();
-        Cuda::copy_from_host(stream, &ids, &mut self.d_tokens, 0).map_err(err)?;
+        let ids = &mut self.host.ids;
+        ids.clear();
+        ids.extend(tokens.iter().map(|&id| id as i32));
+        Cuda::copy_from_host(stream, ids, &mut self.d_tokens, 0).map_err(err)?;
         let pos = state.position as i32;
         Cuda::copy_from_host(stream, &[pos, pos], &mut state.d_position, 0).map_err(err)?;
 

@@ -13,7 +13,7 @@ use smallvec::SmallVec;
 
 use super::super::{Qwen4Error, err};
 use super::model::{EngramWeights, Qwen4Model};
-use super::pass::{BlockOut, NO_LAYER, Qwen4Pass, Waypoint};
+use super::pass::{BlockOut, HostRows, NO_LAYER, Qwen4Pass, Waypoint};
 use super::state::Qwen4State;
 use super::streams::Reader;
 use crate::models::qwen35moe::block::attention::{BatchRead, KvCache, SparseBatch};
@@ -373,9 +373,10 @@ impl Qwen4Pass {
         let (t, g) = (self.rows, model.streams);
         let (heads, wide) = (e.shape.heads, g.wide());
         let ngram = e.config.ngram as usize;
-        let mut rows = vec![0u32; t * heads];
-        let mut window = vec![None; ngram];
-        for ((out, state), &token) in rows.chunks_mut(heads).zip(states.iter()).zip(tokens) {
+        let HostRows { table, window, .. } = &mut self.host;
+        table.resize(t * heads, 0);
+        window.resize(ngram, None);
+        for ((out, state), &token) in table.chunks_mut(heads).zip(states.iter()).zip(tokens) {
             for (s, w) in window.iter_mut().enumerate() {
                 *w = if s == 0 {
                     Some(token)
@@ -383,9 +384,9 @@ impl Qwen4Pass {
                     state.recent.len().checked_sub(s).map(|at| state.recent[at])
                 };
             }
-            e.config.rows(&window, out);
+            e.config.rows(window, out);
         }
-        self.engram_gated_values(stream, model, e, &rows)?;
+        self.engram_gated_values(stream, model, e)?;
         for (i, state) in states.iter_mut().enumerate() {
             let history = state
                 .engram_history

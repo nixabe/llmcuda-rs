@@ -425,7 +425,9 @@ fn a_pass_whose_rows_are_divided_is_the_same_pass() {
 /// The second card's own rows begin in the middle of a pass and are computed up
 /// to a whole tile, and the cards gather as many rows of each other's where the
 /// first has one more. A pass as long as there is room for has nothing behind
-/// it that would take the rest.
+/// it that would take the rest. A card keeps an attention's matrices in binary16
+/// if it has the rows to read them there, and with what is kept the logits are
+/// the same bits.
 fn the_widest_passes(width: usize, passes: &[usize]) {
     const FIRST: usize = 400;
     let _cards = nemochonk_common::alone();
@@ -463,6 +465,14 @@ fn the_widest_passes(width: usize, passes: &[usize]) {
             println!("{rows} rows of {width}, logits {row}: cosine {near:.7}");
             assert!(near > 0.995, "logits {row} at {near}");
         }
+        let kept = cards.keep_halves(&[usize::MAX; 2]).unwrap();
+        println!("{kept:?} bytes kept for passes of {width} rows");
+        let attends = [width.div_ceil(2), width / 2].map(|own| own >= 512);
+        assert!(kept[0] > 0 && kept[1] > 0);
+        assert_eq!(kept[0] > kept[1], attends == [true, false], "{kept:?}");
+        let again = behind(&mut cards, &[rows, rows], false);
+        assert!(same_rows(&again, &whole), "with matrices kept");
+        assert_eq!(cards.drop_halves(&[usize::MAX; 2]).unwrap(), kept);
     }
 }
 

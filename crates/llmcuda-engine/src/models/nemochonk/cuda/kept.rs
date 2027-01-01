@@ -25,16 +25,17 @@ use smallvec::SmallVec;
 use super::cards::{NemoCard, NemoCards};
 use super::model::{Layer, Mixer, NemoModel};
 use super::state::NemoState;
+use super::sums::half_of;
 use super::weights::{Matrix, by_library, to_half};
 use super::{Res, err};
 use crate::device::cuda::library::MIN_ROWS;
 use crate::device::room::has_free;
 
 /// Whether an attention's matrices go through the library in the widest pass,
-/// of `width` rows. Of two cards with `halves` of the layers, which both have
-/// the caches, each attends with half of them.
-const fn attends(width: usize, halves: bool) -> bool {
-    let rows = if halves { width.div_ceil(2) } else { width };
+/// of `width` rows. Two cards that each have a `half` of every layer both have
+/// the caches, and each attends with its own rows.
+fn attends(width: usize, half: Option<usize>) -> bool {
+    let rows = half.map_or(width, |half| half_of(width, half == 1).len());
     rows >= MIN_ROWS
 }
 
@@ -80,7 +81,7 @@ impl NemoModel {
     /// is `room` for them: the bytes it took. Those alone that a pass of up to
     /// `width` rows can have through the library.
     fn keep_halves(&self, stream: &Arc<CudaStream>, width: usize, room: usize) -> Res<usize> {
-        let attends = attends(width, self.half.is_some());
+        let attends = attends(width, self.half);
         let mut taken = 0;
         for w in self.layers.iter().flat_map(|layer| layer.dense(attends)) {
             let blocks = w.format.blocks(self);
@@ -265,18 +266,19 @@ mod tests {
     use super::{MIN_ROWS, attends};
 
     /// As wide as a pass is for the library is not enough where each card has
-    /// half of its rows.
+    /// half of its rows, and of an odd number the second has one fewer.
     #[test]
-    fn an_attention_s_matrices_are_kept_for_as_many_rows_as_it_has() {
-        for (width, one, two) in [
-            (MIN_ROWS - 1, false, false),
-            (MIN_ROWS, true, false),
-            (2 * MIN_ROWS - 2, true, false),
-            (2 * MIN_ROWS - 1, true, true),
-            (2 * MIN_ROWS, true, true),
+    fn an_attention_s_matrices_are_kept_for_as_many_rows_as_a_card_has() {
+        for (width, kept) in [
+            (MIN_ROWS - 1, [false, false, false]),
+            (MIN_ROWS, [true, false, false]),
+            (1022, [true, false, false]),
+            (1023, [true, true, false]),
+            (1024, [true, true, true]),
+            (2048, [true, true, true]),
         ] {
-            let got = [false, true].map(|halves| attends(width, halves));
-            assert_eq!(got, [one, two], "{width} rows");
+            let got = [None, Some(0), Some(1)].map(|half| attends(width, half));
+            assert_eq!(got, kept, "{width} rows: alone, the first and the second");
         }
     }
 }

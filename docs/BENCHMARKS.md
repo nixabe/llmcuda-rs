@@ -4167,8 +4167,8 @@ rows, one RTX 8000, a program of its own, us:
 
 | | convolution and scan | chunks and chain | |
 | --- | ---: | ---: | ---: |
-| 12 heads, a card's of a tensor split | 293 + 1,019 | **238 + 266** | 2.6× |
-| 24 heads | 580 + 1,096 | **444 + 270** | 2.3× |
+| 12 heads, a card's of a tensor split | 293 + 1,010 | **240 + 266** | 2.6× |
+| 24 heads | 580 + 1,086 | **444 + 270** | 2.3× |
 
 What it took, in the order found:
 
@@ -4179,7 +4179,7 @@ What it took, in the order found:
 - **Little code.** The first form of the chunks' kernel, unrolled, was 13,456
   instructions and took 640 us for twelve heads. With its loads taken out it was
   still at three quarters of that, and without most of its arithmetic too at two
-  thirds: it waited for its own code. It is loops now, 3,184 instructions. What
+  thirds: it waited for its own code. It is loops now, 3,168 instructions. What
   an idle warp does beside the others counts too: how far a chunk's tokens are
   apart in size, below, was 11 us for twelve heads and 16 for 24 with its loops
   unrolled, and is 2 to 5 as they are.
@@ -4213,11 +4213,24 @@ What it took, in the order found:
   chunk works with is held against what the state can be at each of its tokens.
   Where it is over 1,024 times that, the chunk goes a token at a time in fp32:
   17 us and not 2. To ask for its end alone is not enough. What was read of a
-  state of 0.37 was 2.6% off when a step to 1e10 came later in the chunk. For a
-  token that is an inequality in the bound of the state before the chunk, so for
-  sixteen it is an interval, which comes with the chunk, and the chain has two
-  comparisons. In six layers' real inputs the two are never more than 64 apart,
-  and in the ten prompts of text below no chunk was walked.
+  state of 0.37 was 2.6% off when a step to 1e10 came later in the chunk.
+- **The bound of a state is no reason to take a chunk at once.** It grows by
+  more than the state does, 227 for a step that leaves 1, and then lets the next
+  chunk through for a state that is not there. Measured after every chunk it is
+  exact, for 12 us of 270; measured only where it would matter, which is nowhere
+  in six layers' real inputs, for 16, for the loop then has a branch to wait at.
+  So a chunk's steps have to be near enough to each other by themselves. The
+  bound can only have one walked that need not be. In six layers' real inputs
+  none is, at a limit of 512 neither, and in the ten prompts of text below 15 of
+  9.8 million were: where a chunk's first token gives the state next to nothing.
+- **A rate's power of two stays out of the triangle.** A rate of 2.8e-8 is
+  nothing in binary16, and one of 1e-6 is a few per cent off, the same way in
+  every chunk. Real text has them: in the ten prompts one chunk of a head in 750
+  has a rate under 2^-14, nearly all of them in layer 1, where one head has one
+  in every chunk. To walk those takes that layer's chain from 264 us to 2,146.
+  The rate is a factor of a whole column of the triangle, so its power of two
+  goes to what the column is multiplied by instead, which the chain has in fp32:
+  3 us.
 - **A state that grows is not the model's.** What is rounded of a key or a value
   grows with it, and is all that is left when a step takes the state back. The
   loader refuses a file with a factor of a decay above zero; the kernels walk
@@ -4243,7 +4256,7 @@ or 32,768, `MXFP4_MOE`, against the scan:
 | --- | ---: | ---: | ---: |
 | the scan | | 1.6120 | |
 | the scan, prompts in passes of 1,024 and not 2,048 | 8.2e-4 | 1.6121 | 98.5% |
-| chunks | 9.5e-4 | 1.6122 | 98.4% |
+| chunks | 1.0e-3 | 1.6117 | 98.4% |
 
 `bench_nemo_mtp`, `MXFP4_MOE` with `q8_0` caches and the MTP block loaded, three
 loads of each in turns, two readings a load and one of the longest, tok/s; the

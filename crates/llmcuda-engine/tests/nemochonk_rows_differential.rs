@@ -1035,8 +1035,8 @@ fn what_is_read_before_a_large_value_does_not_know_of_it() {
     }
 }
 
-/// Values, rates and decays of any size beside each other: what is read at a
-/// token, and the state after them all, is as exact as the largest that the
+/// Values, rates, decays and keys of any size beside each other: what is read at
+/// a token, and the state after them all, is as exact as the largest that the
 /// state can be there asks, whatever else shares a chunk with it.
 #[test]
 fn tokens_of_any_size_are_each_exact_for_their_own() {
@@ -1046,14 +1046,18 @@ fn tokens_of_any_size_are_each_exact_for_their_own() {
     let mut rng = Xorshift64Star::new(72);
     let (rows, heads) = (64, 4);
     let n = heads * DELTA_VALUE;
-    // By how many powers of ten values and decays differ, and how low rates go.
-    for (sizes, falls, low) in [
-        (0.0, 1.0, -4.0f32),
-        (1.0, 1.0, -8.0),
-        (2.0, 0.5, -8.0),
-        (3.0, 1.0, -12.0),
-        (4.0, 1.5, -16.0),
-        (8.0, 2.0, -40.0),
+    // By how many powers of ten values and decays differ, how low rates go, and
+    // down to what keys are as projected, if not all of an ordinary size.
+    for (sizes, falls, low, short) in [
+        (0.0, 1.0, -4.0f32, 0.0f32),
+        (1.0, 1.0, -8.0, 0.0),
+        (2.0, 0.5, -8.0, 0.0),
+        (3.0, 1.0, -12.0, 0.0),
+        (4.0, 1.5, -16.0, 0.0),
+        (8.0, 2.0, -40.0, 0.0),
+        (0.0, 1.0, -4.0, -6.0),
+        (4.0, 1.5, -16.0, -6.0),
+        (8.0, 2.0, -40.0, -6.0),
     ] {
         let mut most = (0.0f32, 0.0f32);
         for _ in 0..12 {
@@ -1068,6 +1072,18 @@ fn tokens_of_any_size_are_each_exact_for_their_own() {
                 step.iter_mut().for_each(|v| *v = v.abs() * size);
             }
             x.beta = rng.vec_f32(rows * DELTA_STEPS * heads, low, 4.0);
+            // Of short keys one in four is none at all.
+            let lengths: Vec<f32> = (0..rows * DELTA_STEPS * heads)
+                .map(|_| match rng.vec_f32(2, 0.0, 1.0)[..] {
+                    _ if short == 0.0 => 1.0,
+                    [none, _] if none < 0.25 => 0.0,
+                    [_, size] => 10f32.powf(size * short),
+                    _ => unreachable!(),
+                })
+                .collect();
+            for (key, by) in x.k.chunks_mut(DELTA_KEY).zip(&lengths) {
+                key.iter_mut().for_each(|k| *k *= by);
+            }
             // A decay in four is a great one.
             let great = rng.vec_f32(rows * heads, -3.0, 1.0);
             let log = rng.vec_f32(rows * heads, 0.0, 10f32.powf(falls));
@@ -1099,7 +1115,10 @@ fn tokens_of_any_size_are_each_exact_for_their_own() {
                         let at = (row * DELTA_STEPS + step) * heads + head;
                         let values = x.v[at * DELTA_VALUE..][..DELTA_VALUE].iter();
                         let value = values.map(|&v| silu(v)).fold(0.0, f32::max);
-                        can_be = can_be.max(value * sigmoid(x.beta[at]));
+                        let key = x.k[at * DELTA_KEY..][..DELTA_KEY].iter();
+                        let square: f32 = key.map(|&k| silu(k) * silu(k)).sum();
+                        let length = (square / (square + 1e-6)).sqrt();
+                        can_be = can_be.max(value * sigmoid(x.beta[at]) * length);
                     }
                     let of = (row * heads + head) * DELTA_VALUE..;
                     let of = |x: &[f32]| x[of.clone()][..DELTA_VALUE].to_vec();
@@ -1112,7 +1131,10 @@ fn tokens_of_any_size_are_each_exact_for_their_own() {
             }
         }
         let (read, held) = most;
-        println!("values of 1e{sizes} to 1e-{sizes}: {read:.1e} off a token, {held:.1e} the state");
+        println!(
+            "values of 1e{sizes} to 1e-{sizes}, keys to 1e{short}: {read:.1e} off a token, \
+             {held:.1e} the state"
+        );
         assert!(read < 1e-3 && held < 1e-3, "{read:.1e} and {held:.1e}");
     }
 }
@@ -1259,6 +1281,47 @@ fn a_bound_far_past_the_state_takes_no_bits_of_it() {
         let any = Recurrent::new(&mut rng, rows, 1);
         (x.q, x.k) = (any.q, any.k);
         x.check_wide_from(&device, &mut rng, &[rows], 0.0, &start, WIDE);
+    }
+}
+
+/// A step gives the state no more than its key is long. One to a large value
+/// along no key at all, along one that binary16 has as none and along a very
+/// short one, before a step whose value is far larger and whose rate next to
+/// nothing: that one leaves 0.91, whatever the other seems to have given.
+#[test]
+fn a_step_along_a_short_key_hides_none_beside_it() {
+    let Some(device) = device() else {
+        return;
+    };
+    let mut rng = Xorshift64Star::new(77);
+    let rows = 16;
+    let (first, second) = (2f32.powi(27), 2f32.powi(72));
+    for at in [0, 5, 15] {
+        for short in [0.0f32, 1e-14, 1e-7] {
+            let mut x = Recurrent::along_one_key(&mut rng, rows);
+            x.step((at, 0), first, 40.0);
+            x.step((at, 1), second, -50.0);
+            // Along the second coordinate, so that the two do not meet.
+            let key = &mut x.k[at * DELTA_STEPS * DELTA_KEY..][..DELTA_KEY];
+            (key[0], key[1]) = (0.0, short);
+            println!("at row {at}, a key of {short:e}");
+            let start = vec![0.0; DELTA_KEY * DELTA_VALUE];
+            let got = x.check_wide_from(&device, &mut rng, &[rows], 0.0, &start, WIDE);
+            let want = silu(second) * sigmoid(-50.0);
+            assert!((want - 0.910_826).abs() < 1e-5);
+            let far = |got: f32, want: f32| (got / want - 1.0).abs();
+            for column in got.state.chunks(DELTA_KEY) {
+                assert!(
+                    far(column[0], want) < WIDE.0,
+                    "{} and not {want}",
+                    column[0]
+                );
+            }
+            let read = want / (DELTA_KEY as f32).sqrt();
+            for &o in &got.rule[at * DELTA_VALUE..] {
+                assert!(far(o, read) < WIDE.0, "{o} read and not {read}");
+            }
+        }
     }
 }
 

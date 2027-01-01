@@ -54,7 +54,7 @@
 #define NC_MOST 5282    // up to what bound of the state before it is taken at once
 #define NC_OWN 5284     // each token's own,
 #define NC_RATE 5300    // its rates, [ND_R][NC_T],
-#define NC_BACK 5348    // and what takes its values back, the same: 0 at a rate of 0
+#define NC_BACK 5348    // and what takes its values back, the same, or 0
 #define NC_STAGED 5396  // what every column of the state wants
 #define NC_VALUE 5396   // [ND_R][8 pairs of tokens][ND_V]: halves, a pair a word
 #define NC_WORDS (NC_VALUE + ND_R * NC_T / 2 * ND_V)
@@ -278,15 +278,18 @@ extern "C" __global__ void __launch_bounds__(256, 2) nemo_chunk(
 #pragma unroll
         for (int n = 0; n < 3; ++n) {
             const int s = (tile + n) >> 1, half = (tile + n) & 1;
-            // Within a half they are to be solved, at the turn's own rate.
+            // Within a half they are to be solved, at the turn's own rate. What
+            // a step has of itself is no part of that, and stays its key's
+            // square.
             const int u = NC_HALF * half + 2 * j, t = NC_HALF * half + g;
             const float own = kind < ND_R ? rate[kind][t] : 1.0f;
 #pragma unroll
             for (int i = 0; i < 2; ++i) {
                 const float y = half ? c[n][2 + i] : c[n][i];
+                const bool itself = kind == s && u + i == t;
                 if (u + i <= t)
                     ((float*)&triangle[half][nc_row(2 * j + i, s) + t - u - i])[kind] =
-                        y * since[u + i][t] * own;
+                        itself ? y : y * since[u + i][t] * own;
             }
             // From one to the other the chain takes them, with the sign of
             // what it adds them to.
@@ -299,10 +302,13 @@ extern "C" __global__ void __launch_bounds__(256, 2) nemo_chunk(
     }
     __syncthreads();
     if (warp == 2) {
-        // A lane a token again. What a step goes to at a rate of 0 is not
-        // there, and may be anything: what takes it back is 0 too. Of the
-        // others there is what the step gives the state, and what it can add to
-        // the state's norm at most.
+        // A lane a token again. What a step goes to at a rate of 0, or along a
+        // key that is nothing, is not there, and may be anything: what takes it
+        // back is 0 too. Of the others there is what the step gives the state,
+        // and what it can add to the state's norm at most. The first is as much
+        // less as its key is shorter than one, and the key's square is no more
+        // than that. The second is not: a correction is as large for a short key
+        // as for any.
         //
         // No loop is unrolled: the two warps that go on are at it for longer,
         // and wait for their instructions when there are more of others.
@@ -311,9 +317,11 @@ extern "C" __global__ void __launch_bounds__(256, 2) nemo_chunk(
 #pragma unroll 1
         for (int s = 0; s < ND_R; ++s) {
             const float value = tops[s][t], of = rate[s][t];
-            if (of > 0.0f) {
+            const float4& own = triangle[t / NC_HALF][nc_row(t % NC_HALF, s)];
+            const float square = ((const float*)&own)[s];
+            if (of > 0.0f && square > 0.0f) {
                 top = fmaxf(top, value * sqrtf(of));
-                given = fmaxf(given, value * of);
+                given = fmaxf(given, value * of * square);
             } else if (lane < NC_T) {
                 ((float*)mine)[NC_BACK + s * NC_T + t] = 0.0f;
             }

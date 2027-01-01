@@ -51,7 +51,7 @@
 // can be at any of the chunk's tokens, the chunk is walked: a token at a time,
 // in fp32. So is one with a decay above one, where neither bound holds. What a
 // state can be at a token is, of `held` and of what each step has given it, `b
-// v`, the most that is left there.
+// v` times its key's square, the most that is left there.
 //
 // `held` is only ever a bound, and grows by more than the state does: a step to
 // 1,000 at the rate 1/1,000 gives a state of 1, and a bound of 227. To measure

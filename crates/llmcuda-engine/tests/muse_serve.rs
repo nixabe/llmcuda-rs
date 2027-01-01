@@ -23,12 +23,16 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
+use llmcuda_backend::Backend;
 use llmcuda_cache::CacheConfig;
-use llmcuda_cuda::device::driver_available;
+use llmcuda_cuda::{Cuda, device::driver_available};
 use llmcuda_engine::DeviceId;
+use llmcuda_engine::image::{ImagePlacement, SequenceImage};
 use llmcuda_engine::{Engine, SamplingParams, ServingConfig, SnapshotArenaSize};
 use llmcuda_gguf::GgufFile;
-use llmcuda_model::ModelConfig;
+use llmcuda_kernels::muse_vision::preprocess_image;
+use llmcuda_kernels::vision::PreprocessedImage;
+use llmcuda_model::{ModelConfig, MuseConfig, MuseVisionConfig};
 use llmcuda_sched::SchedulerConfig;
 use llmcuda_sched::request::{NewRequest, RequestId};
 
@@ -83,6 +87,17 @@ fn engine_with(path: &std::path::Path, model: &ModelConfig, serving: ServingConf
     engine
 }
 
+/// What the card has free and what it has in all, in bytes.
+fn memory() -> (u64, u64) {
+    let card = Cuda::open(0).expect("device 0");
+    let memory = Cuda::memory_info(&card).expect("the card says");
+    (memory.free, memory.total)
+}
+
+fn gib(bytes: u64) -> f64 {
+    bytes as f64 / f64::from(1u32 << 30)
+}
+
 fn place(engine: &mut Engine, id: u64, prompt: &[i32], output: u32) {
     engine
         .place_tokens(
@@ -99,25 +114,25 @@ fn place(engine: &mut Engine, id: u64, prompt: &[i32], output: u32) {
         .unwrap_or_else(|failure| panic!("request {id} was not placed: {failure}"));
 }
 
-/// Step until every request in `ids` has completed; tokens by request.
+/// Step until every request in `ids` has completed, whatever else runs beside
+/// them; their tokens by request.
 fn run(engine: &Engine, ids: &[u64]) -> BTreeMap<u64, Vec<i32>> {
     let mut generated: BTreeMap<u64, Vec<i32>> = ids.iter().map(|id| (*id, Vec::new())).collect();
     let mut done = 0;
-    let mut steps = 0;
-    while done < ids.len() {
-        steps += 1;
-        assert!(steps < 200, "the requests did not complete");
+    for _ in 0..200 {
         for (_, step) in engine.step_devices().expect("the step runs") {
+            assert!(step.refused.is_empty(), "refused: {:?}", step.refused);
             for (id, token) in step.generated {
-                generated
-                    .get_mut(&id.0)
-                    .expect("a known request")
-                    .push(token);
+                generated.entry(id.0).and_modify(|all| all.push(token));
             }
-            done += step.completed.len();
+            let ours = step.completed.iter().filter(|id| ids.contains(&id.0));
+            done += ours.count();
+        }
+        if done == ids.len() {
+            return generated;
         }
     }
-    generated
+    panic!("{done} of {} requests completed", ids.len());
 }
 
 /// Serve one request alone: its tokens, and how many steps it took to emit
@@ -130,6 +145,7 @@ fn run_counting(engine: &mut Engine, id: u64, prompt: &[i32], output: u32) -> (V
         steps += 1;
         assert!(steps < 200, "request {id} did not complete");
         for (_, step) in engine.step_devices().expect("the step runs") {
+            assert!(step.refused.is_empty(), "refused: {:?}", step.refused);
             for (_, token) in step.generated {
                 first.get_or_insert(steps);
                 generated.push(token);
@@ -259,7 +275,6 @@ fn resumes(in_host: SnapshotArenaSize, vram_checkpoints: usize) {
         return;
     };
     const LONG_OUTPUT: u32 = 12;
-    let token = |seed: usize, i: usize| ((seed * 104_729 + i * 7919 + 1234) % 100_000) as i32;
     let long: Vec<i32> = (0..4400).map(|i| token(1, i)).collect();
     let mut sibling = long[..2100].to_vec();
     sibling.extend((0..150).map(|i| token(2, i)));
@@ -335,6 +350,77 @@ fn resumes(in_host: SnapshotArenaSize, vram_checkpoints: usize) {
     );
 }
 
+/// The projector's path and the encoder's configuration, or `None` with a
+/// `SKIPPED` line.
+fn projector(path: &std::path::Path, model: &ModelConfig) -> Option<(PathBuf, MuseVisionConfig)> {
+    let mmproj = std::env::var_os("LLMCUDA_MUSE_MMPROJ").map_or_else(
+        || path.with_file_name("mmproj-Muse-Glimmer-1.5-30B-BF16.gguf"),
+        PathBuf::from,
+    );
+    if !mmproj.exists() {
+        println!("SKIPPED: no Muse projector at {}", mmproj.display());
+        return None;
+    }
+    let file = GgufFile::open(&mmproj).expect("the projector parses");
+    let tower =
+        MuseVisionConfig::from_gguf(&file, model).expect("the encoder's configuration reads");
+    Some((mmproj, tower))
+}
+
+fn token(seed: usize, i: usize) -> i32 {
+    ((seed * 104_729 + i * 7919 + 1234) % 100_000) as i32
+}
+
+/// Serve picture `seed`, 333x207 pixels in 22x14 patches and 77 tokens, from
+/// the 231st token of a prompt that ends on it, so that what follows is the
+/// picture's to decide.
+fn serve_picture(engine: &mut Engine, tower: &MuseVisionConfig, id: u64, seed: u32) -> Vec<i32> {
+    const IMAGE_START: i32 = 200_080;
+    const IMAGE_END: i32 = 200_081;
+    const PATCH: i32 = 200_092;
+    let (w, h) = (333u32, 207u32);
+    let rgb: Vec<u8> = (0..(w * h) as usize)
+        .flat_map(|i| {
+            let (x, y) = ((i % w as usize) as u32, (i / w as usize) as u32);
+            match seed {
+                1 => [230, 20 + (x * 40 / w) as u8, 20 + (y * 40 / h) as u8],
+                _ => [if (x / 24 + y / 24) % 2 == 0 { 240 } else { 15 }; 3],
+            }
+        })
+        .collect();
+    let pre = preprocess_image(tower, &rgb, w, h, 1024).expect("preprocess");
+    let image = PreprocessedImage {
+        patches: pre.patches,
+        grid_h: pre.grid_h,
+        grid_w: pre.grid_w,
+    };
+    let mut prompt: Vec<i32> = (0..230).map(|i| token(1, i)).collect();
+    prompt.push(IMAGE_START);
+    let placement = ImagePlacement {
+        start: prompt.len(),
+        grid_h: image.grid_h / 2,
+        grid_w: image.grid_w / 2,
+        content_hash: u64::from(seed),
+    };
+    assert_eq!(placement.tokens(), 77);
+    prompt.extend([PATCH; 77]);
+    prompt.push(IMAGE_END);
+    engine
+        .place_tokens(
+            NewRequest {
+                id: RequestId(id),
+                prompt_tokens: prompt.len() as u32,
+                max_output_tokens: OUTPUT,
+            },
+            prompt,
+            vec![SequenceImage::new(placement, image)],
+            SamplingParams::GREEDY,
+            None,
+        )
+        .unwrap_or_else(|failure| panic!("request {id} was not placed: {failure}"));
+    run(engine, &[id]).remove(&id).expect("served")
+}
+
 /// An image served through the engine: encoded at admission, its rows in
 /// place of its placeholders through prefill pieces that cut it, and the
 /// kept sequences matched on its content.
@@ -347,28 +433,13 @@ fn resumes(in_host: SnapshotArenaSize, vram_checkpoints: usize) {
 /// image's first row.
 #[test]
 fn an_images_rows_stand_in_the_prompt() {
-    use llmcuda_engine::image::{ImagePlacement, SequenceImage};
-    use llmcuda_kernels::muse_vision::preprocess_image;
-    use llmcuda_kernels::vision::PreprocessedImage;
-    use llmcuda_model::MuseVisionConfig;
-
     let _resident = RESIDENT_MODEL.lock().unwrap_or_else(|e| e.into_inner());
     let Some((path, model)) = served() else {
         return;
     };
-    let mmproj = std::env::var_os("LLMCUDA_MUSE_MMPROJ").map_or_else(
-        || path.with_file_name("mmproj-Muse-Glimmer-1.5-30B-BF16.gguf"),
-        PathBuf::from,
-    );
-    if !mmproj.exists() {
-        println!("SKIPPED: no Muse projector at {}", mmproj.display());
+    let Some((mmproj, tower)) = projector(&path, &model) else {
         return;
-    }
-    let tower = MuseVisionConfig::from_gguf(
-        &GgufFile::open(&mmproj).expect("the projector parses"),
-        &model,
-    )
-    .expect("the encoder's configuration reads");
+    };
     let mut engine = engine_with(
         &path,
         &model,
@@ -379,66 +450,14 @@ fn an_images_rows_stand_in_the_prompt() {
             ..ServingConfig::new(256)
         },
     );
-
-    // 333x207 pixels: 22x14 patches, 77 tokens.
-    let (w, h) = (333u32, 207u32);
-    let picture = |seed: u32| {
-        let rgb: Vec<u8> = (0..(w * h) as usize)
-            .flat_map(|i| {
-                let (x, y) = ((i % w as usize) as u32, (i / w as usize) as u32);
-                match seed {
-                    1 => [230, 20 + (x * 40 / w) as u8, 20 + (y * 40 / h) as u8],
-                    _ => [if (x / 24 + y / 24) % 2 == 0 { 240 } else { 15 }; 3],
-                }
-            })
-            .collect();
-        let pre = preprocess_image(&tower, &rgb, w, h, 1024).expect("preprocess");
-        PreprocessedImage {
-            patches: pre.patches,
-            grid_h: pre.grid_h,
-            grid_w: pre.grid_w,
-        }
-    };
-    const IMAGE_START: i32 = 200_080;
-    const IMAGE_END: i32 = 200_081;
-    const PATCH: i32 = 200_092;
-    let token = |seed: usize, i: usize| ((seed * 104_729 + i * 7919 + 1234) % 100_000) as i32;
-    let mut prompt: Vec<i32> = (0..230).map(|i| token(1, i)).collect();
-    prompt.push(IMAGE_START);
-    let start = prompt.len();
-    prompt.extend([PATCH; 77]);
-    // The prompt ends on the image, so what follows is the image's to
-    // decide.
-    prompt.push(IMAGE_END);
     let strangers: Vec<Vec<i32>> = (4..7)
         .map(|seed| (0..40).map(|i| token(seed, i)).collect())
         .collect();
 
     let mut next_id = 100u64;
     let mut serve = |engine: &mut Engine, seed: u32| {
-        let image = picture(seed);
-        let placement = ImagePlacement {
-            start,
-            grid_h: image.grid_h / 2,
-            grid_w: image.grid_w / 2,
-            content_hash: u64::from(seed),
-        };
-        assert_eq!(placement.tokens(), 77);
         next_id += 1;
-        engine
-            .place_tokens(
-                NewRequest {
-                    id: RequestId(next_id),
-                    prompt_tokens: prompt.len() as u32,
-                    max_output_tokens: OUTPUT,
-                },
-                prompt.clone(),
-                vec![SequenceImage::new(placement, image)],
-                SamplingParams::GREEDY,
-                None,
-            )
-            .unwrap_or_else(|failure| panic!("request {next_id} was not placed: {failure}"));
-        run(engine, &[next_id]).remove(&next_id).expect("served")
+        serve_picture(engine, &tower, next_id, seed)
     };
     let mut forget_id = 1000u64;
     let mut forget = |engine: &mut Engine| {
@@ -465,4 +484,44 @@ fn an_images_rows_stand_in_the_prompt() {
         b_after_a, b_cold,
         "a kept sequence was resumed past where its image differs"
     );
+}
+
+/// An encoder that is on the card only while it works finds room for its
+/// weights there: a server that has one keeps no matrix in binary16, which
+/// would be made of the room that was planned for it.
+#[test]
+fn an_encoder_on_demand_finds_its_room() {
+    let _resident = RESIDENT_MODEL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((path, mut model)) = served() else {
+        return;
+    };
+    let Some((mmproj, tower)) = projector(&path, &model) else {
+        return;
+    };
+    let projector = GgufFile::open(&mmproj).expect("the projector parses");
+    let weights: u64 = projector.tensors().iter().map(|t| t.n_bytes).sum();
+    // What `--mmproj-on-demand` sets, of the configuration a server serves
+    // by. The model's file says nothing of it.
+    let muse: &mut MuseConfig = model.get_mut().expect("a muse-glimmer configuration");
+    muse.vision_on_demand = true;
+    let mut engine = engine_with(
+        &path,
+        &model,
+        ServingConfig {
+            snapshot_slots: SnapshotArenaSize::NONE,
+            mmproj: Some(mmproj),
+            max_image_patches: 4096,
+            ..ServingConfig::new(2048)
+        },
+    );
+    let (free, _) = memory();
+    println!("{:.2} GiB free, {:.2} of weights", gib(free), gib(weights));
+    let (a, b) = (
+        serve_picture(&mut engine, &tower, 1, 1),
+        serve_picture(&mut engine, &tower, 2, 2),
+    );
+    assert_eq!((a.len(), b.len()), (OUTPUT as usize, OUTPUT as usize));
+    assert_ne!(a, b, "another picture changed nothing");
+    // The weights, and the caches of three sequences of 5,461 positions.
+    assert!(free > weights + (4 << 30), "{:.2} GiB free", gib(free));
 }

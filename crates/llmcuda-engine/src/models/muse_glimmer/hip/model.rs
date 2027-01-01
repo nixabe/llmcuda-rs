@@ -14,6 +14,7 @@ use llmcuda_model::{ModelConfig, MuseConfig};
 use super::super::{Res, err};
 use super::dflash2::MuseDflash2;
 use super::weights::{Layer, Mat, f32_tensor, matrix, stacked};
+use crate::serving::runtime::RuntimeConfig;
 
 /// The model's weights on one device, and the kernels that run it.
 pub struct MuseModel {
@@ -190,15 +191,14 @@ impl MuseModel {
     }
 
     /// The CUDA forward keeps matrices in binary16 for its library in the
-    /// memory `sequences` sequences leave free. This one's products read the
+    /// memory a server's slots leave free. This one's products read the
     /// file's blocks at every width, so nothing is kept.
     pub(crate) fn keep_spare(
         &mut self,
         _stream: &Arc<HipStream>,
-        _sequences: usize,
-        _max_seq: usize,
+        _config: &ModelConfig,
+        _runtime: &RuntimeConfig,
         _drafter: Option<&MuseDflash2>,
-        _images: bool,
     ) -> Res<usize> {
         Ok(0)
     }

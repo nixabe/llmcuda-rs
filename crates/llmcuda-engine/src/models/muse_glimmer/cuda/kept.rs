@@ -11,41 +11,45 @@ use cudarc::driver::CudaStream;
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::kernels::muse::HEAD_DIM;
-use llmcuda_model::MuseConfig;
+use llmcuda_model::{ModelConfig, MuseConfig};
 
 use super::super::{Res, err};
 use super::dflash2::MuseDflash2;
 use super::model::MuseModel;
 use super::state::MuseState;
+use crate::serving::runtime::RuntimeConfig;
 
 /// Memory of a card that is left to whatever else may want some.
 const LEFT: usize = 2 << 30;
 
 impl MuseModel {
-    /// [`Self::keep_halves`] in what the card has free, but for [`LEFT`] and
-    /// what is still to be asked for: the caches of `sequences` sequences of
-    /// up to `max_seq` positions and, each with one, their contexts of the
-    /// `drafter` and the rows of their `images`. An encoder that comes to the
-    /// card on demand finds it as empty as it was planned to be: with one,
-    /// nothing is kept.
+    /// [`Self::keep_halves`] in what a card has free once a server has loaded,
+    /// but for [`LEFT`] and what its slots are planned for: each one's caches
+    /// of a share of the context, its context of the `drafter` and the rows
+    /// of its images.
+    ///
+    /// Nothing beside an encoder that comes to the card on demand, which was
+    /// promised the card as the plan leaves it. That is a choice of the
+    /// configuration the server serves by, `config`, and not of the model's
+    /// own, which is what its file says.
     pub(crate) fn keep_spare(
         &mut self,
         stream: &Arc<CudaStream>,
-        sequences: usize,
-        max_seq: usize,
+        config: &ModelConfig,
+        runtime: &RuntimeConfig,
         drafter: Option<&MuseDflash2>,
-        images: bool,
     ) -> Res<usize> {
-        let muse = self.config.get::<MuseConfig>();
-        if images && muse.is_some_and(|muse| muse.vision_on_demand) {
+        let images = runtime.mmproj.is_some();
+        let muse = config.get::<MuseConfig>();
+        let on_demand = images && muse.is_some_and(|muse| muse.vision_on_demand);
+        if on_demand {
             return Ok(0);
         }
-        // An image's rows are no more than a sequence's positions, binary16.
-        let rows = if images { 2 * self.hidden * max_seq } else { 0 };
-        let drafter = drafter.map_or(0, |drafter| drafter.context_bytes() as usize);
-        let each = MuseState::bytes_for(self, max_seq) + drafter + rows;
+        let share = runtime.sequence_ceiling.max(1);
+        let rows = if images { self.row_bytes(share) } else { 0 };
+        let each = self.sequence_bytes(share, drafter) + rows;
         let memory = Cuda::memory_info(Cuda::stream_device(stream)).map_err(err)?;
-        let later = each.saturating_mul(sequences).saturating_add(LEFT);
+        let later = each.saturating_mul(runtime.max_batch).saturating_add(LEFT);
         self.keep_halves(stream, (memory.free as usize).saturating_sub(later))
     }
 
@@ -75,5 +79,18 @@ impl MuseModel {
             }
         }
         Ok(taken)
+    }
+
+    /// What a sequence of up to `max_seq` positions takes of the card, with
+    /// its context of the `drafter`.
+    fn sequence_bytes(&self, max_seq: usize, drafter: Option<&MuseDflash2>) -> usize {
+        let drafter = drafter.map_or(0, |drafter| drafter.context_bytes() as usize);
+        MuseState::bytes_for(self, max_seq) + drafter
+    }
+
+    /// Of `rows` rows of images, binary16: no more than the positions of the
+    /// sequence they are in.
+    fn row_bytes(&self, rows: usize) -> usize {
+        size_of::<u16>() * self.hidden * rows
     }
 }

@@ -61,8 +61,12 @@ pub struct MusePass {
     pub(super) seg: CudaSlice<i32>,
     pub(super) positions: CudaSlice<i32>,
     host_table: Vec<u64>,
+    /// Whether [`Self::table`] holds `host_table`.
+    table_there: bool,
     pub(super) host_seg: Vec<i32>,
     pub(super) host_ids: Vec<i32>,
+    /// A prefill piece's tokens.
+    pub(super) host_tokens: Vec<i32>,
     /// A norm weight of ones: the embedding's norm has none.
     pub(super) ones: CudaSlice<f32>,
 }
@@ -169,8 +173,10 @@ impl MusePass {
             seg: Cuda::alloc_zeros::<i32>(stream, 2 * segments).map_err(err)?,
             positions: Cuda::alloc_zeros::<i32>(stream, segments).map_err(err)?,
             host_table: vec![0; model.layer_count() * segments * 2],
+            table_there: false,
             host_seg: Vec::with_capacity(2 * segments),
             host_ids: vec![0; b],
+            host_tokens: Vec::with_capacity(width),
             ones: Cuda::upload(stream, &vec![1.0f32; hd]).map_err(err)?,
         })
     }
@@ -224,7 +230,9 @@ impl MusePass {
         &self.logits
     }
 
-    /// Fill the cache table for `states` (segment `i` is `states[i]`).
+    /// Fill the cache table for `states` (segment `i` is `states[i]`). The
+    /// card has the table of the pass before, which for the same sequences is
+    /// this one's.
     pub(super) fn table(
         &mut self,
         stream: &Arc<CudaStream>,
@@ -232,15 +240,22 @@ impl MusePass {
         states: &[&MuseState],
     ) -> Res<()> {
         let segments = self.rows;
+        let mut moved = false;
         for (layer, _) in model.layers.iter().enumerate() {
             for (s, state) in states.iter().enumerate() {
                 let (k, v) = &state.caches[layer];
                 let at = (layer * segments + s) * 2;
-                self.host_table[at] = Cuda::address(k, stream).raw();
-                self.host_table[at + 1] = Cuda::address(v, stream).raw();
+                let to = [k, v].map(|cache| Cuda::address(cache, stream).raw());
+                moved |= self.host_table[at..at + 2] != to;
+                self.host_table[at..at + 2].copy_from_slice(&to);
             }
         }
-        Cuda::copy_from_host(stream, &self.host_table, &mut self.table, 0).map_err(err)
+        if moved || !self.table_there {
+            self.table_there = false;
+            Cuda::copy_from_host(stream, &self.host_table, &mut self.table, 0).map_err(err)?;
+            self.table_there = true;
+        }
+        Ok(())
     }
 
     /// The head over the first `rows` rows of the planes: logits, scaled

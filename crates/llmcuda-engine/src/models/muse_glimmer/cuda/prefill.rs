@@ -64,8 +64,9 @@ impl MusePass {
             )));
         }
         let first = state.position;
-        let ids: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
-        Cuda::copy_from_host(stream, &ids, &mut self.tokens, 0).map_err(err)?;
+        self.host_tokens.clear();
+        self.host_tokens.extend(tokens.iter().map(|&t| t as i32));
+        Cuda::copy_from_host(stream, &self.host_tokens, &mut self.tokens, 0).map_err(err)?;
         self.table(stream, model, &[&*state])?;
         self.host_seg.clear();
         self.host_seg.extend([0, first as i32]);

@@ -233,6 +233,13 @@ pub trait Backend: Sized + 'static {
         len: usize,
     ) -> Result<Self::HostBuffer<T>, Self::Error>;
 
+    /// Allocate `len` zeroed page-locked host elements: for a buffer that is
+    /// read before all of it was copied into.
+    fn alloc_host_zeros<T: Element>(
+        device: &Self::Device,
+        len: usize,
+    ) -> Result<Self::HostBuffer<T>, Self::Error>;
+
     /// Elements in a host buffer.
     fn host_len<T: Element>(buffer: &Self::HostBuffer<T>) -> usize;
 

@@ -393,6 +393,22 @@ impl Backend for Hip {
         })
     }
 
+    fn alloc_host_zeros<T: Element>(
+        device: &Arc<HipDevice>,
+        len: usize,
+    ) -> Result<HipHostBuffer<T>, HipError> {
+        // SAFETY: written in full below, before anyone is given it.
+        let buffer = unsafe { Self::alloc_host::<T>(device, len) }?;
+        // A buffer of nothing has no allocation.
+        if buffer.bytes > 0 {
+            // SAFETY: the allocation is `bytes` long and this buffer's alone.
+            // By its address, for there is no slice of what is not
+            // initialized.
+            unsafe { buffer.ptr.write_bytes(0, buffer.bytes) };
+        }
+        Ok(buffer)
+    }
+
     #[inline(always)]
     fn host_len<T: Element>(buffer: &HipHostBuffer<T>) -> usize {
         buffer.len

@@ -207,8 +207,9 @@ deeper contexts.
   or to attribute a pass moves the sequence on, so it is taken back before
   anything is timed, as `bench_qwen4` does. Its figures here are from before it
   did, all but QUASAR Q4_K_M's rates: an A/B's decode ran its warm-up's steps
-  past the depth named, and a run that attributed a pass that pass's rows
-  further. Both arms of a comparison did so alike.
+  past the depth named, and a run that attributed a pass had its first
+  sequence, and no other, that pass's rows further. Both arms of a comparison
+  did so alike.
 - **Re-measure after a rebase.** A +1.1% branch landed on a `main` that had
   meanwhile gone −5.0%.
 - **CUDA events, not `Instant`**, inside a pass.
@@ -786,10 +787,12 @@ the engine's own figures, `bench_qwen4` on one card, `--engram host`,
 decode from the depth named: the range over eight processes at one sequence,
 with its median where a run or more fell well short, and over three at three.
 Q4_K_XL's are an earlier build's, three processes each, by a `bench_qwen4`
-that timed decode some 2,100 positions past the depth and began the next
-stretch of prefill there: the two columns are not each other's comparison. A
-`bench_qwen4` rate has no server around it, so read it apart from the
-head-to-head above.
+that timed decode past the depth named: the first sequence some 2,100
+positions past it, by the pass it attributed and the decode's warm-up, and the
+other two of three by the warm-up's 64 alone. Each began the next stretch of
+prefill where its steps had left it. The two columns are not each other's
+comparison. A `bench_qwen4` rate has no server around it, so read it apart
+from the head-to-head above.
 
 | Cell | Q4_K_M | Q4_K_XL |
 | --- | --- | --- |

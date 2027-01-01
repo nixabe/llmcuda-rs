@@ -11,7 +11,8 @@
 //! their direction, and to their own where a pass is run again, or shared.
 //!
 //! With the MTP block's file there too, it drafts the same. Needs two cards
-//! and the model; SKIPS without, the drafts without the block.
+//! and the model; SKIPS without, the drafts without the block. The tests take
+//! turns.
 #[allow(dead_code)]
 mod nemochonk_common;
 
@@ -280,6 +281,7 @@ fn cosine(a: &[f32], b: &[f32]) -> f64 {
 
 #[test]
 fn halves_of_the_layers_are_one_model_whoever_makes_the_head() {
+    let _cards = nemochonk_common::alone();
     let Some((file, streams)) = there() else {
         return;
     };
@@ -330,6 +332,7 @@ fn halves_of_the_layers_are_one_model_whoever_makes_the_head() {
 #[test]
 fn a_pass_whose_rows_are_divided_is_the_same_pass() {
     const WIDE: usize = 2048;
+    let _cards = nemochonk_common::alone();
     let Some((file, streams)) = there() else {
         return;
     };
@@ -408,6 +411,7 @@ fn a_pass_whose_rows_are_divided_is_the_same_pass() {
 /// it is recurrent, on one card and behind another.
 #[test]
 fn a_piece_read_for_its_caches_leaves_the_same() {
+    let _cards = nemochonk_common::alone();
     let Some((file, streams)) = there() else {
         return;
     };
@@ -506,6 +510,7 @@ fn read_both_ways(cards: &mut NemoCards) -> Vec<Vec<f32>> {
 /// not there is an error, and the cards go on.
 #[test]
 fn logits_in_page_locked_memory_are_the_ones_on_the_card() {
+    let _cards = nemochonk_common::alone();
     let Some((file, streams)) = there() else {
         return;
     };
@@ -532,6 +537,7 @@ fn logits_in_page_locked_memory_are_the_ones_on_the_card() {
 
 #[test]
 fn where_the_layers_are_divided_changes_no_bit() {
+    let _cards = nemochonk_common::alone();
     let Some((file, streams)) = there() else {
         return;
     };

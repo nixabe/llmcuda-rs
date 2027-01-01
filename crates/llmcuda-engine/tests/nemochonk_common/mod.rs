@@ -2,7 +2,7 @@
 //! and reading the file as the CPU reference's weight source.
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
@@ -48,6 +48,14 @@ pub fn model_at() -> Option<(PathBuf, GgufFile)> {
     }
     let file = GgufFile::open(&path).expect("the model parses");
     Some((path, file))
+}
+
+/// The cards, for one test of several that have the model on them: two do not
+/// fit, and while one's cards wait for each other nobody else may use either
+/// (`llmcuda_cuda::comm`, "What else can hold a rank").
+pub fn alone() -> MutexGuard<'static, ()> {
+    static CARDS: Mutex<()> = Mutex::new(());
+    CARDS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The cards to run the model in `file` on: `LLMCUDA_NEMOCHONK_CARDS`, or as

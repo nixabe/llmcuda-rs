@@ -3,6 +3,7 @@
 //!
 //! With no driver every test here reports a skip and checks nothing.
 
+use cudarc::driver::sys;
 use llmcuda_backend::{Backend, Gemm, KernelLaunch, LaunchDims, conformance};
 use llmcuda_cuda::Cuda;
 
@@ -67,6 +68,45 @@ fn a_copy_past_the_end_of_a_buffer_panics() {
     };
     let mut buffer = Cuda::alloc_zeros::<f32>(&stream, 8).expect("alloc");
     let _ = Cuda::copy_from_host(&stream, &[0.0f32; 4], &mut buffer, 5);
+}
+
+/// The host reads what comes back as often as it likes: a sampler goes over a
+/// row of logits several times. Write-combined memory is not for that.
+#[test]
+fn page_locked_memory_is_cached_and_any_devices() {
+    let Some((device, stream, _exclusive)) = open() else {
+        return;
+    };
+    let logits: Vec<f32> = (0..1 << 18).map(|i| i as f32).collect();
+    let there = Cuda::upload(&stream, &logits).expect("upload");
+    // SAFETY: filled by the copy below before anything reads it.
+    let mut row = unsafe { Cuda::alloc_host::<f32>(&device, logits.len()) }.expect("alloc");
+    let mut flags = 0;
+    let at = (Cuda::host_slice_mut(&mut row).expect("slice")).as_mut_ptr();
+    // SAFETY: the start of an allocation of the driver's, with its context
+    // current since that.
+    let asked = unsafe { sys::cuMemHostGetFlags(&mut flags, at.cast()) };
+    asked.result().expect("the driver knows its own memory");
+    assert_eq!(flags & sys::CU_MEMHOSTALLOC_WRITECOMBINED, 0, "{flags:#x}");
+    assert_ne!(flags & sys::CU_MEMHOSTALLOC_PORTABLE, 0, "{flags:#x}");
+
+    // Read, written over, and filled again.
+    for _ in 0..3 {
+        Cuda::copy_to_pinned(&stream, &there, 0, &mut row, 0, logits.len()).expect("copy");
+        let host = Cuda::host_slice_mut(&mut row).expect("slice");
+        assert!(host == logits);
+        host.fill(f32::NEG_INFINITY);
+    }
+    // Dropped where no context is current, with a copy still on its way.
+    Cuda::copy_to_pinned(&stream, &there, 0, &mut row, 0, logits.len()).expect("copy");
+    (std::thread::spawn(move || drop(row)).join()).expect("dropped on another thread");
+    Cuda::synchronize(&stream).expect("nothing went wrong on the way");
+    device.check_err().expect("the driver took its memory back");
+
+    // SAFETY: nothing to initialize.
+    let none = unsafe { Cuda::alloc_host::<u16>(&device, 0) }.expect("an empty host buffer");
+    assert_eq!(Cuda::host_len(&none), 0);
+    assert!(Cuda::host_slice(&none).expect("slice").is_empty());
 }
 
 #[test]

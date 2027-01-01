@@ -7,6 +7,7 @@ use llmcuda_backend::{Backend, KernelLaunch, PushArg};
 use super::super::inkling::{InklingError, cfg, need};
 use super::super::muse::Act22;
 use super::kernels::NemoKernels;
+use super::products::int;
 use crate::comm::{WireIn, WireOut};
 use crate::dev::{Cuda, CudaSlice, CudaStream};
 
@@ -55,7 +56,7 @@ impl NemoKernels {
         if positions == 0 {
             return Ok(());
         }
-        let k_i = k as i32;
+        let k_i = int(k)?;
         let mut l = Cuda::launch(stream, &self.take_planes);
         l.value(&from)
             .arg(&planes.hi)

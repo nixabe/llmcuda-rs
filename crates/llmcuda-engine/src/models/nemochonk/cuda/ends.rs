@@ -90,34 +90,46 @@ impl NemoPass {
         Ok(())
     }
 
-    /// The streams a pass over `tokens` enters its first layer with.
-    pub(super) fn begin(
+    /// Read the embeddings of a pass over `tokens` into `self.embeddings`,
+    /// but for a pass that has its rows from the card before.
+    pub(super) fn embed(
         &mut self,
-        stream: &Arc<CudaStream>,
         model: &NemoModel,
         tokens: &[u32],
         given: &[Given<'_>],
     ) -> Res<()> {
-        let (rows, n) = (tokens.len(), model.hidden());
+        self.embeddings.clear();
+        if self.ends.before.is_some() {
+            return Ok(());
+        }
+        for &t in tokens {
+            model.embedding(t, &mut self.embeddings);
+        }
+        for some in given {
+            let from = some.at * model.hidden();
+            let place = self.embeddings.get_mut(from..from + some.rows.len());
+            let place = place.ok_or_else(|| err("given rows past the pass"))?;
+            place.copy_from_slice(some.rows);
+        }
+        Ok(())
+    }
+
+    /// The streams a pass of `rows` enters its first layer with: of their
+    /// `embeddings`, or what the card before leaves.
+    pub(super) fn begin(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        model: &NemoModel,
+        embeddings: &[f32],
+        rows: usize,
+    ) -> Res<()> {
+        let n = model.hidden();
         let mut h = self.scratch.get(stream, &self.parts.h);
         if let Some(link) = &self.ends.before {
             return link.receive(&mut h, 3 * rows * n).map_err(err);
         }
-        let mut embeddings = core::mem::take(&mut self.embeddings);
-        embeddings.clear();
-        for &t in tokens {
-            model.embedding(t, &mut embeddings);
-        }
-        for some in given {
-            let from = some.at * n;
-            let place = embeddings.get_mut(from..from + some.rows.len());
-            let place = place.ok_or_else(|| err("given rows past the pass"))?;
-            place.copy_from_slice(some.rows);
-        }
         let mut embedded = self.scratch.get(stream, &self.parts.embedded);
-        let uploaded = self.upload(stream, &embeddings, &mut embedded);
-        self.embeddings = embeddings;
-        uploaded?;
+        self.upload(stream, embeddings, &mut embedded)?;
         let k = &model.nemo_kernels;
         k.fan_out(stream, &embedded, &mut h, rows, n).map_err(err)
     }

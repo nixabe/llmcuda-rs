@@ -25,6 +25,19 @@ pub(super) const SINGLE_ROWS: usize = 4;
 pub(super) const TILE: usize = 4;
 pub(super) const WARPS: usize = 4;
 
+/// What a loop of a kernel steps past the end of a row by, at most.
+const TRIP: usize = 512;
+
+/// A side of a matrix as the kernels take it: an `int`, and one that they can
+/// step past.
+pub(super) fn int(side: usize) -> Result<i32, InklingError> {
+    let past = side.checked_add(TRIP).map(i32::try_from);
+    match (past, i32::try_from(side)) {
+        (Some(Ok(_)), Ok(side)) => Ok(side),
+        _ => Err(InklingError::Shape("a matrix whose sides an int counts")),
+    }
+}
+
 /// A matrix `[n_rows][k]` the decode products read.
 #[derive(Debug, Clone, Copy)]
 pub enum NemoWeight<'a> {
@@ -109,7 +122,7 @@ impl NemoKernels {
         if rows == 0 {
             return Ok(());
         }
-        let k_i = k as i32;
+        let k_i = int(k)?;
         let mut l = Cuda::launch(stream, &self.quant22);
         l.arg(x)
             .arg(&planes.hi)
@@ -170,7 +183,7 @@ impl NemoKernels {
                 }
             };
         }
-        let (n_i, k_i) = (n_rows as i32, k as i32);
+        let (n_i, k_i) = (int(n_rows)?, int(k)?);
         let mut l = Cuda::launch(stream, &self.gemv[format][rows - 1]);
         w.push(&mut l);
         l.arg(&planes.hi)
@@ -210,7 +223,7 @@ impl NemoKernels {
             return Ok(());
         }
         let (row0, count_i) = (rows.start as i64, count as i64);
-        let (n_i, k_i) = (n_rows as i32, k as i32);
+        let (n_i, k_i) = (int(n_rows)?, int(k)?);
         let mut l = Cuda::launch(stream, &self.half[format]);
         w.push(&mut l);
         l.arg(&mut *out).arg(&row0).arg(&count_i);
@@ -274,7 +287,7 @@ impl NemoKernels {
         if rows == 0 || n_rows == 0 {
             return Ok(());
         }
-        let (n_i, k_i) = (n_rows as i32, k as i32);
+        let (n_i, k_i) = (int(n_rows)?, int(k)?);
         let mut l = Cuda::launch(stream, kernel);
         l.arg(w).arg(x).arg(&mut *y).arg(&n_i).arg(&k_i);
         // SAFETY: a warp an output row below `n_rows`, a row of blocks an
@@ -282,5 +295,29 @@ impl NemoKernels {
         // callers.
         unsafe { l.launch(cfg((n_rows.div_ceil(8), rows, 1), 256, 0)) }?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_side_an_int_cannot_count_past_is_refused() {
+        assert_eq!(int(0).unwrap(), 0);
+        assert_eq!(int(12_288).unwrap(), 12_288);
+        let most = i32::MAX as usize - TRIP;
+        assert_eq!(int(most).unwrap() as usize, most);
+        // The first whole superblocks whose last trip would wrap, what no
+        // int holds, and what one would have been cut down from.
+        for side in [
+            most + 1,
+            2_147_483_392,
+            1 << 31,
+            (1 << 32) + 256,
+            usize::MAX,
+        ] {
+            assert!(int(side).is_err(), "{side}");
+        }
     }
 }

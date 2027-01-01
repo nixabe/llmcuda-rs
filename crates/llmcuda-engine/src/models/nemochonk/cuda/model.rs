@@ -160,6 +160,11 @@ impl NemoModel {
         self.config.hidden_size as usize
     }
 
+    /// Whether the model's last layer is here.
+    pub(super) fn has_end(&self) -> bool {
+        self.head.is_some() || self.last.is_some()
+    }
+
     /// Recurrent heads here.
     pub(super) fn heads(&self) -> usize {
         let all = self.config.gdn.qk_heads as usize;

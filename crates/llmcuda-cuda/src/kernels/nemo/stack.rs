@@ -10,7 +10,7 @@ use super::super::inkling::{InklingError, cfg, need};
 use super::super::muse::Act22;
 use super::kernels::NemoKernels;
 use super::plain::is_plain_for;
-use super::products::{GEMV_MAX_ROWS, NemoWeight, TILE, WARPS};
+use super::products::{GEMV_MAX_ROWS, NemoWeight, TILE, WARPS, int};
 use super::rows::address;
 use crate::comm::{WireIn, WireOut};
 use crate::dev::{Cuda, CudaFunction, CudaSlice, CudaStream};
@@ -313,7 +313,7 @@ impl StackArg {
             blocks += run.some.div_ceil(WARPS * tile);
             (of.w[i], of.aux[i], of.format[i]) = (w, aux, format);
             (of.out[i], of.to[i]) = (run.out, run.to.address());
-            of.rows[i] = run.rows as i32;
+            of.rows[i] = int(run.rows)?;
             of.apart[i] = run.apart as i32;
             of.sent[i] = run.some as i32;
             of.end[i] = blocks as i32;
@@ -345,7 +345,7 @@ fn launch(
     if blocks == 0 {
         return Ok(());
     }
-    let (k_i, x) = (k as i32, address(x, stream));
+    let (k_i, x) = (int(k)?, address(x, stream));
     let mut l = Cuda::launch(stream, kernel);
     l.value(of)
         .arg(&planes.hi)

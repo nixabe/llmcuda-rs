@@ -167,12 +167,7 @@ __device__ __forceinline__ void nemo_gemv_staged(
     const unsigned char *w, const unsigned char *aux, const signed char *xh,                     \
         const unsigned char *xm, const unsigned char *xl, const float *xd, float *y, int n_rows, \
         int k
-#define NEMO_GEMV_SET(NAME, F)                                                                   \
-    extern "C" __global__ void __launch_bounds__(NEMO_GWARPS * 32) nemo_gemv_##NAME##_r1(        \
-        NEMO_GEMV_ARGS) {                                                                        \
-        __shared__ __align__(16) unsigned char sx[2][NEMO_XTRIP];                                \
-        nemo_gemv_staged<F, 4>(sx, w, aux, xh, xm, xl, xd, y, n_rows, k, blockIdx.x);            \
-    }                                                                                            \
+#define NEMO_GEMV_FEW(NAME, F)                                                                   \
     extern "C" __global__ void __launch_bounds__(NEMO_GWARPS * 32) nemo_gemv_##NAME##_r2(        \
         NEMO_GEMV_ARGS) {                                                                        \
         nemo_gemv<F, 2, 4>(w, aux, xh, xm, xl, xd, y, n_rows, k, blockIdx.x);                    \
@@ -185,12 +180,20 @@ __device__ __forceinline__ void nemo_gemv_staged(
         NEMO_GEMV_ARGS) {                                                                        \
         nemo_gemv<F, 4, 4>(w, aux, xh, xm, xl, xd, y, n_rows, k, blockIdx.x);                    \
     }
+#define NEMO_GEMV_SET(NAME, F)                                                                   \
+    extern "C" __global__ void __launch_bounds__(NEMO_GWARPS * 32) nemo_gemv_##NAME##_r1(        \
+        NEMO_GEMV_ARGS) {                                                                        \
+        __shared__ __align__(16) unsigned char sx[2][NEMO_XTRIP];                                \
+        nemo_gemv_staged<F, 4>(sx, w, aux, xh, xm, xl, xd, y, n_rows, k, blockIdx.x);            \
+    }                                                                                            \
+    NEMO_GEMV_FEW(NAME, F)
 NEMO_GEMV_SET(iq2xxs, LB_IQ2XXS)
 NEMO_GEMV_SET(iq2s, LB_IQ2S)
 NEMO_GEMV_SET(iq3xxs, LB_IQ3XXS)
 NEMO_GEMV_SET(iq3s, LB_IQ3S)
 NEMO_GEMV_SET(q6k, LB_Q6K)
-NEMO_GEMV_SET(q8, NEMO_Q8)
+// Q8_0 has a loop of its own for one row (`plain.cuh`).
+NEMO_GEMV_FEW(q8, NEMO_Q8)
 
 // Rows `row0 ..` of a matrix `[n_rows][k]` as binary16, `[..][k]`, for a
 // library GEMM to contract: a code times its step is exact in fp32, and is

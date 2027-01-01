@@ -8,7 +8,7 @@ use llmcuda_backend::{Backend, KernelLaunch, PushArg};
 use super::super::inkling::{InklingError, cfg};
 use super::super::muse::Act22;
 use super::kernels::NemoKernels;
-use super::products::{SINGLE_ROWS, WARPS};
+use super::products::{SINGLE_ROWS, WARPS, int};
 use super::rows::address;
 use super::stack::{RUNS, StackArg, TakenRun, WiredRun};
 use crate::dev::{Cuda, CudaSlice, CudaStream};
@@ -55,7 +55,7 @@ impl NemoKernels {
         if blocks == 0 {
             return Ok(());
         }
-        let (k_i, x) = (k as i32, address(x, stream));
+        let (k_i, x) = (int(k)?, address(x, stream));
         let mut l = Cuda::launch(stream, kernel);
         l.value(&of)
             .arg(&planes.hi)

@@ -125,6 +125,10 @@ name = "bench_nemo_mtp"
 required-features = ["cuda"]
 
 [[bin]]
+name = "bench_nemo_read"
+required-features = ["cuda"]
+
+[[bin]]
 name = "bench_muse"
 required-features = ["device"]
 

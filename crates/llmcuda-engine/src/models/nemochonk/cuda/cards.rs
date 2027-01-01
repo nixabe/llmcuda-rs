@@ -28,7 +28,7 @@ use super::joint::Joints;
 use super::layer::Turn;
 use super::model::NemoModel;
 use super::mtp::NemoMtp;
-use super::pass::{Given, NemoPass, Tap};
+use super::pass::{Chosen, Given, NemoPass, Tap, Wanted};
 use super::sequence::NemoSequence;
 use super::share::{Aid, Sharing};
 use super::verify::DRAFTED_TOGETHER;
@@ -62,6 +62,24 @@ impl Drop for NemoCards {
         // A card that waits for another could not be freed.
         self.halt();
     }
+}
+
+/// A row of logits on the host, in page-locked memory.
+pub struct HostRow(<Cuda as Backend>::HostBuffer<f32>);
+
+/// Where row `row` of `held` logits begins, `vocab` to a row, if it is among
+/// them and `room` on the host is for one row: of a longer one the rest would
+/// be nobody's.
+fn row_at(row: usize, vocab: usize, held: usize, room: usize) -> Res<usize> {
+    if room != vocab {
+        return Err(err(format!(
+            "room for {room} logits, and a row has {vocab}"
+        )));
+    }
+    let end = row.checked_add(1).and_then(|rows| rows.checked_mul(vocab));
+    end.filter(|&end| end <= held)
+        .map(|end| end - vocab)
+        .ok_or_else(|| err(format!("no row {row} among {held} logits")))
 }
 
 /// Which rows a pass over several sequences has: so many of each, one's
@@ -235,7 +253,28 @@ impl NemoCards {
             sequences: &mut [sequence],
             each: &[tokens.len()],
         };
-        self.advance(rows, tokens, given, logits, tap, false)
+        self.advance(rows, tokens, given, Wanted::Rows(logits), tap, false)
+    }
+
+    /// Run `tokens`, a piece of a prompt, at the next positions of `sequence`
+    /// for nothing but what the ones after them read. Neither
+    /// [`Self::hidden_rows`] nor [`Self::follow`] has anything of them then.
+    pub fn read(&mut self, sequence: &mut NemoSequence, tokens: &[u32]) -> Res<()> {
+        self.read_given(sequence, tokens, &[])
+    }
+
+    /// [`Self::read`] with some rows' embeddings `given`.
+    pub(super) fn read_given(
+        &mut self,
+        sequence: &mut NemoSequence,
+        tokens: &[u32],
+        given: &[Given<'_>],
+    ) -> Res<()> {
+        let rows = Rows {
+            sequences: &mut [sequence],
+            each: &[tokens.len()],
+        };
+        self.advance(rows, tokens, given, Wanted::Cache, None, false)
     }
 
     /// Run the next token of each of `sequences`, at most
@@ -246,7 +285,8 @@ impl NemoCards {
         let each = each.get(..sequences.len());
         let each = each.ok_or_else(|| err(format!("{} sequences together", sequences.len())))?;
         let rows = Rows { sequences, each };
-        self.advance(rows, tokens, &[], tokens.len(), None, false)
+        let wanted = Wanted::Rows(tokens.len());
+        self.advance(rows, tokens, &[], wanted, None, false)
     }
 
     /// Run `tokens`, `each` so many of `sequences`, and leave every row's
@@ -265,7 +305,8 @@ impl NemoCards {
             return Err(err("a pass that keeps no rows' states"));
         }
         let rows = Rows { sequences, each };
-        self.advance(rows, tokens, &[], tokens.len(), None, true)
+        let wanted = Wanted::Rows(tokens.len());
+        self.advance(rows, tokens, &[], wanted, None, true)
     }
 
     /// Whether a narrow pass that begins now is to be shared: a card in the
@@ -344,14 +385,15 @@ impl NemoCards {
         rows: Rows<'_, '_>,
         tokens: &[u32],
         given: &[Given<'_>],
-        logits: usize,
+        wanted: Wanted,
         mut tap: Option<Tap<'_>>,
         keep: bool,
     ) -> Res<()> {
         let narrow = tokens.len() <= GEMV_MAX_ROWS;
-        let shared = narrow && logits == tokens.len() && tap.is_none() && self.shares();
+        let all = wanted.logits() == tokens.len();
+        let shared = narrow && all && tap.is_none() && self.shares();
         if self.joints.is_some() {
-            let done = self.advance_halves(rows, tokens, given, logits, keep, shared);
+            let done = self.advance_halves(rows, tokens, given, wanted, keep, shared);
             return self.passed(done, narrow);
         }
         for i in 0..self.cards.len() {
@@ -370,7 +412,7 @@ impl NemoCards {
                 .zip(other)
                 .map(|(sharing, other)| sharing.aid(i, other, tokens.len()));
             let done = (card.pass).advance(
-                stream, model, &mut turns, tokens, given, logits, tap, keep, aid,
+                stream, model, &mut turns, tokens, given, wanted, tap, keep, aid,
             );
             if shared && done.is_err() {
                 return self.settled(done);
@@ -410,7 +452,13 @@ impl NemoCards {
     }
 
     /// The likeliest token of each of the first `rows` rows of logits.
-    pub fn greedy(&mut self, rows: usize) -> Res<Vec<i32>> {
+    pub fn greedy(&mut self, rows: usize) -> Res<Chosen> {
+        let live = self.last().pass.logits_rows();
+        if rows > live {
+            return Err(err(format!(
+                "asked for {rows} greedy rows, and the last pass left {live}"
+            )));
+        }
         let NemoCard {
             stream,
             model,
@@ -423,9 +471,39 @@ impl NemoCards {
     /// Row `row` of the logits the last pass left.
     pub fn logits(&self, row: usize, into: &mut [f32]) -> Res<()> {
         let NemoCard { stream, pass, .. } = self.last();
-        let at = row * self.vocab();
-        let copied = Cuda::copy_to_host(stream, &pass.logits(stream), at, into);
-        self.settled(copied.map_err(err))
+        let logits = pass.logits(stream);
+        let vocab = self.vocab();
+        let held = pass.logits_rows().saturating_mul(vocab).min(logits.len());
+        let at = row_at(row, vocab, held, into.len())?;
+        let copied = Cuda::copy_to_host(stream, &logits, at, into).map_err(err);
+        self.settled(copied)
+    }
+
+    /// Room on the host for a row of logits, to be had once and used again.
+    pub fn host_row(&self) -> Res<HostRow> {
+        let device = Cuda::stream_device(&self.last().stream);
+        // SAFETY: any bits are a float, and nobody is given the row before
+        // `logits_on_host` has filled it.
+        let row = unsafe { Cuda::alloc_host::<f32>(device, self.vocab()) };
+        Ok(HostRow(row.map_err(err)?))
+    }
+
+    /// [`Self::logits`] by way of page-locked memory: from there a sampler or
+    /// a grammar reads it, and nothing is copied twice. `into` is of this
+    /// model's [`Self::host_row`].
+    pub fn logits_on_host<'a>(&self, row: usize, into: &'a mut HostRow) -> Res<&'a mut [f32]> {
+        let NemoCard { stream, pass, .. } = self.last();
+        let logits = pass.logits(stream);
+        let (to, vocab) = (&mut into.0, self.vocab());
+        let held = pass.logits_rows().saturating_mul(vocab).min(logits.len());
+        let at = row_at(row, vocab, held, Cuda::host_len(to))?;
+        let there = Cuda::copy_to_pinned(stream, &logits, at, to, 0, vocab)
+            // For the stream and not for the buffer, which puts the
+            // thread to sleep: a step is over before it has woken up.
+            .and_then(|()| Cuda::synchronize(stream))
+            .and_then(|()| Cuda::host_slice_mut(to))
+            .map_err(err);
+        self.settled(there)
     }
 
     /// The head's input of every row of the last pass, and in a wide pass
@@ -631,4 +709,25 @@ fn marks_of(cards: &[NemoCard]) -> Res<Vec<<Cuda as Backend>::Event>> {
 /// its libraries is submitted in whichever that is.
 fn bind(card: &NemoCard) -> Res<()> {
     card.stream.context().bind_to_thread().map_err(err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::row_at;
+
+    #[test]
+    fn a_row_of_logits_is_one_the_pass_has_and_as_long_as_its_room() {
+        const VOCAB: usize = 1000;
+        assert_eq!(row_at(0, VOCAB, 6 * VOCAB, VOCAB).unwrap(), 0);
+        assert_eq!(row_at(5, VOCAB, 6 * VOCAB, VOCAB).unwrap(), 5 * VOCAB);
+        assert!(row_at(6, VOCAB, 6 * VOCAB, VOCAB).is_err(), "past the last");
+        assert!(row_at(5, VOCAB, 6 * VOCAB - 1, VOCAB).is_err(), "cut short");
+        for row in [usize::MAX, usize::MAX / VOCAB] {
+            assert!(row_at(row, VOCAB, 6 * VOCAB, VOCAB).is_err(), "{row}");
+        }
+        // Another vocabulary's: the rest of the longer would be nobody's.
+        for room in [0, VOCAB - 1, VOCAB + 1] {
+            assert!(row_at(0, VOCAB, 6 * VOCAB, room).is_err(), "{room}");
+        }
+    }
 }

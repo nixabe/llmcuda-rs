@@ -15,7 +15,7 @@ use smallvec::SmallVec;
 use super::super::super::NemoError;
 use super::super::super::layers::Lay;
 use super::super::vision::NemoVision;
-use super::super::{NemoCards, NemoModel, NemoPass, NemoSave, NemoSequence};
+use super::super::{HostRow, NemoCards, NemoModel, NemoPass, NemoSave, NemoSequence};
 use super::drafted::Drafting;
 use super::images::ImageRows;
 use super::refuse;
@@ -53,7 +53,7 @@ pub(crate) struct NemoRuntime {
     pub(super) tower: Option<NemoVision>,
     pub(super) drafting: Option<Drafting>,
     pub(super) sequences: HashMap<RequestId, Sequence>,
-    pub(super) host_logits: Vec<f32>,
+    pub(super) host_logits: HostRow,
     pub(super) scratch: Vec<(f32, u32)>,
     pub(super) pass_tokens: Vec<u32>,
     pub(super) eos: SmallVec<[i32; 2]>,
@@ -249,12 +249,12 @@ impl NemoRuntime {
         )?;
         let vocab = config.vocab_size;
         Ok(Self {
+            host_logits: cards.host_row()?,
             pass_tokens: Vec::with_capacity(cards.width()),
             cards,
             tower,
             drafting,
             sequences: HashMap::with_capacity(runtime.max_batch * 4),
-            host_logits: vec![0.0; vocab as usize],
             scratch: Vec::with_capacity(vocab as usize),
             eos,
             vocab,

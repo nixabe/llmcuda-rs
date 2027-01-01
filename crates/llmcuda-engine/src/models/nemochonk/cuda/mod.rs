@@ -53,13 +53,13 @@ mod verify;
 pub mod vision;
 mod weights;
 
-pub use cards::NemoCards;
+pub use cards::{HostRow, NemoCards};
 pub(super) use joint::Joints;
 pub use load::{Place, Upload};
 pub use model::NemoModel;
 pub use mtp::NemoMtp;
 pub(super) use pass::Given;
-pub use pass::{NemoPass, Tap};
+pub use pass::{Chosen, NemoPass, Tap};
 pub use sequence::{NemoSave, NemoSequence};
 pub(super) use state::UNREAD_ROWS;
 pub use state::{NemoCheckpoint, NemoState};

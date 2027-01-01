@@ -37,8 +37,8 @@ __device__ __forceinline__ void nemo_last(const NemoLast& of, float* __restrict_
     }
     const NemoTo y = {nullptr, of.made, of.turn, 0, n};
     if constexpr (R == 1)
-        nemo_gemv_staged<NEMO_Q8, 4, const NemoTo&>(sx, of.w, of.aux, of.xh, of.xm, of.xl, of.xd,
-                                                    y, n, of.k, blockIdx.x);
+        npl_one<4, const NemoTo&>(sx, of.w, of.aux, of.xh, of.xm, of.xl, of.xd, y, n, of.k,
+                                  blockIdx.x);
     else if constexpr (R < 4)
         nemo_gemv<NEMO_Q8, R, 4, const NemoTo&>(of.w, of.aux, of.xh, of.xm, of.xl, of.xd, y, n,
                                                 of.k, blockIdx.x);

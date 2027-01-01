@@ -258,7 +258,7 @@ impl Rig {
             info!("two cards share narrow passes");
         }
         if number("LLMCUDA_BENCH_KEPT", 0)? > 0 {
-            let taken = cards.keep_halves(&[usize::MAX; 2])?;
+            let taken = cards.keep_halves(&vec![usize::MAX; count])?;
             info!("dense matrices in binary16 too: {taken:?} bytes");
         }
         let mtp = cards.load_mtp(&block)?;

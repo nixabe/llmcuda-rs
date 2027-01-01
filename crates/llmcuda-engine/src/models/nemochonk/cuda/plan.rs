@@ -169,6 +169,7 @@ impl NemoPass {
             drafts: None,
             later: Cell::new(None),
             made: None,
+            logits_rows: Cell::new(0),
             joint: None,
             beside: Arc::new(Beside::new(stream.context())?),
         })

@@ -17,7 +17,8 @@ __device__ __forceinline__ void npl_one(
     const int tid = threadIdx.x, lane = tid & 31;
     const int n0 = (block * NEMO_GWARPS + (tid >> 5)) * RPW;
     const bool active = n0 < n_rows;
-    const int trips = (k + 511) >> 9, off = 16 * lane;
+    // Of whole superblocks, and no sum that passes an int.
+    const int trips = ((k >> 8) + 1) >> 1, off = 16 * lane;
     float acc[RPW][1];
 #pragma unroll
     for (int a = 0; a < RPW; ++a) acc[a][0] = 0.0f;
@@ -78,6 +79,12 @@ __device__ __forceinline__ void npl_one(
         }
     }
     if (active) nemo_gemv_store(acc, y, n_rows, n0);
+}
+
+// One matrix times one row, by itself. Room for five blocks, as below.
+extern "C" __global__ void __launch_bounds__(NEMO_GWARPS * 32, 5) nemo_gemv_q8_r1(NEMO_GEMV_ARGS) {
+    __shared__ __align__(16) unsigned char sx[2][NEMO_XTRIP];
+    npl_one<4>(sx, w, aux, xh, xm, xl, xd, y, n_rows, k, blockIdx.x);
 }
 
 // The same of several rows of activations, which are read where they are, and

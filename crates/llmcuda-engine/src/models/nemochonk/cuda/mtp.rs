@@ -36,7 +36,7 @@ use super::dims::Dims;
 use super::layer::{Run, Share, Shares, Then};
 use super::load::{ALONE, Loader, Place, Upload};
 use super::model::{Layer, Mixer, NemoModel, Read};
-use super::pass::NemoPass;
+use super::pass::{NemoPass, Wanted};
 use super::share::Aid;
 use super::state::{DraftState, LayerState, NemoState, UNREAD_ROWS};
 use super::step::Wrote;
@@ -143,16 +143,6 @@ fn check(file: &GgufFile, model: &ModelConfig) -> Res<()> {
 /// each, one buffer's after another's.
 type Trunk<'a> = [(&'a CudaSlice<f32>, usize)];
 
-/// What is wanted of the block's rows.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Wanted {
-    /// What the ones after them read of them: it is one layer, so its keys
-    /// and values.
-    Cache,
-    /// The head's input of each too.
-    Rows,
-}
-
 impl NemoPass {
     /// See [`Self::note`]: a pass of drafts still fits after that many.
     pub const UNREAD: usize = UNREAD_ROWS - GEMV_MAX_ROWS;
@@ -195,6 +185,7 @@ impl NemoPass {
             experts: true,
             part: false,
         });
+        // It is one layer, so what later rows read is its keys and values.
         if let (Wanted::Cache, Mixer::Attention(w)) = (wanted, &mtp.layer.mixer) {
             let reads = [Some((&mtp.layer.read, false)), None];
             self.exchange(stream, model, enter, reads, rows, None)?;
@@ -211,6 +202,7 @@ impl NemoPass {
             then: Then::Head(&mtp.head),
             l: model.first + model.layers.len(),
             kept: None,
+            unread: false,
         };
         self.layer(stream, model, run, rows, &mut None, None)
     }
@@ -231,6 +223,24 @@ impl NemoPass {
         let kernels = &model.nemo_kernels;
         kernels.pair(stream, &embedded, trunk, &mut h, rows, n)?;
         Ok(())
+    }
+
+    /// [`Self::pair`] with the embeddings of `tokens`.
+    fn pair_with(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        model: &NemoModel,
+        tokens: &[u32],
+        trunk: &Trunk<'_>,
+    ) -> Res<()> {
+        let mut embeddings = core::mem::take(&mut self.embeddings);
+        embeddings.clear();
+        for &t in tokens {
+            model.embedding(t, &mut embeddings);
+        }
+        let paired = self.pair(stream, model, &embeddings, trunk);
+        self.embeddings = embeddings;
+        paired
     }
 
     /// Take the block over the prompt's piece of `rows` tokens that the last
@@ -257,7 +267,7 @@ impl NemoPass {
         state: &mut NemoState,
         rows: usize,
     ) -> Res<()> {
-        self.follow_for(stream, model, mtp, state, rows, Wanted::Rows)
+        self.follow_for(stream, model, mtp, state, rows, Wanted::Rows(0))
     }
 
     fn follow_for(
@@ -355,11 +365,7 @@ impl NemoPass {
         if rows == 0 {
             return Ok(());
         }
-        let mut embeddings = Vec::with_capacity(rows * n);
-        for &t in tokens {
-            model.embedding(t, &mut embeddings);
-        }
-        self.pair(stream, model, &embeddings, &[(&draft.trunk, rows)])?;
+        self.pair_with(stream, model, tokens, &[(&draft.trunk, rows)])?;
         let first = draft.read;
         (draft.read, draft.unread) = (first + rows, left);
         if left > 0 {
@@ -411,7 +417,7 @@ impl NemoPass {
             return Err(err("no row to draft from"));
         }
         let n = model.hidden();
-        self.catch_up_for(stream, model, mtp, state, tokens, Wanted::Rows)?;
+        self.catch_up_for(stream, model, mtp, state, tokens, Wanted::Rows(0))?;
         let mut rows = tokens.len();
         loop {
             // The head's input is also what the next token's row reads.
@@ -425,13 +431,12 @@ impl NemoPass {
             if at >= state.capacity || !more(drafted) {
                 return Ok(());
             }
-            let mut embedding = Vec::with_capacity(n);
-            model.embedding(drafted[drafted.len() - 1].0, &mut embedding);
-            self.pair(stream, model, &embedding, &[(&last, 1)])?;
+            let next = [drafted[drafted.len() - 1].0];
+            self.pair_with(stream, model, &next, &[(&last, 1)])?;
             rows = 1;
             let draft = state.draft.as_mut().ok_or_else(|| err("no draft state"))?;
             let shares = alone(&mut draft.cache, at, 1);
-            self.over(stream, model, mtp, shares, Wanted::Rows)?;
+            self.over(stream, model, mtp, shares, Wanted::Rows(0))?;
         }
     }
 
@@ -466,8 +471,6 @@ impl NemoPass {
         }
         let n = model.hidden();
         let mut drafts: SmallVec<[&mut DraftState; DRAFTED_TOGETHER]> = SmallVec::new();
-        let mut embeddings = core::mem::take(&mut self.embeddings);
-        embeddings.clear();
         for (state, tokens) in states.iter_mut().zip(tokens) {
             let position = state.position;
             let draft = state.draft.as_mut().ok_or_else(|| err("no draft state"))?;
@@ -475,10 +478,13 @@ impl NemoPass {
             if tokens.is_empty() || tokens.len() != draft.unread {
                 return Err(err("not every row a sequence is drafted from"));
             }
-            for &t in *tokens {
-                model.embedding(t, &mut embeddings);
-            }
             drafts.push(draft);
+        }
+        // Nothing returns early between here and where they are put back.
+        let mut embeddings = core::mem::take(&mut self.embeddings);
+        embeddings.clear();
+        for &t in tokens.iter().copied().flatten() {
+            model.embedding(t, &mut embeddings);
         }
         let trunk = drafts.iter().map(|draft| (&draft.trunk, draft.unread));
         let trunk: SmallVec<[_; DRAFTED_TOGETHER]> = trunk.collect();
@@ -495,7 +501,7 @@ impl NemoPass {
                 rows,
             }
         });
-        self.over(stream, model, mtp, shares.collect(), Wanted::Rows)?;
+        self.over(stream, model, mtp, shares.collect(), Wanted::Rows(0))?;
         let hidden = self.scratch.get(stream, &self.x.full);
         let mut last = self.scratch.get(stream, &self.last.full);
         let mut end = 0;

@@ -223,6 +223,8 @@ pub trait Backend: Sized + 'static {
     }
 
     /// Allocate `len` page-locked host elements without initializing them.
+    /// The processor caches them: a host may go over what it is given as
+    /// often as over memory of its own.
     ///
     /// # Safety
     /// As [`Self::alloc_uninit`]: the contents are arbitrary until written.

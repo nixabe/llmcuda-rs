@@ -1,10 +1,11 @@
 //! Devices, streams, memory and kernels.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use cudarc::driver::{
     CudaContext, CudaEvent, CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtr,
-    DevicePtrMut, DriverError, PinnedHostSlice, result, sys,
+    DevicePtrMut, DriverError, result, sys,
 };
 use cudarc::nvrtc::Ptx;
 use llmcuda_backend::{Backend, DeviceAddress, DeviceDescription, Element, EventKind, MemoryInfo};
@@ -236,20 +237,28 @@ impl Backend for Cuda {
     ) -> Result<CudaHostBuffer<T>, DriverError> {
         let bytes = len
             .checked_mul(size_of::<T>())
-            .expect("an allocation's byte count fits a usize");
-        // SAFETY: uninitialized `u8` is sound to hold, and the caller has
-        // accepted uninitialized contents.
-        let mut pinned = unsafe { device.alloc_pinned::<u8>(bytes) }?;
-        let ptr = pinned.as_mut_ptr()?;
+            .filter(|&bytes| isize::try_from(bytes).is_ok())
+            .expect("an allocation's byte count fits an isize");
         // Blocking, so a host thread waiting on a copy sleeps rather than
-        // spins.
+        // spins. Made first: if the allocation below fails, dropping it is
+        // all the cleanup there is.
         let event = device.new_event(Some(sys::CUevent_flags::CU_EVENT_BLOCKING_SYNC))?;
+        device.bind_to_thread()?;
+        // Not the wrapper's pinned slice, which is write-combined: the
+        // processor may then read it past its caches, and a sampler goes
+        // over a row of logits several times. Portable, for any device's
+        // stream may copy to or from it.
+        let flags = sys::CU_MEMHOSTALLOC_PORTABLE;
+        // SAFETY: the context is current, and the caller has accepted
+        // uninitialized contents. The driver has no allocation of nothing,
+        // so a buffer without elements has a byte.
+        let ptr = unsafe { result::malloc_host(bytes.max(1), flags) }?;
         Ok(CudaHostBuffer {
-            _pinned: pinned,
-            ptr,
+            ptr: ptr.cast(),
             bytes,
             len,
             event,
+            untracked: AtomicBool::new(false),
             marker: core::marker::PhantomData,
         })
     }
@@ -260,6 +269,9 @@ impl Backend for Cuda {
     }
 
     fn host_slice<T: Element>(buffer: &CudaHostBuffer<T>) -> Result<&[T], DriverError> {
+        if buffer.untracked.load(Ordering::Acquire) {
+            return Err(DriverError(sys::cudaError_enum::CUDA_ERROR_UNKNOWN));
+        }
         buffer.event.synchronize()?;
         // SAFETY: the allocation is `len * size_of::<T>()` bytes, page
         // aligned, live as long as `buffer`, and every bit pattern is a
@@ -268,6 +280,9 @@ impl Backend for Cuda {
     }
 
     fn host_slice_mut<T: Element>(buffer: &mut CudaHostBuffer<T>) -> Result<&mut [T], DriverError> {
+        if buffer.untracked.load(Ordering::Acquire) {
+            return Err(DriverError(sys::cudaError_enum::CUDA_ERROR_UNKNOWN));
+        }
         buffer.event.synchronize()?;
         // SAFETY: as `host_slice`, through the exclusive borrow.
         Ok(unsafe { core::slice::from_raw_parts_mut(buffer.ptr.cast::<T>(), buffer.len) })
@@ -446,22 +461,23 @@ impl Backend for Cuda {
 
 /// Page-locked host memory holding `T`.
 ///
-/// The driver wrapper's pinned slice, allocated as bytes — the wrapper
-/// allocates only types it has blessed itself — and read as `T`.
+/// The driver's own allocation, which the processor caches as it does any
+/// other memory, freed when the buffer drops.
 ///
 /// The buffer carries one event: every copy into or out of it waits on that
 /// event before it is submitted and records it after, so copies touching the
 /// buffer run in the order they were submitted whichever streams they were
-/// submitted on, and a host read waits for the last of them. The wrapper
-/// keeps an event of its own for the same purpose, but records it only
-/// while its event tracking is on, which [`Backend::open`] turns off.
+/// submitted on, and a host read waits for the last of them.
 pub struct CudaHostBuffer<T> {
-    /// Owns the allocation; never read through.
-    _pinned: PinnedHostSlice<u8>,
+    /// Of `cuMemHostAlloc`, and this buffer's alone.
     ptr: *mut u8,
     bytes: usize,
     len: usize,
     event: CudaEvent,
+    /// Set if an async copy was queued and neither recording `event` nor
+    /// synchronizing that stream succeeded: we cannot prove the copy finished,
+    /// so we refuse host access and leak rather than free live DMA memory.
+    untracked: AtomicBool,
     marker: core::marker::PhantomData<T>,
 }
 
@@ -478,6 +494,9 @@ impl<T> CudaHostBuffer<T> {
     /// may be waited on from any device's stream.
     #[inline(always)]
     fn order_before(&self, stream: &Arc<CudaStream>) -> Result<(), DriverError> {
+        if self.untracked.load(Ordering::Acquire) {
+            return Err(DriverError(sys::cudaError_enum::CUDA_ERROR_UNKNOWN));
+        }
         stream.wait(&self.event)
     }
 
@@ -490,8 +509,21 @@ impl<T> CudaHostBuffer<T> {
     /// stream before the buffer is next touched.
     #[inline(always)]
     fn order_after(&self, stream: &Arc<CudaStream>) -> Result<(), DriverError> {
-        if stream.context() == self.event.context() {
-            self.event.record(stream)?;
+        if stream.context() == self.event.context()
+            && let Err(e) = self.event.record(stream)
+        {
+            // The async copy is already queued on `stream`: establish
+            // completion now without disturbing any pending error on the
+            // context; if that also fails, mark the buffer untracked so it
+            // is never freed or read while DMA may still be live.
+            let waited = unsafe {
+                result::ctx::set_current(stream.context().cu_ctx())
+                    .and_then(|()| result::stream::synchronize(stream.cu_stream()))
+            };
+            if waited.is_err() {
+                self.untracked.store(true, Ordering::Release);
+            }
+            return Err(e);
         }
         Ok(())
     }
@@ -499,7 +531,28 @@ impl<T> CudaHostBuffer<T> {
 
 impl<T> Drop for CudaHostBuffer<T> {
     fn drop(&mut self) {
-        // The allocation must outlive every copy recorded against it.
-        let _ = self.event.synchronize();
+        if self.untracked.load(Ordering::Acquire) {
+            return;
+        }
+        let ctx = self.event.context();
+        // Bind and wait via the raw driver API so a pending error stored on
+        // `ctx` is preserved and cannot skip waiting for an in-flight copy.
+        let waited = unsafe {
+            result::ctx::set_current(ctx.cu_ctx())
+                .and_then(|()| result::event::synchronize(self.event.cu_event()))
+        };
+        match waited {
+            Ok(()) => {
+                // SAFETY: allocated by `malloc_host` in `alloc_host` and freed
+                // only here, after `event::synchronize` established completion.
+                let freed = unsafe { result::free_host(self.ptr.cast()) };
+                ctx.record_err(freed);
+            }
+            Err(e) => {
+                // Completion could not be established: preserve the error and
+                // leak rather than free memory a live copy may still touch.
+                ctx.record_err::<()>(Err(e));
+            }
+        }
     }
 }

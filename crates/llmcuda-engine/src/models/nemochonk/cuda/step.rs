@@ -109,7 +109,7 @@ impl NemoPass {
             self.scratch.get(stream, &self.x.full),
         );
         // The head's input is read in fp32 alone.
-        let halves = matches!(then, Then::Layer(_) | Then::Block(_));
+        let halves = matches!(then, Then::Layer(_) | Then::Caches(_) | Then::Block(_));
         for some in Divided::pieces(&divided.own(), room) {
             self.step_some(stream, model, wrote, then.reads(), some.clone())?;
             if halves {

@@ -9,7 +9,7 @@ use cudarc::driver::{CudaSlice, CudaStream};
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::kernels::nemo::{GEMV_MAX_ROWS, LastProduct, Made};
-use smallvec::smallvec;
+use smallvec::{SmallVec, smallvec};
 
 use super::ends::Ends;
 use super::experts::ExpertPass;
@@ -39,6 +39,27 @@ pub type Tap<'a> = &'a mut dyn FnMut(&str, usize, &CudaSlice<f32>) -> Result<(),
 pub(in crate::models::nemochonk) struct Given<'a> {
     pub(in crate::models::nemochonk) at: usize,
     pub(in crate::models::nemochonk) rows: &'a [f32],
+}
+
+/// A token for each row of a narrow pass.
+pub type Chosen = SmallVec<[i32; GEMV_MAX_ROWS]>;
+
+/// What is wanted of a pass's rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Wanted {
+    /// What the ones after them read of them: the caches and the states.
+    Cache,
+    /// The head's input of each too, and the logits of the last so many.
+    Rows(usize),
+}
+
+impl Wanted {
+    pub(super) const fn logits(self) -> usize {
+        match self {
+            Self::Cache => 0,
+            Self::Rows(logits) => logits,
+        }
+    }
 }
 
 /// The memory of passes of up to a width, and the last one's results.
@@ -73,6 +94,9 @@ pub struct NemoPass {
     /// launches, and what the routed experts make meanwhile.
     pub(super) later: Cell<Option<LastProduct>>,
     pub(super) made: Option<Made>,
+    /// Rows of logits written by the last pass (zero before any pass or after
+    /// one that did not run the head or reused the scratch).
+    pub(super) logits_rows: Cell<usize>,
 }
 
 impl NemoPass {
@@ -84,6 +108,7 @@ impl NemoPass {
     /// The memory a pass works in. Between passes it is anyone's, and what
     /// the last one left there, its logits among it, is gone then.
     pub(super) fn scratch(&self) -> &Scratch {
+        self.logits_rows.set(0);
         &self.scratch
     }
 
@@ -115,8 +140,9 @@ impl NemoPass {
     ) -> Res<()> {
         let rows = tokens.len();
         let turns = &mut [Turn { state, rows }];
+        let wanted = Wanted::Rows(logits);
         self.advance(
-            stream, model, turns, tokens, given, logits, tap, false, None,
+            stream, model, turns, tokens, given, wanted, tap, false, None,
         )
     }
 
@@ -132,31 +158,34 @@ impl NemoPass {
         turns: &mut [Turn<'_>],
         tokens: &[u32],
         given: &[Given<'_>],
-        logits: usize,
+        wanted: Wanted,
         mut tap: Option<Tap<'_>>,
         keep: bool,
         mut aid: Option<Aid<'_>>,
     ) -> Res<()> {
-        let rows = tokens.len();
-        self.open(stream, model, turns, tokens, given, logits)?;
+        let (rows, logits) = (tokens.len(), wanted.logits());
+        self.open(model, turns, tokens, logits)?;
+        self.embed(model, tokens, given)?;
+        let embeddings = core::mem::take(&mut self.embeddings);
+        let begun = self.begin(stream, model, &embeddings, rows);
+        self.embeddings = embeddings;
+        begun?;
         self.enter(stream, model, 0, rows, aid.as_mut())?;
         let mut at = 0;
         for l in 0..model.layers.len() {
-            let run = Run::of_turns(model, turns, l, keep.then_some(at));
+            let run = Run::of_turns(model, turns, l, keep.then_some(at), wanted);
             at += run.recurrent_floats();
             self.layer(stream, model, run, rows, &mut tap, aid.as_mut())?;
         }
         self.close(stream, model, turns, rows, logits, aid.as_mut())
     }
 
-    /// The checks before a pass, and the streams its layers begin with.
+    /// The checks before a pass.
     pub(super) fn open(
         &mut self,
-        stream: &Arc<CudaStream>,
         model: &NemoModel,
         turns: &[Turn<'_>],
         tokens: &[u32],
-        given: &[Given<'_>],
         logits: usize,
     ) -> Res<()> {
         let rows = tokens.len();
@@ -184,7 +213,8 @@ impl NemoPass {
         if let Some(drafts) = &mut self.drafts {
             drafts.begin(turns.iter().map(|turn| turn.rows));
         }
-        self.begin(stream, model, tokens, given)
+        self.logits_rows.set(0);
+        Ok(())
     }
 
     /// The end of a pass: its sequences moved on, and its logits.
@@ -213,14 +243,25 @@ impl NemoPass {
         self.scratch.get(stream, &self.parts.logits)
     }
 
+    /// Rows of logits written by the last pass.
+    pub(super) fn logits_rows(&self) -> usize {
+        self.logits_rows.get()
+    }
+
     /// The likeliest token of each of the first `rows` rows of logits.
     pub fn greedy(
         &mut self,
         stream: &Arc<CudaStream>,
         model: &NemoModel,
         rows: usize,
-    ) -> Res<Vec<i32>> {
-        let mut host = vec![0i32; rows];
+    ) -> Res<Chosen> {
+        if rows > self.logits_rows.get() {
+            return Err(err(format!(
+                "asked for {rows} greedy rows, and the last pass left {}",
+                self.logits_rows.get()
+            )));
+        }
+        let mut host = Chosen::from_elem(0, rows);
         let logits = self.scratch.get(stream, &self.parts.logits);
         let mut ids = self.scratch.get(stream, &self.parts.ids);
         model
@@ -274,6 +315,7 @@ impl NemoPass {
         if rows == 0 || rows > self.width || first + rows > state.capacity {
             return Err(err(format!("a layer over {rows} rows")));
         }
+        self.logits_rows.set(0);
         let mut h = self.scratch.get(stream, &self.parts.h);
         Cuda::copy_from_host(stream, streams, &mut h, 0).map_err(err)?;
         self.enter(stream, model, l, rows, None)?;
@@ -323,6 +365,7 @@ impl NemoPass {
         rows: usize,
         aid: Option<&mut Aid<'_>>,
     ) -> Res<()> {
+        self.logits_rows.set(0);
         let head = model.head.as_ref();
         let head = head.ok_or_else(|| err("the head is on another card"))?;
         let n = model.hidden();
@@ -345,6 +388,8 @@ impl NemoPass {
         match shared {
             Some(_) => p.run_all(&self.last, &[(&head.output, &self.parts.logits)]),
             None => p.run(&head.output, &self.last, &self.parts.logits),
-        }
+        }?;
+        self.logits_rows.set(rows);
+        Ok(())
     }
 }

@@ -151,13 +151,14 @@ impl MixerPlan {
 
 impl MixerPass {
     /// The recurrence over the pass's rows `x`, from and into the states of
-    /// `shares`.
+    /// `shares`, and its output to `u`. Without a `u` a wide pass goes as far as
+    /// the states.
     pub(super) fn recurrent(
         &mut self,
         p: &mut Products<'_>,
         w: &Recurrent,
         shares: &mut [Share<'_>],
-        (x, u): (&Input, &Part<f32>),
+        (x, u): (&Input, Option<&Part<f32>>),
         kept: Option<DeltaKept<'_>>,
         meanwhile: impl FnOnce(&mut Products<'_>) -> Res<()>,
     ) -> Res<()> {
@@ -174,17 +175,13 @@ impl MixerPass {
         let mut runs: SmallVec<[DeltaRun<'_>; GEMV_MAX_ROWS]> = runs.collect::<Res<_>>()?;
         let (stream, model, rows) = (p.stream, p.model, p.rows);
         let to = &self.recurrent;
-        p.run_all(
-            x,
-            &[
-                (&w.q, &to.q),
-                (&w.k, &to.k),
-                (&w.v, &to.v),
-                (&w.gate, &to.gate),
-                (&w.alpha, &to.alpha),
-                (&w.beta, &to.beta),
-            ],
-        )?;
+        let (q, keys, v) = ((&w.q, &to.q), (&w.k, &to.k), (&w.v, &to.v));
+        let (alpha, beta) = ((&w.alpha, &to.alpha), (&w.beta, &to.beta));
+        match u {
+            Some(_) => p.run_all(x, &[q, keys, v, (&w.gate, &to.gate), alpha, beta]),
+            // The gate is on the way out.
+            None => p.run_all(x, &[q, keys, v, alpha, beta]),
+        }?;
         let k = &model.nemo_kernels;
         let (q, keys, v) = (p.get(&to.q), p.get(&to.k), p.get(&to.v));
         let projected = DeltaInputs {
@@ -227,6 +224,9 @@ impl MixerPass {
             )?;
             meanwhile(p)?;
             k.delta_scan(stream, &mixed, state, &mut read, rows, heads)?;
+            if u.is_none() {
+                return Ok(());
+            }
             let mut half = p.get(&self.out.half);
             k.gated_norm(
                 stream,
@@ -240,6 +240,7 @@ impl MixerPass {
             )
             .map_err(err)?;
         }
+        let u = u.ok_or_else(|| err("a narrow pass's output has a place"))?;
         p.run_to_sum(&w.out, &self.out, u)
     }
 

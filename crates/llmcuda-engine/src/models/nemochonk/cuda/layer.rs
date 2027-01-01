@@ -9,7 +9,7 @@ use llmcuda_cuda::kernels::nemo::GEMV_MAX_ROWS;
 use smallvec::SmallVec;
 
 use super::model::{Experts, FeedForward, Layer, Mixer, NemoModel, Read};
-use super::pass::{NemoPass, Tap};
+use super::pass::{NemoPass, Tap, Wanted};
 use super::share::Aid;
 use super::state::{LayerState, NemoState};
 use super::step::Wrote;
@@ -21,6 +21,8 @@ use super::{Res, err};
 pub(super) enum Then<'a> {
     /// The mixer of a layer, and its routed experts.
     Layer(&'a Layer),
+    /// The mixer of a layer that runs for its caches or its state alone.
+    Caches(&'a Layer),
     /// The feed-forward block.
     Block(&'a FeedForward),
     /// The head.
@@ -62,6 +64,9 @@ pub(super) struct Run<'a> {
     /// Where among the kept states ([`DraftParts::kept`]) a recurrent layer
     /// leaves its own after each row.
     pub(super) kept: Option<usize>,
+    /// Whether nobody reads what it writes to the streams, but only what it
+    /// keeps of the sequence. Of a wide pass alone.
+    pub(super) unread: bool,
 }
 
 /// The parts of a layer, cut where two cards that have half of it each need
@@ -118,6 +123,7 @@ impl<'a> Then<'a> {
                 let mixer = (&l.read, l.mixer.reads_fp32());
                 [Some(mixer), l.experts().map(routed)]
             }
+            Self::Caches(l) => [Some((&l.read, l.mixer.reads_all_fp32())), None],
             Self::Block(f) => [Some((&f.read, f.up.in_fp32())), None],
             // The head has the last rows only, and takes them from fp32.
             Self::Head(read) => [Some((read, true)), None],
@@ -136,7 +142,7 @@ impl<'a> Then<'a> {
     /// streams two cards divide, and not of a card's own alone.
     pub(super) fn reads_all_fp32(&self) -> bool {
         match self {
-            Self::Layer(l) => l.mixer.reads_all_fp32(),
+            Self::Layer(l) | Self::Caches(l) => l.mixer.reads_all_fp32(),
             Self::Block(f) => f.up.in_fp32(),
             // For whoever has the head, or an MTP block.
             Self::Head(_) => true,
@@ -168,22 +174,34 @@ impl<'a> Run<'a> {
             },
             l: model.first + l,
             kept,
+            unread: false,
         }
     }
 
-    /// The same over the rows of `turns`.
+    /// The same over the rows of `turns`, of which that is `wanted`.
     pub(super) fn of_turns(
         model: &'a NemoModel,
         turns: &'a mut [Turn<'_>],
         l: usize,
         kept: Option<usize>,
+        wanted: Wanted,
     ) -> Self {
+        let rows = turns.iter().map(|turn| turn.rows).sum();
         let shares = turns.iter_mut().map(|turn| Share {
             first: turn.state.position,
             state: &mut turn.state.layers[l],
             rows: turn.rows,
         });
-        Self::of(model, shares.collect(), l, kept)
+        let mut run = Self::of(model, shares.collect(), l, kept);
+        if wanted == Wanted::Cache && !is_narrow(rows) {
+            // The model's last layer writes for the head alone.
+            let unread = |l| l + 1 == model.layers.len() && model.has_end();
+            run.unread = unread(l);
+            if let Some(next) = model.layers.get(l + 1).filter(|_| unread(l + 1)) {
+                run.then = Then::Caches(next);
+            }
+        }
+        run
     }
 
     /// How many floats of recurrent states a sequence has of it.
@@ -225,6 +243,12 @@ impl NemoPass {
         phase: Phase,
         mut aid: Option<&mut Aid<'_>>,
     ) -> Res<()> {
+        if run.unread {
+            return match phase {
+                Phase::Mix => self.remember(stream, model, run, rows),
+                _ => Ok(()),
+            };
+        }
         let (layer, ffn) = (run.layer, run.layer.ffn.as_ref());
         // Of two cards with half of every layer each has a part of what a
         // block makes, but for an attention both do whole.
@@ -293,7 +317,7 @@ impl NemoPass {
                         let parts = self.drafts.as_mut().zip(run.kept);
                         let kept = parts.map(|(parts, at)| parts.kept_at(at));
                         self.mixer
-                            .recurrent(&mut p, w, shares, (x, out), kept, meanwhile)
+                            .recurrent(&mut p, w, shares, (x, Some(out)), kept, meanwhile)
                     }
                     Mixer::Attention(w) => {
                         meanwhile(&mut p)?;
@@ -327,6 +351,27 @@ impl NemoPass {
                 self.experts.add_up(&p, run.experts)
             }
             _ => Ok(()),
+        }
+    }
+
+    /// Of a layer in a wide pass only what later rows read.
+    fn remember(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        model: &NemoModel,
+        run: &mut Run<'_>,
+        rows: usize,
+    ) -> Res<()> {
+        let (scratch, parts) = (&self.scratch, &self.parts);
+        let library = &mut self.library;
+        let mut p = Products::new(stream, model, scratch, library, parts, rows);
+        p.join(self.joint.as_ref());
+        let (x, shares) = (&self.x, &mut run.shares);
+        match &run.layer.mixer {
+            Mixer::Recurrent(w) => {
+                (self.mixer).recurrent(&mut p, w, shares, (x, None), None, |_| Ok(()))
+            }
+            Mixer::Attention(w) => self.mixer.remember(&mut p, w, shares, x),
         }
     }
 

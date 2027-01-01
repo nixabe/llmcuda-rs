@@ -273,7 +273,7 @@ impl Aid<'_> {
         match then {
             Then::Layer(_) => self.mixer(),
             Then::Block(_) => self.whole_block(),
-            Then::Head(_) | Then::Leave => Ok(()),
+            Then::Caches(_) | Then::Head(_) | Then::Leave => Ok(()),
         }
     }
 

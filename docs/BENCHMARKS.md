@@ -217,6 +217,10 @@ deeper contexts.
 - **`ncu` does not work here** (`ERR_NVGPUCTRPERM`). Use `nsys`,
   `cuobjdump -sass`, roofline arithmetic from the GGUF tensor directory, and
   ablation.
+- **A target directory a source tree.** Two checkouts built into one share the
+  workspace's artifacts by time stamp: a build of one commit ran another's
+  kernels, and read as 7–10% slower than itself. Look in the binary for a
+  kernel only one of them has.
 - **Rebuild through Cargo.** Running `target/release/<bin>` directly has twice
   benchmarked a stale binary.
 - **Compare against llama.cpp's best settings, never its defaults:** `-ub 4096`

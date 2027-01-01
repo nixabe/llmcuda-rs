@@ -15,6 +15,7 @@ use llmcuda_model::config::LayerKind;
 
 use super::super::{Qwen4Error, err};
 use super::batch::{BatchHead, Greedy};
+use super::layers::Logits;
 use super::model::Qwen4Model;
 use super::state::Qwen4State;
 use super::widths::MIN_PARTIAL_ROWS;
@@ -537,7 +538,8 @@ impl Qwen4Pass {
         state: &mut Qwen4State,
         tokens: &[u32],
     ) -> Result<(), Qwen4Error> {
-        self.run_inner(stream, model, state, tokens, &mut |_, _, _| {}, true, true)
+        let quiet: Waypoint<'_> = &mut |_, _, _| {};
+        self.run_inner(stream, model, state, tokens, quiet, true, Logits::Last)
     }
 
     /// `tokens` — a whole number of [`Self::tokens`] — as that many
@@ -551,35 +553,44 @@ impl Qwen4Pass {
         state: &mut Qwen4State,
         tokens: &[u32],
     ) -> Result<(), Qwen4Error> {
-        let width = self.tokens;
-        if width == 0 || !tokens.len().is_multiple_of(width) {
-            return Err(err(format!(
-                "a group of {width}-position passes, got {} positions",
-                tokens.len()
-            )));
-        }
-        for pass in tokens.chunks(width) {
-            self.run(stream, model, state, pass)?;
-        }
-        Ok(())
+        self.run_piece(stream, model, state, tokens, true)
     }
 
-    /// A piece of a prompt, by [`Self::run`] or, of several passes,
-    /// [`Self::run_group`]. `_logits` says whether its last position's
-    /// logits are read, and is ignored: the HIP forward leaves out what only
-    /// they read, and this one runs every piece whole.
+    /// A piece of a prompt, as [`Self::run`] takes it or, of several
+    /// passes, [`Self::run_group`]. With `logits`, those of its last
+    /// position are left in [`Self::logits`]. Without, as for every piece
+    /// but a prompt's last, [`Self::logits`] is left as it was, and what
+    /// only they read is not run: the head, and all of the last layer that
+    /// neither the sequence nor its MTP block keeps. The state is the same
+    /// bits either way.
     pub fn run_piece(
         &mut self,
         stream: &Arc<CudaStream>,
         model: &Qwen4Model,
         state: &mut Qwen4State,
         tokens: &[u32],
-        _logits: bool,
+        logits: bool,
     ) -> Result<(), Qwen4Error> {
-        if tokens.len() > self.tokens {
-            self.run_group(stream, model, state, tokens)
-        } else {
-            self.run(stream, model, state, tokens)
+        let width = self.tokens;
+        if tokens.len() > width && !tokens.len().is_multiple_of(width) {
+            return Err(err(format!(
+                "a group of {width}-position passes, got {} positions",
+                tokens.len()
+            )));
+        }
+        let mut left = tokens;
+        loop {
+            let (piece, after) = left.split_at(left.len().min(width));
+            let wanted = match logits && after.is_empty() {
+                true => Logits::Last,
+                false => Logits::Nothing,
+            };
+            let quiet: Waypoint<'_> = &mut |_, _, _| {};
+            self.run_inner(stream, model, state, piece, quiet, true, wanted)?;
+            if after.is_empty() {
+                return Ok(());
+            }
+            left = after;
         }
     }
 
@@ -610,6 +621,6 @@ impl Qwen4Pass {
         tokens: &[u32],
         on: Waypoint<'_>,
     ) -> Result<(), Qwen4Error> {
-        self.run_inner(stream, model, state, tokens, on, false, true)
+        self.run_inner(stream, model, state, tokens, on, false, Logits::Last)
     }
 }

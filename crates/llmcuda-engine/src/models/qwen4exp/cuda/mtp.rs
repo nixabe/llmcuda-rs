@@ -43,6 +43,7 @@ use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::kernels::lm_head::HeadTensor;
 
+use super::layers::Logits;
 use super::{Matrix, MixerWeights, NO_LAYER, Qwen4Error, Qwen4Model, Qwen4Pass, Qwen4State, err};
 
 /// What the block reads besides a layer's weights, which are held with the
@@ -286,7 +287,15 @@ impl Qwen4Pass {
                 "a window's head over every row is made by prepare_rows",
             ));
         }
-        self.run_inner(stream, model, state, tokens, &mut |_, _, _| {}, true, false)
+        self.run_inner(
+            stream,
+            model,
+            state,
+            tokens,
+            &mut |_, _, _| {},
+            true,
+            Logits::EveryRow,
+        )
     }
 
     /// Make the head over every row a window ([`Self::run_rows`]) reads:

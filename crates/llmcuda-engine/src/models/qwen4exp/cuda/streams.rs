@@ -62,24 +62,25 @@ impl Qwen4Pass {
             .map_err(err)
     }
 
-    /// One stream mixer: `self.residual` into `self.mixed`, and for a layer's
-    /// mixer the injection weights into `self.inject`.
+    /// The first launch of [`Self::mix`]: every stream's row of the
+    /// residual under its RMS norm and `weight`, into `self.normalized`,
+    /// with the combine left to it ([`Self::settle`]'s, in the same launch)
+    /// applied to the residual first. Whether it wrote the rows in fp16 too,
+    /// where a wide pass's projections read them.
     ///
-    /// `fused` lets a narrow pass take the two-launch form, which hands `on`
-    /// the norm and nothing after it.
-    pub(super) fn mix(
+    /// The residual it leaves is not [`Self::settle`]'s to the last bit: a
+    /// wide pass's kernel adds with a fused multiply-add, and that one's
+    /// rounds twice.
+    pub(super) fn normalize_streams(
         &mut self,
         stream: &Arc<CudaStream>,
         model: &Qwen4Model,
-        w: &MixerWeights,
-        layer: usize,
-        on: Waypoint<'_>,
-        fused: bool,
-    ) -> Result<(), Qwen4Error> {
+        weight: &CudaSlice<f32>,
+    ) -> Result<bool, Qwen4Error> {
         let (t, g) = (self.rows, model.streams);
         let wide = g.wide();
         let half_tc = self.gdn.takes_tensor_cores(t) && self.gdn.half_gemm_enabled();
-        let mut prestaged_half = false;
+        let mut staged = false;
         match self.pending.take() {
             // The block output a combine left to this launch.
             Some(which) => {
@@ -116,14 +117,14 @@ impl Qwen4Pass {
                             &mut self.residual,
                             output,
                             inject,
-                            &w.norm,
+                            weight,
                             &mut self.normalized,
                             out_half,
                             t,
                             model.eps,
                         )
                         .map_err(err)?;
-                    prestaged_half = true;
+                    staged = true;
                 } else {
                     let output: &CudaSlice<f32> = match which {
                         BlockOut::Embedding => &self.embedding,
@@ -138,7 +139,7 @@ impl Qwen4Pass {
                             &mut self.residual,
                             output,
                             inject,
-                            &w.norm,
+                            weight,
                             &mut self.normalized,
                             t,
                             model.eps,
@@ -152,13 +153,34 @@ impl Qwen4Pass {
                     stream,
                     g,
                     &self.residual,
-                    &w.norm,
+                    weight,
                     &mut self.normalized,
                     t,
                     model.eps,
                 )
                 .map_err(err)?,
         }
+        Ok(staged)
+    }
+
+    /// One stream mixer: `self.residual` into `self.mixed`, and for a layer's
+    /// mixer the injection weights into `self.inject`.
+    ///
+    /// `fused` lets a narrow pass take the two-launch form, which hands `on`
+    /// the norm and nothing after it.
+    pub(super) fn mix(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        model: &Qwen4Model,
+        w: &MixerWeights,
+        layer: usize,
+        on: Waypoint<'_>,
+        fused: bool,
+    ) -> Result<(), Qwen4Error> {
+        let (t, g) = (self.rows, model.streams);
+        let wide = g.wide();
+        let half_tc = self.gdn.takes_tensor_cores(t) && self.gdn.half_gemm_enabled();
+        let prestaged_half = self.normalize_streams(stream, model, &w.norm)?;
         on("hc_norm", layer, &self.normalized);
         let inject = match &w.inject {
             None => Some(None),

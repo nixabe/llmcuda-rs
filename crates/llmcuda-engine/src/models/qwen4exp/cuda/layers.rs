@@ -17,11 +17,23 @@ use super::state::Qwen4State;
 use super::widths::MIN_PARTIAL_ROWS;
 use crate::models::qwen35moe::block::attention::{BatchRead, MaskedRead, RopeSource, SparseRead};
 
+/// Which rows' logits a run leaves, and whether its tokens are kept.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Logits {
+    /// None, of tokens that are the sequence's for good: the head is not
+    /// run, nor of the last layer anything but what the sequence keeps.
+    Nothing,
+    /// The last row's, in [`Qwen4Pass::logits`], of tokens that are the
+    /// sequence's for good.
+    Last,
+    /// Every row's, in [`Qwen4Pass::row_logits`], of a window whose tokens
+    /// may not all be kept ([`Qwen4Pass::run_rows`]).
+    EveryRow,
+}
+
 impl Qwen4Pass {
-    /// `kept` says the tokens are the sequence's for good: the MTP block is
-    /// then given them too, and the last row's logits are left in
-    /// [`Self::logits`]. Without it every row's logits are left in
-    /// [`Self::row_logits`] instead ([`Self::run_rows`]).
+    /// The body of every run but a batched step's. Tokens that are the
+    /// sequence's for good ([`Logits`]) are given to its MTP block too.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn run_inner(
         &mut self,
@@ -31,7 +43,7 @@ impl Qwen4Pass {
         tokens: &[u32],
         on: Waypoint<'_>,
         fused: bool,
-        kept: bool,
+        logits: Logits,
     ) -> Result<(), Qwen4Error> {
         let t = tokens.len();
         if !self.takes(t) {
@@ -89,6 +101,13 @@ impl Qwen4Pass {
             unsafe { crate::device::cuda::viewslice::subslice(stream, &self.discard, 0, t * n) };
 
         // --- the layers ---------------------------------------------------
+        // The residual the last layer leaves is the head's, and a live MTP
+        // block's, which is given it for every row. With neither to read it
+        // an attention layer there is run for its caches alone. (A Gated
+        // DeltaNet layer would run whole: its state comes out of the scan
+        // its output does.)
+        let catches_up = logits != Logits::EveryRow && state.mtp_live();
+        let output_read = logits != Logits::Nothing || catches_up;
         let (mut gdn_slot, mut attn_slot) = (0usize, 0usize);
         for layer in 0..config.num_layers {
             let l = layer as usize;
@@ -116,6 +135,10 @@ impl Qwen4Pass {
                     self.combine(stream, g, BlockOut::Gdn, fused)?;
                     gdn_slot += 1;
                 }
+                LayerKind::GatedAttention if !output_read && layer + 1 == config.num_layers => {
+                    self.attention_keys(stream, model, state, attn_slot, l, &mixed)?;
+                    break;
+                }
                 LayerKind::GatedAttention => {
                     self.attention_layer(
                         stream,
@@ -138,38 +161,45 @@ impl Qwen4Pass {
         }
 
         // --- the head -----------------------------------------------------
-        self.mix(stream, model, &model.head_mixer, NO_LAYER, on, fused)?;
-        Cuda::copy(stream, &self.mixed, 0, &mut self.final_hidden, 0, t * n).map_err(err)?;
-        on("result_norm", NO_LAYER, &self.final_hidden);
+        if logits == Logits::Nothing {
+            // The MTP block reads the residual as the head's mixer leaves
+            // it: that mixer's first launch adds the last block's output.
+            // Nothing else reads it.
+            if catches_up {
+                self.normalize_streams(stream, model, &model.head_mixer.norm)?;
+            }
+            self.pending = None;
+        } else {
+            self.mix(stream, model, &model.head_mixer, NO_LAYER, on, fused)?;
+            Cuda::copy(stream, &self.mixed, 0, &mut self.final_hidden, 0, t * n).map_err(err)?;
+            on("result_norm", NO_LAYER, &self.final_hidden);
+        }
         let head = HeadTensor {
             bytes: &model.lm_head,
             format: model.lm_head_format,
         };
-        if kept {
-            Cuda::copy(
-                stream,
-                &self.mixed,
-                (t - 1) * n,
-                &mut self.last_hidden,
-                0,
-                n,
-            )
-            .map_err(err)?;
-            self.lm_head
-                .forward(stream, head, &self.last_hidden, 1, &mut self.logits)
-                .map_err(err)?;
-        } else {
-            let rows = self
-                .batch
-                .as_mut()
-                .ok_or_else(|| err("a window's head over every row is made by run_rows"))?;
-            rows.lm_head
-                .forward(stream, head, &self.mixed, t, &mut rows.logits)
-                .map_err(err)?;
+        match logits {
+            Logits::Nothing => {}
+            Logits::Last => {
+                let last = (t - 1) * n;
+                Cuda::copy(stream, &self.mixed, last, &mut self.last_hidden, 0, n).map_err(err)?;
+                self.lm_head
+                    .forward(stream, head, &self.last_hidden, 1, &mut self.logits)
+                    .map_err(err)?;
+            }
+            Logits::EveryRow => {
+                let rows = self
+                    .batch
+                    .as_mut()
+                    .ok_or_else(|| err("a window's head over every row is made by run_rows"))?;
+                rows.lm_head
+                    .forward(stream, head, &self.mixed, t, &mut rows.logits)
+                    .map_err(err)?;
+            }
         }
 
         // --- the MTP block, given what the trunk has just kept -------------
-        if kept && state.mtp_live() {
+        if catches_up {
             self.mtp_catch_up(stream, model, state)?;
         }
 

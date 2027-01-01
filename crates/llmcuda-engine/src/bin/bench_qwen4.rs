@@ -26,6 +26,8 @@
 //! - `LLMCUDA_BENCH_DEPTHS` (default `2048`): comma-separated positions.
 //! - `LLMCUDA_BENCH_PASS` (default 512), `LLMCUDA_BENCH_DECODE` (default 64).
 //! - `LLMCUDA_BENCH_SEQS` (default 1): sequences decoded together.
+//! - `LLMCUDA_BENCH_EVERY_HEAD=1`: ask every prefill pass for its logits.
+//!   Without it only the last one before a depth is, as the server does.
 //! - `LLMCUDA_BENCH_AB=<VAR>[=<value>[,<value>...]]`: an A/B of one switch a
 //!   pass reads when it is built. A set of passes is made with `VAR` unset and
 //!   one with it set to each value (`1` if none is given), and
@@ -189,6 +191,8 @@ struct Passes {
     narrow: Vec<Qwen4Pass>,
     step: Qwen4Pass,
     batch: Option<Qwen4Pass>,
+    /// `LLMCUDA_BENCH_EVERY_HEAD`, read with the switches of the passes.
+    every_head: bool,
 }
 
 impl Passes {
@@ -226,6 +230,7 @@ impl Passes {
             narrow,
             step,
             batch,
+            every_head: std::env::var("LLMCUDA_BENCH_EVERY_HEAD").is_ok_and(|v| v == "1"),
         }))
     }
 }
@@ -367,6 +372,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 narrow,
                 step,
                 batch,
+                every_head,
             } = &mut **passes;
             let mut states: Vec<Qwen4State> = (0..seqs)
                 .map(|_| wide.new_state(&stream, &bench.model, max_seq))
@@ -394,7 +400,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                             narrow.iter_mut().find(|p| p.takes(n)).unwrap_or(&mut *step)
                         };
                         let tokens = bench.tokens(s, state.position(), n);
-                        pass.run(&stream, &bench.model, state, &tokens)?;
+                        let asked = *every_head || state.position() + n == depth;
+                        pass.run_piece(&stream, &bench.model, state, &tokens, asked)?;
                         rows += n;
                     }
                 }

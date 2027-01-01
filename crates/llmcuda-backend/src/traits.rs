@@ -357,11 +357,12 @@ pub trait Backend: Sized + 'static {
     ) -> Result<Vec<T>, Self::Error> {
         let len = Self::buffer_len(src);
         let mut out = Vec::<T>::with_capacity(len);
-        // SAFETY: the capacity was just reserved, and an `Element` is valid
-        // for any bit pattern, so the uninitialized tail is a valid `[T]`
-        // for the copy to overwrite.
-        #[allow(clippy::uninit_vec)]
+        // SAFETY: the capacity was just reserved, and zero is a value of any
+        // `Element`. Written before the copy is given a slice of it: one of
+        // memory nothing was written to is undefined behaviour, whatever the
+        // type and however soon it is overwritten.
         unsafe {
+            out.as_mut_ptr().write_bytes(0, len);
             out.set_len(len);
         }
         Self::copy_to_host(stream, src, 0, &mut out)?;

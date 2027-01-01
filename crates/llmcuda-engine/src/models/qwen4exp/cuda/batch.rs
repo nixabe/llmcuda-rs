@@ -11,7 +11,7 @@ use llmcuda_cuda::kernels::qwen4_step::{BATCH_SLOTS, Qwen4SelectKernels};
 use llmcuda_model::config::LayerKind;
 use smallvec::SmallVec;
 
-use super::super::{Qwen4Error, err};
+use super::super::{Qwen4Error, err, recent};
 use super::model::{EngramWeights, Qwen4Model};
 use super::pass::{BlockOut, HostRows, NO_LAYER, Qwen4Pass, Waypoint};
 use super::state::Qwen4State;
@@ -347,14 +347,9 @@ impl Qwen4Pass {
             .map_err(err)?;
 
         // --- commit -------------------------------------------------------
-        for (state, &token) in states.iter_mut().zip(tokens) {
+        for (state, token) in states.iter_mut().zip(tokens.chunks(1)) {
             state.position += 1;
-            if let Some(e) = &model.engram {
-                let keep = e.config.ngram as usize - 1;
-                state.recent.push(token);
-                let drop = state.recent.len().saturating_sub(keep);
-                state.recent.drain(..drop);
-            }
+            recent::advance(&mut state.recent, token, model.window());
         }
         Ok(())
     }

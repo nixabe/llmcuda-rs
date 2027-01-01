@@ -10,7 +10,7 @@ use llmcuda_model::config::LayerKind;
 
 use super::{
     Logits, MAX_GROUP, MMA_MIN_EXPERT_POSITIONS, Profile, Qwen4Error, Qwen4Model, Qwen4Pass,
-    Qwen4State, Run, Scratch, Waypoint, err,
+    Qwen4State, Run, Scratch, Waypoint, err, recent,
 };
 
 impl Qwen4Pass {
@@ -192,14 +192,14 @@ impl Qwen4Pass {
             position: 0,
             max_seq,
             engram_history,
-            recent: Vec::new(),
+            recent: recent::room(model.window()),
             index,
             images: None,
             mtp: match model.has_mtp() {
                 true => Some(super::mtp_state::MtpState::new(stream, model)?),
                 false => None,
             },
-            held: Default::default(),
+            held: super::mtp_state::Held::new(model),
         };
         // A sequence a drafter runs windows over is taken back to these.
         if model.has_mtp() || model.has_taps() {
@@ -399,12 +399,7 @@ impl Qwen4Pass {
         }
 
         state.position += tokens.len();
-        if let Some(e) = &model.engram {
-            let keep = e.config.ngram as usize - 1;
-            state.recent.extend_from_slice(tokens);
-            let drop = state.recent.len().saturating_sub(keep);
-            state.recent.drain(..drop);
-        }
+        recent::advance(&mut state.recent, tokens, model.window());
         Ok(())
     }
 }

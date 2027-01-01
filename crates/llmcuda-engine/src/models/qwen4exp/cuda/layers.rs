@@ -10,7 +10,7 @@ use llmcuda_cuda::kernels::qwen4_attn;
 use llmcuda_gguf::GgmlType;
 use llmcuda_model::config::LayerKind;
 
-use super::super::{Qwen4Error, err};
+use super::super::{Qwen4Error, err, recent};
 use super::model::Qwen4Model;
 use super::pass::{BlockOut, NO_LAYER, Qwen4Pass, Waypoint};
 use super::state::Qwen4State;
@@ -215,12 +215,7 @@ impl Qwen4Pass {
 
         // --- commit -------------------------------------------------------
         state.position += t;
-        if let Some(e) = &model.engram {
-            let keep = e.config.ngram as usize - 1;
-            state.recent.extend_from_slice(tokens);
-            let drop = state.recent.len().saturating_sub(keep);
-            state.recent.drain(..drop);
-        }
+        recent::advance(&mut state.recent, tokens, model.window());
         Ok(())
     }
 

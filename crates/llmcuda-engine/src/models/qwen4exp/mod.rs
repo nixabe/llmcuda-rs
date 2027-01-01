@@ -20,6 +20,8 @@
 //! (`placements.rs`), and the vision tower (`tower.rs`). The forwards give these
 //! the few fields they read `pub(super)`.
 
+#[cfg(any(feature = "cuda", feature = "hip"))]
+mod recent;
 pub(super) mod spec;
 
 #[cfg(feature = "cuda")]

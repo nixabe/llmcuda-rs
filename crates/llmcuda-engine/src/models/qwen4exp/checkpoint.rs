@@ -23,6 +23,7 @@ use crate::cache::buffer::{Buffer, Home};
 use crate::cache::residents::Footprint;
 use crate::cache::{Saved, SequenceSave};
 
+use super::super::recent;
 use super::{Dflash2Context, Qwen4Error, Qwen4Model, Qwen4State, err};
 
 /// One position's carried state. Allocated once, for a
@@ -40,15 +41,12 @@ pub struct Qwen4Checkpoint {
 impl Qwen4Checkpoint {
     /// Room for one position of one of `model`'s sequences.
     pub fn new(stream: &Arc<Stream>, model: &Qwen4Model, home: Home) -> Result<Self, Qwen4Error> {
-        let window = model
-            .engram_geometry()
-            .map_or(0, |(e, _)| e.ngram as usize - 1);
         let len = model.checkpoint_floats();
         Ok(Self {
             position: 0,
             floats: Buffer::new(stream, len, home).map_err(err)?,
             len,
-            recent: Vec::with_capacity(window),
+            recent: recent::room(model.window()),
         })
     }
 
@@ -59,6 +57,13 @@ impl Qwen4Checkpoint {
 }
 
 impl Qwen4Model {
+    /// How many tokens before a position the n-gram embedding hashes with
+    /// its own.
+    pub(super) fn window(&self) -> usize {
+        self.engram_geometry()
+            .map_or(0, |(e, _)| e.ngram as usize - 1)
+    }
+
     /// Floats one of this model's sequences carries from a position to the
     /// next, besides its caches: a checkpoint's size.
     pub fn checkpoint_floats(&self) -> usize {

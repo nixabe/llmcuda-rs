@@ -31,14 +31,19 @@
 mod golden;
 
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
+use cudarc::driver::CudaSlice;
 use llmcuda_backend::Backend;
 use llmcuda_cache::CacheConfig;
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::device::driver_available;
 use llmcuda_engine::DeviceId;
-use llmcuda_engine::models::muse_glimmer::cuda::{MAX_VERIFY_ROWS, MuseModel, MusePass, MuseState};
+use llmcuda_engine::drafting::{Kept, Wanted};
+use llmcuda_engine::models::muse_glimmer::cuda::dflash2::MuseDflash2;
+use llmcuda_engine::models::muse_glimmer::cuda::{
+    MAX_VERIFY_ROWS, MuseModel, MusePass, MuseState, Tap,
+};
 use llmcuda_engine::{Engine, SamplingParams, ServingConfig, SnapshotArenaSize, Speculation};
 use llmcuda_gguf::GgufFile;
 use llmcuda_model::ModelConfig;
@@ -161,6 +166,136 @@ fn a_verify_pass_is_the_decode_step_bit_for_bit() {
         "verify passes of 1, 2, 5 and 8 rows and a taken-back window: every row the decode \
          step's bits"
     );
+}
+
+/// Only a prompt's last piece has its logits read, so an earlier one runs
+/// the last layer as far as its caches (`MusePass::prefill`). What follows
+/// must not be able to tell: the last piece's logits and the decode steps
+/// after it are, bit for bit, those of a prompt whose every piece ran whole.
+/// So with the drafter tapping the prompt's last window as the server has it
+/// do, and the block it then drafts is the same.
+///
+/// The cuts take both of the forward's products: pieces of 512 rows and
+/// more, whole multiples of the library's padding and not, and narrower
+/// ones, which `hgemm` splits in several ways.
+#[test]
+fn a_piece_nobody_samples_from_leaves_the_caches_a_whole_one_does() {
+    const STEPS: usize = 3;
+    let _resident = RESIDENT_MODEL.lock().unwrap_or_else(|e| e.into_inner());
+    if !driver_available() {
+        println!("SKIPPED: no CUDA driver present");
+        return;
+    }
+    let Some(model_path) = path("LLMCUDA_MUSE_MODEL", DEFAULT_MODEL, "Muse model") else {
+        return;
+    };
+    let file = Arc::new(GgufFile::open(&model_path).expect("the model parses"));
+    let ctx = Cuda::open(0).expect("device 0");
+    let stream = Cuda::default_stream(&ctx);
+    let model = MuseModel::load(&ctx, &stream, &file).expect("the model loads");
+    let vocab = model.vocab();
+    let mut pass = MusePass::new(&stream, &model, 2048, 8192).unwrap();
+    let mut drafter = path("LLMCUDA_MUSE_DFLASH2", DEFAULT_DRAFTER, "Muse drafter").map(|p| {
+        let drafter = Arc::new(GgufFile::open(&p).expect("the drafter parses"));
+        MuseDflash2::load(&ctx, &stream, &drafter, &file, &model, 2048).expect("the drafter loads")
+    });
+
+    // A prompt cut so: its last row's logits, those of the steps after it,
+    // and the drafts that follow. `whole` runs every piece to its end.
+    let mut run = |cut: &[usize], whole: bool, drafted: bool| {
+        let tokens = prompt(cut.iter().sum());
+        let mut state = MuseState::new(&stream, &model, 8192).unwrap();
+        let mut drafter = drafter.as_mut().filter(|_| drafted);
+        let mut context = drafter
+            .as_ref()
+            .map(|d| d.new_context(&stream).expect("a drafter context"));
+        let mut rows = Vec::new();
+        let mut from = 0;
+        for &n in cut {
+            let last = from + n == tokens.len();
+            let piece = &tokens[from..from + n];
+            let window = drafter.as_ref().map_or(0, |d| d.window());
+            let skip = tokens.len().saturating_sub(window).saturating_sub(from);
+            match (&mut drafter, &mut context) {
+                (Some(d), Some(context)) if skip < n => {
+                    let mut tap = |layer: usize, h: &CudaSlice<f32>| {
+                        d.tap(&stream, &model, layer, h, skip, n - skip)
+                    };
+                    pass.prefill(&stream, &model, &mut state, piece, last, Some(&mut tap))
+                        .unwrap();
+                    let position = from + skip;
+                    if context.end() != position {
+                        context.restart(position);
+                    }
+                    let kept = Kept {
+                        context,
+                        first: 0,
+                        rows: n - skip,
+                        position,
+                    };
+                    d.inject_many(&stream, &model, &mut [kept]).unwrap();
+                }
+                _ => {
+                    let mut seen = |_: usize, _: &CudaSlice<f32>| Ok(());
+                    let tap: Option<Tap<'_>> = if whole { Some(&mut seen) } else { None };
+                    pass.prefill(&stream, &model, &mut state, piece, last, tap)
+                        .unwrap();
+                }
+            }
+            from += n;
+        }
+        let mut read = |pass: &MusePass| {
+            let mut row = vec![0.0f32; vocab];
+            Cuda::copy_to_host(&stream, pass.logits(), 0, &mut row).unwrap();
+            assert!(row.iter().all(|v| v.is_finite()), "logits of {cut:?}");
+            rows.push(bits(&row));
+        };
+        read(&pass);
+        let mut drafts = Vec::new();
+        if let (Some(d), Some(context)) = (&mut drafter, &mut context) {
+            let block = Wanted {
+                context,
+                last: 40_171,
+                position: tokens.len(),
+                most: 4,
+                drafts: &mut drafts,
+            };
+            d.draft_many(&stream, &model, &mut [block], 0.0).unwrap();
+            assert!(!drafts.is_empty(), "nothing drafted after {cut:?}");
+        }
+        for step in 0..STEPS {
+            let token = [40_171 + 977 * step as u32];
+            pass.decode(&stream, &model, &mut [&mut state], &token)
+                .unwrap();
+            read(&pass);
+        }
+        (rows, drafts)
+    };
+    let cuts: [&[usize]; 8] = [
+        &[19],
+        &[700],
+        &[2048],
+        &[2048, 2048, 700],
+        &[512, 576, 1000, 33],
+        &[1984, 1, 1300],
+        &[64, 300, 7, 511],
+        &[200, 129, 256, 90, 128],
+    ];
+    for cut in cuts {
+        for drafted in [false, true] {
+            let (want, want_drafts) = run(cut, true, drafted);
+            let (got, drafts) = run(cut, false, drafted);
+            for (row, (got, want)) in got.iter().zip(&want).enumerate() {
+                let differ = got.iter().zip(want).filter(|(a, b)| a != b).count();
+                assert_eq!(
+                    differ, 0,
+                    "{cut:?}, drafted {drafted}: logits {row} after the prompt differ"
+                );
+            }
+            assert_eq!(drafts, want_drafts, "{cut:?}: another block drafted");
+        }
+        println!("{cut:?}: the same bits");
+    }
 }
 
 /// The capture's prompt, the model, and the drafter; None, having said

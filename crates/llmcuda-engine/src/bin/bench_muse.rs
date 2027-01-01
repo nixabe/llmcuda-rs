@@ -8,17 +8,21 @@ use llmcuda_model::DeviceBackend;
 #[path = "both"]
 mod cuda {
     pub mod bench_muse;
+    mod muse_pick;
     #[path = "on_cuda.rs"]
     mod on;
+    mod tool_call;
 }
 
 #[cfg(feature = "hip")]
 #[path = "both"]
 mod hip {
     pub mod bench_muse;
+    mod muse_pick;
     pub mod muse_stages;
     #[path = "on_hip.rs"]
     mod on;
+    mod tool_call;
 }
 
 fn main() {

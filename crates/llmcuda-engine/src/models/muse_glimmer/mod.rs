@@ -54,3 +54,14 @@ fn err(e: impl core::fmt::Display) -> MuseError {
 }
 
 type Res<T> = Result<T, MuseError>;
+
+/// Refuse a model of `model` tokens in a pass whose rows of logits are for
+/// `pass`: they would be left, and read, at the wrong places.
+fn same_vocab(pass: usize, model: usize) -> Res<()> {
+    if pass != model {
+        return Err(err(format!(
+            "a pass for a vocabulary of {pass}, and the model's is {model}"
+        )));
+    }
+    Ok(())
+}

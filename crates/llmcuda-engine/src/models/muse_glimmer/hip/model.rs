@@ -12,7 +12,10 @@ use llmcuda_model::config::{KvCacheType, KvCacheTypes};
 use llmcuda_model::{ModelConfig, MuseConfig};
 
 use super::super::{Res, err};
+use super::dflash2::MuseDflash2;
+use super::pass::MusePass;
 use super::weights::{Layer, Mat, f32_tensor, matrix, stacked};
+use crate::serving::runtime::RuntimeConfig;
 
 /// The model's weights on one device, and the kernels that run it.
 pub struct MuseModel {
@@ -186,6 +189,47 @@ impl MuseModel {
         self.kv_q8 = kv.k == KvCacheType::Q8_0;
         self.config.kv_cache = kv;
         Ok(())
+    }
+
+    /// The CUDA forward keeps matrices in binary16 for its library in the
+    /// memory a server's slots leave free. This one's products read the
+    /// file's blocks at every width, so nothing is kept.
+    pub(crate) fn keep_spare(
+        &mut self,
+        _stream: &Arc<HipStream>,
+        _pass: &MusePass,
+        _config: &ModelConfig,
+        _runtime: &RuntimeConfig,
+        _drafter: Option<&MuseDflash2>,
+    ) -> Res<usize> {
+        Ok(0)
+    }
+
+    /// Bytes of what is kept: none.
+    pub fn kept_bytes(&self) -> usize {
+        0
+    }
+
+    /// Nothing is kept that would have to make way for a sequence.
+    pub(crate) fn make_way(
+        &mut self,
+        _stream: &Arc<HipStream>,
+        _max_seq: usize,
+        _growth: usize,
+        _drafter: Option<&MuseDflash2>,
+    ) -> Res<()> {
+        Ok(())
+    }
+
+    /// Nor for the rows of images, which are in host memory here.
+    pub(crate) fn make_way_for_rows(&mut self, _stream: &Arc<HipStream>, _rows: usize) -> Res<()> {
+        Ok(())
+    }
+
+    /// The CUDA forward's bench and tests ask for it by room. Nothing is kept
+    /// here, whatever there is.
+    pub fn keep_halves(&mut self, _stream: &Arc<HipStream>, _room: usize) -> Res<usize> {
+        Ok(0)
     }
 
     /// Bytes of the matrices on the device: every one but the embedding's,

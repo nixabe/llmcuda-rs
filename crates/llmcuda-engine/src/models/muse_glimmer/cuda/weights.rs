@@ -13,6 +13,9 @@ use llmcuda_gguf::{GgmlType, GgufFile};
 use super::super::{Res, err};
 use crate::device::cuda::library;
 
+/// Bytes of a Q4_K superblock.
+const Q4_K_BYTES: usize = 144;
+
 /// Which product a pass of a few rows contracts on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Product {
@@ -50,9 +53,21 @@ impl Product {
 pub(crate) struct Matrix {
     pub(super) bytes: CudaSlice<u8>,
     iq4: bool,
+    /// The same in binary16, where the card had room (`kept.rs`).
+    pub(super) kept: Option<CudaSlice<u16>>,
 }
 
 impl Matrix {
+    /// Q4_K blocks of zeros, for a test.
+    #[cfg(test)]
+    pub(super) fn zeros_q4k(stream: &Arc<CudaStream>, bytes: usize) -> Self {
+        Self {
+            bytes: Cuda::alloc_zeros(stream, bytes).unwrap(),
+            iq4: false,
+            kept: None,
+        }
+    }
+
     /// The matrix as the decode and verify products take it.
     pub(crate) fn weight(&self) -> MuseWeight<'_> {
         if self.iq4 {
@@ -71,9 +86,15 @@ impl Matrix {
         }
     }
 
-    /// Bytes on the device.
+    /// Bytes of the blocks.
     pub(super) fn len(&self) -> usize {
         self.bytes.len()
+    }
+
+    /// Rows of `k` it has.
+    pub(super) fn rows(&self, k: usize) -> usize {
+        let block = if self.iq4 { IQ4_XS_BYTES } else { Q4_K_BYTES };
+        self.bytes.len() / (k / 256 * block)
     }
 }
 
@@ -144,7 +165,7 @@ pub(super) fn stack(
     let (first, _) = parts[0];
     let format = tensor(first)?.ggml_type;
     let (iq4, block) = match format {
-        GgmlType::Q4K => (false, 144),
+        GgmlType::Q4K => (false, Q4_K_BYTES),
         GgmlType::Iq4Xs => (true, IQ4_XS_BYTES),
         other => {
             return Err(err(format!(
@@ -186,7 +207,11 @@ pub(super) fn stack(
         }
         at += bytes.len();
     }
-    Ok(Matrix { bytes: out, iq4 })
+    Ok(Matrix {
+        bytes: out,
+        iq4,
+        kept: None,
+    })
 }
 
 /// [`stack`] for a reader of Q4_K only, such as the drafter's.
@@ -229,16 +254,11 @@ pub(super) fn project(
                 let done = kernels.half(stream, w.weight(), some.start, to, some.len(), k);
                 done.map_err(|e| e.to_string())
             };
-            let done = lib.project(
-                stream,
-                library::Halves::Made(half),
-                parts,
-                x,
-                out,
-                n,
-                rows,
-                k,
-            );
+            let halves = match &w.kept {
+                Some(kept) => library::Halves::Kept(kept),
+                None => library::Halves::Made(half),
+            };
+            let done = lib.project(stream, halves, parts, x, out, n, rows, k);
             done.map_err(err)
         }
         _ => hg

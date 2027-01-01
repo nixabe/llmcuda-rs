@@ -6,7 +6,7 @@ use llmcuda_backend::{Backend, KernelLaunch, PushArg};
 
 use super::super::inkling::{InklingError, cfg, need};
 use super::kernels::MuseKernels;
-use super::shape::{Act22, MMA_STAGE_ROW, MuseWeight};
+use super::shape::{Act22, IQ4, MMA_STAGE_ROW, MuseWeight};
 use crate::dev::{Cuda, CudaSlice, CudaStream};
 
 /// Most rows one decode GEMV launch contracts.
@@ -21,6 +21,12 @@ pub const GEMV_ROWS: usize = 8;
 
 /// Warps a block of the GEMV. Mirrors `MUSE_IWARPS`.
 const GEMV_WARPS: usize = 4;
+
+/// Blocks a processor holds of the one-row IQ4_XS GEMV, and of the same with
+/// its registers bounded (`gemv_entries.cuh`). The bound costs a matrix of
+/// many waves 3%, and is worth 10% to one that fits on the card whole with it
+/// and leaves a few blocks for a second wave without.
+const GEMV_ONE_IQ4: [usize; 2] = [6, 8];
 
 /// Most rows of activations [`MuseKernels::mma`] takes.
 pub const MMA_MAX_ROWS: usize = 16;
@@ -68,10 +74,13 @@ impl MuseKernels {
         }
         let (n_i, k_i) = (n_rows as i32, k as i32);
         let (f, rpw) = &self.gemv[format][rows - 1];
-        // A staged trip is two superblocks.
-        let f = match rows == 1 && !k.is_multiple_of(512) {
-            true => &self.gemv_odd[format],
-            false => f,
+        let blocks = n_rows.div_ceil(rpw * GEMV_WARPS);
+        let [fewer, more] = GEMV_ONE_IQ4.map(|resident| resident * self.sms);
+        let f = match (rows, format) {
+            // A staged trip is two superblocks.
+            (1, _) if !k.is_multiple_of(512) => &self.gemv_odd[format],
+            (1, IQ4) if (fewer + 1..=more).contains(&blocks) => &self.gemv_whole,
+            _ => f,
         };
         let mut l = Cuda::launch(stream, f);
         l.arg(w)
@@ -86,13 +95,7 @@ impl MuseKernels {
         // SAFETY: a warp `rpw` output rows below `n_rows`, a multiple of it;
         // it reads those rows of `w` and every activation row, and writes
         // their columns of `y`, inside the lengths checked above.
-        unsafe {
-            l.launch(cfg(
-                (n_rows.div_ceil(rpw * GEMV_WARPS), 1, 1),
-                32 * GEMV_WARPS as u32,
-                0,
-            ))
-        }?;
+        unsafe { l.launch(cfg((blocks, 1, 1), 32 * GEMV_WARPS as u32, 0)) }?;
         Ok(())
     }
 

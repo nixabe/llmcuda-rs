@@ -182,6 +182,21 @@ pub fn buffers<B: Backend>(stream: &B::Stream) -> Result<(), B::Error> {
     // Page-locked host memory: both copies are deferred, and reading the
     // buffer is what waits for them.
     let device = B::stream_device(stream).clone();
+    // Zeros where nothing was copied, before a copy and after. Memory that
+    // was written and given back is what a driver would hand out again.
+    for _ in 0..2 {
+        let mut zeros = B::alloc_host_zeros::<i32>(&device, 64)?;
+        let all = B::host_slice(&zeros)?;
+        assert_eq!(all, [0; 64], "{}: page-locked zeros", B::NAME);
+        let ones = B::upload(stream, &[1i32; 8])?;
+        B::copy_to_pinned(stream, &ones, 0, &mut zeros, 16, 8)?;
+        let all = B::host_slice(&zeros)?;
+        let want: Vec<i32> = (0..64).map(|i| i32::from((16..24).contains(&i))).collect();
+        assert_eq!(all, want, "{}: a copy into page-locked zeros", B::NAME);
+        B::host_slice_mut(&mut zeros)?.fill(-1);
+    }
+    let none = B::alloc_host_zeros::<u16>(&device, 0)?;
+    assert_eq!(B::host_len(&none), 0, "{}: no page-locked zeros", B::NAME);
     // SAFETY: written in full below before anything reads it.
     let mut pinned = unsafe { B::alloc_host::<i32>(&device, 64) }?;
     assert_eq!(B::host_len(&pinned), 64, "{}: host_len", B::NAME);

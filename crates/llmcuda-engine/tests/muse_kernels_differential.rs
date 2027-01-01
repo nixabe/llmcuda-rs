@@ -140,6 +140,15 @@ fn the_embedding_is_the_rows_dequantized_and_normalized() {
         .flat_map(|&t| muse::rms_norm_plain(&values[t as usize * n..][..n], eps))
         .collect();
     assert_close("embed", &got, &want, 2e-5, 1.0 - 1e-7);
+
+    // As the table has them: the drafter's rows, bit for bit.
+    // SAFETY: every token is a row of the table.
+    unsafe { k.gather(&stream, &table, &d_tok, &mut h, tokens.len(), n) }.unwrap();
+    let got = Cuda::download(&stream, &h).unwrap();
+    let want = tokens.iter().flat_map(|&t| &values[t as usize * n..][..n]);
+    for (i, (got, want)) in got.iter().zip(want).enumerate() {
+        assert_eq!(got.to_bits(), want.to_bits(), "gathered element {i}");
+    }
 }
 
 #[test]
@@ -1022,7 +1031,10 @@ fn the_iq4_xs_decode_product_matches_and_is_batch_invariant() {
     let stream = Cuda::default_stream(&ctx);
     let k = MuseKernels::new(&ctx).expect("kernels compile");
     let mut rng = Xorshift64Star::new(0x3e5e_001a);
-    for (n_rows, kk) in [(296usize, 6656usize), (64, 19968), (32, 4096)] {
+    // 8,704 rows are 544 blocks at one row of activations: more than six to a
+    // processor of this card and no more than eight, which is a launch of its
+    // own (`GEMV_ONE_IQ4`).
+    for (n_rows, kk) in [(296usize, 6656usize), (64, 19968), (32, 4096), (8704, 512)] {
         let (bytes, w) = iq4xs_matrix(&mut rng, n_rows, kk);
         let mut x = rng.vec_f32(8 * kk, -2.0, 2.0);
         x[..32].fill(0.0);

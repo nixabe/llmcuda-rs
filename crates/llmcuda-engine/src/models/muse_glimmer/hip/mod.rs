@@ -53,6 +53,8 @@
 
 mod decode;
 pub mod dflash2;
+#[path = "../host_row.rs"]
+mod host_row;
 pub(crate) mod images;
 mod layers;
 mod model;
@@ -66,6 +68,7 @@ mod state;
 pub mod vision;
 mod weights;
 
+pub use host_row::HostRow;
 pub use model::MuseModel;
 pub use pass::{
     DECODE_SPANS, MAX_BATCHED_DECODES, MAX_VERIFY_ROWS, MusePass, SERVING_PASS_ROWS, Tap,

@@ -7,12 +7,12 @@ use llmcuda_backend::{Backend, KernelLaunch, PushArg};
 use super::super::inkling::{InklingError, cfg, need};
 use super::products::{GEMV_MAX_ROWS, GEMV_TILES, MMA_WARPS};
 use super::shape::{
-    Act22, MMA_STAGE_ROW, MuseWeight, QkShape, QkvLayout, need_planes, opt_out, push, push_planes,
+    Act22, MMA_STAGE_ROW, QkShape, QkvLayout, need_planes, opt_out, push, push_planes,
 };
 use crate::dev::{Cuda, CudaContext, CudaFunction, CudaSlice, CudaStream};
 
 /// Threads of a row kernel. Mirrors `MUSE_THREADS`.
-const ROW_THREADS: u32 = 1024;
+pub(super) const ROW_THREADS: u32 = 1024;
 
 /// Widest row a row kernel holds in registers. Mirrors `MUSE_THREADS *
 /// MUSE_PER_THREAD`.
@@ -47,7 +47,8 @@ const SRC: &str = concat!(
 
 /// The `muse-glimmer` kernel set.
 pub struct MuseKernels {
-    embed: CudaFunction,
+    pub(super) embed: CudaFunction,
+    pub(super) gather: CudaFunction,
     norm: CudaFunction,
     post: CudaFunction,
     qk: CudaFunction,
@@ -60,6 +61,9 @@ pub struct MuseKernels {
     pub(super) gemv: [[(CudaFunction, usize); GEMV_MAX_ROWS]; 2],
     /// By format: one row of activations over an odd count of superblocks.
     pub(super) gemv_odd: [CudaFunction; 2],
+    /// One row against IQ4_XS with more blocks to a processor
+    /// (`GEMV_ONE_IQ4`).
+    pub(super) gemv_whole: CudaFunction,
     /// The tensor-core product: by format (Q4_K, IQ4_XS), by block (four
     /// warps, eight), then by tiles of eight rows (`[mt - 1]`, up to `8 mt`
     /// rows of activations).
@@ -69,7 +73,7 @@ pub struct MuseKernels {
     pub(super) attn_decode: CudaFunction,
     pub(super) attn_combine: CudaFunction,
     /// By format (Q4_K, IQ4_XS).
-    half: [CudaFunction; 2],
+    pub(super) half: [CudaFunction; 2],
     /// The card's multiprocessors, which set how many runs a prefill
     /// attention launch is cut into.
     pub(super) sms: usize,
@@ -86,6 +90,7 @@ impl MuseKernels {
         let k = |name: &str| Cuda::kernel(&m, name);
         Ok(Self {
             embed: k("muse_embed")?,
+            gather: k("muse_gather")?,
             norm: k("muse_norm")?,
             post: k("muse_post")?,
             qk: k("muse_qk")?,
@@ -95,6 +100,7 @@ impl MuseKernels {
             top_k: [k("muse_top_k_part")?, k("muse_top_k_merge")?],
             quant22: k("muse_quant22")?,
             gemv_odd: [k("muse_gemv_q4k_r1_w4")?, k("muse_gemv_iq4_r1_w4")?],
+            gemv_whole: k("muse_gemv_iq4_r1_w4_staged_whole")?,
             gemv: {
                 let tile = |f: &str, r: usize| -> Result<(CudaFunction, usize), InklingError> {
                     let rpw = GEMV_TILES[r - 1];
@@ -145,37 +151,6 @@ impl MuseKernels {
                 )
                 .map_or(1, |n| n.max(1) as usize),
         })
-    }
-
-    /// `h[r] = rms_norm(dequantize(table[tokens[r]]), eps)` with no weight:
-    /// the embedding lookup and its norm. `table` is Q4_K `[vocab][n]`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn embed(
-        &self,
-        stream: &Arc<CudaStream>,
-        table: &CudaSlice<u8>,
-        tokens: &CudaSlice<i32>,
-        h: &mut CudaSlice<f32>,
-        rows: usize,
-        n: usize,
-        eps: f32,
-    ) -> Result<(), InklingError> {
-        if !n.is_multiple_of(256) || n > MAX_ROW {
-            return Err(InklingError::Shape("an embedding row of whole Q4_K blocks"));
-        }
-        need("embed tokens", tokens.len(), rows)?;
-        need("embed h", h.len(), rows * n)?;
-        if rows == 0 {
-            return Ok(());
-        }
-        let (n_i, eps_f) = (n as i32, eps);
-        let mut l = Cuda::launch(stream, &self.embed);
-        l.arg(table).arg(tokens).arg(&mut *h).arg(&n_i).arg(&eps_f);
-        // SAFETY: a block a row below `rows`; it reads the table row of its
-        // token, which the caller keeps inside the vocabulary (the table's
-        // length is the vocabulary's rows), and writes its row of `h`.
-        unsafe { l.launch(cfg((rows, 1, 1), ROW_THREADS, 0)) }?;
-        Ok(())
     }
 
     /// `rms_norm(x, w, eps)` a row, into `out16` (binary16) and/or `out32`.
@@ -492,40 +467,6 @@ impl MuseKernels {
         // SAFETY: a block a row below `rows`; it reads the row's candidates
         // and writes its `k` picks, inside the lengths checked above.
         unsafe { l.launch(cfg((rows, 1, 1), 256, 0)) }?;
-        Ok(())
-    }
-
-    /// Rows `row0 .. row0 + n_rows` of a matrix `w` `[..][k]` as binary16
-    /// `out` `[n_rows][k]`: the values the tensor-core GEMM (`hgemm`)
-    /// stages them as, for a library GEMM to contract. `k` is a multiple
-    /// of 256.
-    #[allow(clippy::too_many_arguments)]
-    pub fn half<'a>(
-        &self,
-        stream: &Arc<CudaStream>,
-        w: impl Into<MuseWeight<'a>>,
-        row0: usize,
-        out: &mut CudaSlice<u16>,
-        n_rows: usize,
-        k: usize,
-    ) -> Result<(), InklingError> {
-        let (w, format, block) = w.into().parts();
-        if !k.is_multiple_of(256) {
-            return Err(InklingError::Shape("a row of whole superblocks"));
-        }
-        need("half w", w.len(), (row0 + n_rows) * k / 256 * block)?;
-        need("half out", out.len(), n_rows * k)?;
-        let subblocks = n_rows * k / 32;
-        if subblocks == 0 {
-            return Ok(());
-        }
-        let (row0_i, sub_i, k_i) = (row0 as i64, subblocks as i64, k as i32);
-        let mut l = Cuda::launch(stream, &self.half[format]);
-        l.arg(w).arg(&mut *out).arg(&row0_i).arg(&sub_i).arg(&k_i);
-        // SAFETY: a thread a sub-block below `subblocks`, each reading its
-        // superblock of rows `row0 ..` and writing its 32 outputs, inside the
-        // lengths checked above.
-        unsafe { l.launch(cfg((subblocks.div_ceil(256), 1, 1), 256, 0)) }?;
         Ok(())
     }
 

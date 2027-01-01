@@ -4,14 +4,14 @@ use std::sync::Arc;
 
 use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
 use llmcuda_backend::Backend;
-use llmcuda_cuda::Cuda;
 use llmcuda_cuda::kernels::attention::{AttentionKernels, AttnDecodeScratch};
 use llmcuda_cuda::kernels::dflash2::Dflash2Kernels;
 use llmcuda_cuda::kernels::hgemm::{HalfWeight, bf16_half_exponent};
 use llmcuda_cuda::kernels::layer_ops::LayerOpsKernels;
 use llmcuda_cuda::kernels::muse::{Act22, MMA_MAX_ROWS, top_k_scratch};
+use llmcuda_cuda::{Cuda, CudaHostBuffer};
 use llmcuda_gguf::{GgmlType, GgufFile};
-use llmcuda_kernels::quant::{BLOCK_Q4_K_BYTES, BlockQ4K, dequantize_q4_k};
+use llmcuda_kernels::quant::BLOCK_Q4_K_BYTES;
 use llmcuda_model::Dflash2Config;
 
 use super::super::{MuseModel, Res, err, f32_tensor, q4k_stack};
@@ -85,9 +85,6 @@ pub struct MuseDflash2 {
     /// The drafter's file: the selector's two tables are read from its
     /// mapping, a row a candidate.
     pub(super) file: Arc<GgufFile>,
-    /// The trunk's file: the committed token's embedding is read from its
-    /// mapping.
-    pub(super) target: Arc<GgufFile>,
     pub(super) attn: AttentionKernels,
     pub(super) dec: AttnDecodeScratch,
     pub(super) ops: LayerOpsKernels,
@@ -101,8 +98,6 @@ pub struct MuseDflash2 {
     pub(super) output_norm: CudaSlice<f32>,
     /// `[rank][hidden]`.
     pub(super) selector_hidden: Bf16,
-    /// The mask token's embedding, raw.
-    pub(super) mask_embd: CudaSlice<f32>,
     pub(super) bytes: usize,
     /// Rows one tap or injection takes at most.
     pub(super) max_rows: usize,
@@ -118,7 +113,6 @@ pub struct MuseDflash2 {
     pub(super) hg_ws: CudaSlice<f32>,
 
     // A block.
-    pub(super) host_embd: Vec<f32>,
     pub(super) x: CudaSlice<f32>,
     pub(super) normed: CudaSlice<f32>,
     pub(super) normed16: CudaSlice<u16>,
@@ -143,26 +137,25 @@ pub struct MuseDflash2 {
     pub(super) top_scratch_values: CudaSlice<f32>,
     pub(super) top_scratch_ids: CudaSlice<i32>,
     /// Device scalars: the block's position, its write row, then each
-    /// row's deepest key from where its window starts.
+    /// row's deepest key from where its window starts, then its token.
     pub(super) positions: CudaSlice<i32>,
     pub(super) host_positions: Vec<i32>,
-    pub(super) host_ids: Vec<i32>,
-    pub(super) host_values: Vec<f32>,
-    pub(super) host_gate: Vec<f32>,
+    pub(super) host_ids: CudaHostBuffer<i32>,
+    pub(super) host_values: CudaHostBuffer<f32>,
+    pub(super) host_gate: CudaHostBuffer<f32>,
     pub(super) host_candidates: Vec<u32>,
     pub(super) picked: Vec<u32>,
 }
 
-/// A token's row of a raw Q4_K embedding table, `n` wide, into `out`.
-pub(super) fn embedding_row(table: &[u8], n: usize, token: u32, out: &mut Vec<f32>) -> Res<()> {
-    let row = n / 256 * BLOCK_Q4_K_BYTES;
-    let bytes = table
-        .get(token as usize * row..(token as usize + 1) * row)
-        .ok_or_else(|| err("a token outside the embedding table"))?;
-    out.clear();
-    for block in bytes.as_chunks::<BLOCK_Q4_K_BYTES>().0 {
-        let block = BlockQ4K::from_bytes(block).map_err(err)?;
-        out.extend_from_slice(&dequantize_q4_k(&block));
+/// Whether a drafter of `config` is one for `model`: its rows are the trunk's
+/// embeddings, and the trunk's head is over them.
+pub(super) fn drafts_for(config: &Dflash2Config, model: &MuseModel) -> Res<()> {
+    let drafter = (config.hidden_size as usize, config.vocab_size as usize);
+    let trunk = (model.hidden, model.vocab);
+    if drafter != trunk {
+        return Err(err(format!(
+            "a drafter for a trunk of (width, vocabulary) {drafter:?}, and this one is {trunk:?}"
+        )));
     }
     Ok(())
 }
@@ -177,14 +170,15 @@ pub(super) fn selector_row(table: &[u8], token: u32, into: &mut [f32]) {
 }
 
 impl MuseDflash2 {
-    /// Upload the drafter in `file` for `model`, whose weights are
-    /// `target`'s. `max_rows` bounds one [`Self::tap`] and
-    /// [`Self::inject_many`]: the widest pass.
+    /// Upload the drafter in `file` for `model`. `max_rows` bounds one
+    /// [`Self::tap`] and [`Self::inject_many`]: the widest pass. The trunk's
+    /// file is the HIP forward's to read, whose embedding table never reaches
+    /// the card; this one's has it there.
     pub fn load(
         ctx: &Arc<CudaContext>,
         stream: &Arc<CudaStream>,
         file: &Arc<GgufFile>,
-        target: &Arc<GgufFile>,
+        _target: &Arc<GgufFile>,
         model: &MuseModel,
         max_rows: usize,
     ) -> Res<Self> {
@@ -211,11 +205,7 @@ impl MuseDflash2 {
         if config.causal {
             return Err(err("this path runs the block that sees itself whole"));
         }
-        if n != model.hidden || vocab != model.vocab {
-            return Err(err(
-                "the drafter's width and vocabulary must be the trunk's",
-            ));
-        }
+        drafts_for(&config, model)?;
         if !(2..=MMA_MAX_ROWS).contains(&block) {
             return Err(err(format!(
                 "a block of {block}; the products here take at most {MMA_MAX_ROWS} rows"
@@ -322,13 +312,9 @@ impl MuseDflash2 {
             }
         }
 
-        // The mask token's embedding, from the trunk's table, raw.
-        let embd = target
-            .tensor_bytes("token_embd.weight")
-            .ok_or_else(|| err("the trunk's token embedding is missing"))?;
-        let mut host_embd = Vec::with_capacity(n);
-        embedding_row(embd, n, config.mask_token, &mut host_embd)?;
-        let mask_embd = Cuda::upload(stream, &host_embd).map_err(err)?;
+        if config.mask_token as usize >= vocab {
+            return Err(err("the mask token is outside the embedding table"));
+        }
 
         let f = |len: usize| Cuda::alloc_zeros::<f32>(stream, len.max(1)).map_err(err);
         let h = |len: usize| Cuda::alloc_zeros::<u16>(stream, len.max(1)).map_err(err);
@@ -339,10 +325,13 @@ impl MuseDflash2 {
             .map(|(rows, k)| hg.workspace_elems(wide, rows, k))
             .max()
             .unwrap_or(0);
-        let positions = 2 * MAX_RUNS + block;
+        let positions = 2 * MAX_RUNS + 2 * block;
+        let device = Cuda::stream_device(stream);
+        // Zeros, for a block shorter than the longest fills the first rows
+        // alone of what is read as one slice.
+        let pinned = |len: usize| Cuda::alloc_host_zeros::<f32>(device, len).map_err(err);
         Ok(Self {
             file: Arc::clone(file),
-            target: Arc::clone(target),
             attn: AttentionKernels::new(ctx, heads, kv_heads, dim).map_err(err)?,
             dec: AttnDecodeScratch::new(stream, heads, dim).map_err(err)?,
             ops: LayerOpsKernels::new(ctx).map_err(err)?,
@@ -352,7 +341,6 @@ impl MuseDflash2 {
             enc_norm: f32_tensor(stream, file, "enc.output_norm.weight", n)?,
             output_norm: f32_tensor(stream, file, "output_norm.weight", n)?,
             selector_hidden,
-            mask_embd,
             bytes,
             max_rows,
             h16: h(max_rows * n)?,
@@ -363,7 +351,6 @@ impl MuseDflash2 {
             ctx_k_roped: f(max_rows * kv)?,
             ctx_v: f(max_rows * kv)?,
             hg_ws: f(ws)?,
-            host_embd,
             x: f(block * n)?,
             normed: f(block * n)?,
             normed16: h(block * n)?,
@@ -393,9 +380,9 @@ impl MuseDflash2 {
             .map_err(err)?,
             positions: Cuda::alloc_zeros::<i32>(stream, positions).map_err(err)?,
             host_positions: vec![0; positions],
-            host_ids: vec![0; (block - 1) * top_k],
-            host_values: vec![0.0; (block - 1) * top_k],
-            host_gate: vec![0.0; (block - 1) * rank],
+            host_ids: Cuda::alloc_host_zeros(device, (block - 1) * top_k).map_err(err)?,
+            host_values: pinned((block - 1) * top_k)?,
+            host_gate: pinned((block - 1) * rank)?,
             host_candidates: Vec::with_capacity((block - 1) * top_k),
             picked: Vec::with_capacity(block),
             config,

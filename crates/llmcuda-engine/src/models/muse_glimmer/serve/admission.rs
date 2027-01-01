@@ -95,6 +95,11 @@ impl ModelRuntime for MuseGlimmerRuntime {
         // a refusal here has nothing to undo. Their buffer is the one
         // device allocation they make.
         let resumed = resume.map_or(0, |found| found.position);
+        // Matrices that are kept in what nobody had asked for make way, for
+        // the images' rows here and for the caches below.
+        let read = images.iter().filter(|image| image.is_read_from(resumed));
+        let rows = read.map(|image| image.placement.tokens()).sum();
+        self.model.make_way_for_rows(&self.stream, rows)?;
         let encoded = match self.vision.as_mut() {
             Some(vision) => vision.encode(&self.stream, &images, resumed)?,
             None => None,
@@ -121,9 +126,15 @@ impl ModelRuntime for MuseGlimmerRuntime {
                 let max_seq = self.residents.capacity(full);
                 let live = self.sequences.values().map(|seq| seq.state.max_seq());
                 let growth = self.pass.growth(&self.model, max_seq);
-                let has = |bytes| has_free::<Device>(&self.stream, bytes + growth);
+                // Those matrices are room too, and go before a kept sequence.
+                let kept = self.model.kept_bytes();
+                let has = |bytes: usize| {
+                    has_free::<Device>(&self.stream, (bytes + growth).saturating_sub(kept))
+                };
                 (self.residents.make_room_for(max_seq, live, has))
                     .map_err(|NoRoom| RuntimeError::NoRoom { positions: full })?;
+                let drafter = self.dflash.as_ref();
+                (self.model).make_way(&self.stream, max_seq, growth, drafter)?;
                 // The one device allocation a request can cause, here at
                 // admission: its caches, its drafter's, and split workspace
                 // for a sequence deeper than any before it.
@@ -289,13 +300,8 @@ impl ModelRuntime for MuseGlimmerRuntime {
                     let token = if seq.picker.greedy() {
                         self.pass.greedy(&self.stream, &self.model, 1)?[0]
                     } else {
-                        Device::copy_to_host(
-                            &self.stream,
-                            self.pass.logits(),
-                            0,
-                            &mut self.host_logits,
-                        )?;
-                        seq.picker.pick(&mut self.host_logits, &mut self.scratch)
+                        let logits = self.host_logits.read(&self.stream, &self.pass, 0)?;
+                        seq.picker.pick(logits, &mut self.scratch)
                     };
                     seq.output
                         .emit(&self.eos, item.id, token, &mut generated, &mut stopped);

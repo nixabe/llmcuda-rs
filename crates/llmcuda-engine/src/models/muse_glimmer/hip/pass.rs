@@ -7,7 +7,7 @@ use llmcuda_hip::kernels::gq::{Format, MUSE_HEAD, Span, Spans};
 use llmcuda_hip::{Hip, HipBuffer, HipStream};
 use llmcuda_model::{ModelConfig, MuseConfig};
 
-use super::super::{MuseError, Res, err};
+use super::super::{MuseError, Res, err, same_vocab};
 use super::model::MuseModel;
 use super::state::MuseState;
 use super::weights::{Copied, Input, Mat, product};
@@ -127,6 +127,10 @@ pub struct MusePass {
     pub(super) copy: HipBuffer<u8>,
     pub(super) part: HipBuffer<f32>,
     pub(super) logits: HipBuffer<f32>,
+    /// Rows of [`Self::logits`] that the last pass left: none while a pass
+    /// runs, so none after one that failed, or that was to leave none.
+    live: usize,
+    vocab: usize,
     ids: HipBuffer<i32>,
     pub(super) table: HipBuffer<u64>,
     pub(super) seg: HipBuffer<i32>,
@@ -193,6 +197,8 @@ impl MusePass {
             copy: Hip::alloc_zeros::<u8>(stream, z.copy).map_err(err)?,
             part: a(z.part)?,
             logits: a(z.logits)?,
+            live: 0,
+            vocab: model.vocab,
             ids: Hip::alloc_zeros::<i32>(stream, rows).map_err(err)?,
             table: Hip::alloc_zeros::<u64>(stream, z.table).map_err(err)?,
             seg: Hip::alloc_zeros::<i32>(stream, 2 * rows).map_err(err)?,
@@ -265,6 +271,26 @@ impl MusePass {
         &self.logits
     }
 
+    /// Rows of [`Self::logits`] that are the last pass's: one after a prefill
+    /// piece whose logits were asked for and none after another, a row a
+    /// sequence after a decode step, and none after a pass that failed.
+    pub fn logits_rows(&self) -> usize {
+        self.live
+    }
+
+    /// How long a row of logits is.
+    pub fn vocab(&self) -> usize {
+        self.vocab
+    }
+
+    /// What a pass of `model` begins with: the logits of the one before are no
+    /// longer any pass's. Refused for a model of another vocabulary than this
+    /// was made for.
+    pub(super) fn begin(&mut self, model: &MuseModel) -> Res<()> {
+        self.live = 0;
+        same_vocab(self.vocab, model.vocab)
+    }
+
     /// Fill the cache table for `states` (segment `i` is `states[i]`), and
     /// copy it to the device if it is not what is there.
     pub(super) fn table(
@@ -334,16 +360,27 @@ impl MusePass {
                 model.muse.logit_scale(),
                 model.muse.softcap(),
             )
-            .map_err(err)
+            .map_err(err)?;
+        self.live = rows;
+        Ok(())
     }
 
-    /// The likeliest token of each of the first `rows` rows of logits.
+    /// The likeliest token of each of the first `rows` rows of logits, of
+    /// which the last pass must have left as many, for a `model` of its
+    /// vocabulary.
     pub fn greedy(
         &mut self,
         stream: &Arc<HipStream>,
         model: &MuseModel,
         rows: usize,
     ) -> Res<&[i32]> {
+        same_vocab(self.vocab, model.vocab)?;
+        if rows > self.live {
+            return Err(err(format!(
+                "{rows} rows to choose tokens from, and the last pass left {}",
+                self.live
+            )));
+        }
         model
             .k
             .argmax(

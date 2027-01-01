@@ -1,10 +1,9 @@
 //! Decode steps, plain and over drafted windows.
 
-use llmcuda_backend::Backend;
 use llmcuda_sched::request::RequestId;
 use smallvec::SmallVec;
 
-use super::super::device::{Buffer, Device};
+use super::super::device::Buffer;
 use super::super::dflash2::MuseDraftContext;
 use super::super::{MAX_BATCHED_DECODES, MAX_VERIFY_ROWS, MuseError, MuseState};
 use super::load::MuseGlimmerRuntime;
@@ -93,21 +92,17 @@ impl MuseGlimmerRuntime {
             }
         }
         if outcome.is_ok() {
-            let vocab = self.host_logits.len();
             for (row, ((id, seq), &(_, token))) in taken.iter_mut().zip(group).enumerate() {
                 let chosen = if seq.picker.greedy() {
                     greedy[row]
                 } else {
-                    if let Err(e) = Device::copy_to_host(
-                        &self.stream,
-                        self.pass.logits(),
-                        row * vocab,
-                        &mut self.host_logits,
-                    ) {
-                        outcome = Err(e.into());
-                        break;
+                    match self.host_logits.read(&self.stream, &self.pass, row) {
+                        Ok(logits) => seq.picker.pick(logits, &mut self.scratch),
+                        Err(e) => {
+                            outcome = Err(e.into());
+                            break;
+                        }
                     }
-                    seq.picker.pick(&mut self.host_logits, &mut self.scratch)
                 };
                 seq.tokens.push(token);
                 if let Err(e) =
@@ -219,18 +214,12 @@ impl MuseGlimmerRuntime {
         if seq.picker.greedy() {
             greedy.extend_from_slice(self.pass.greedy(&self.stream, &self.model, rows)?);
         }
-        let vocab = self.host_logits.len();
         let kept = rows_kept(&window, |row| {
             let chosen = if seq.picker.greedy() {
                 greedy[row]
             } else {
-                Device::copy_to_host(
-                    &self.stream,
-                    self.pass.logits(),
-                    row * vocab,
-                    &mut self.host_logits,
-                )?;
-                seq.picker.pick(&mut self.host_logits, &mut self.scratch)
+                let logits = (self.host_logits).read(&self.stream, &self.pass, row)?;
+                seq.picker.pick(logits, &mut self.scratch)
             };
             seq.output.emit(&self.eos, id, chosen, generated, stopped);
             Ok::<_, RuntimeError>((chosen, seq.output.finished()))
@@ -359,7 +348,6 @@ impl MuseGlimmerRuntime {
         if taken.iter().any(|(_, seq)| seq.picker.greedy()) {
             greedy.extend_from_slice(self.pass.greedy(&self.stream, &self.model, rows)?);
         }
-        let vocab = self.host_logits.len();
         let mut kept = [0usize; MAX_BATCHED_DECODES];
         let mut first = 0;
         for (i, (id, seq)) in taken.iter_mut().enumerate() {
@@ -368,13 +356,9 @@ impl MuseGlimmerRuntime {
                 let chosen = if seq.picker.greedy() {
                     greedy[first + row]
                 } else {
-                    Device::copy_to_host(
-                        &self.stream,
-                        self.pass.logits(),
-                        (first + row) * vocab,
-                        &mut self.host_logits,
-                    )?;
-                    seq.picker.pick(&mut self.host_logits, &mut self.scratch)
+                    let row = first + row;
+                    let logits = (self.host_logits).read(&self.stream, &self.pass, row)?;
+                    seq.picker.pick(logits, &mut self.scratch)
                 };
                 seq.output.emit(&self.eos, *id, chosen, generated, stopped);
                 Ok::<_, RuntimeError>((chosen, seq.output.finished()))

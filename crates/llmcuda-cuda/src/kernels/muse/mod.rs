@@ -18,6 +18,7 @@
 //! CUDA only: nothing here goes through `crate::dev`'s other backends.
 
 mod attention;
+mod blocks;
 mod kernels;
 mod products;
 mod shape;

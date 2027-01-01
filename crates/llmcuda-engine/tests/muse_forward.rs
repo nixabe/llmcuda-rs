@@ -22,7 +22,8 @@ use cudarc::driver::{CudaContext, CudaStream};
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::device::driver_available;
-use llmcuda_engine::models::muse_glimmer::cuda::{MuseModel, MusePass, MuseState};
+use llmcuda_engine::models::muse_glimmer::MuseError;
+use llmcuda_engine::models::muse_glimmer::cuda::{HostRow, MuseModel, MusePass, MuseState, Tap};
 use llmcuda_gguf::GgufFile;
 use llmcuda_kernels::compare::compare;
 
@@ -273,6 +274,139 @@ fn a_wide_piece_through_the_library_follows_hgemm() {
     );
     assert!(c.cosine_similarity >= LIBRARY_COSINE);
     assert_eq!(argmax(&lib_logits), argmax(&hg_logits));
+}
+
+/// Matrices kept in binary16 are what a wide piece would have turned them
+/// into, so they change no bit of it: with none, with room for some and with
+/// most, the logits after a prompt in wide pieces and those of a step after it
+/// are the same. And what is taken is never more than the room.
+#[test]
+fn matrices_kept_in_binary16_change_no_bit() {
+    let Some(mut s) = setup() else { return };
+    let tokens: Vec<u32> = (0..2800u32).map(|i| 1000 + (i * 7919) % 90_000).collect();
+    let mut pass = MusePass::new(&s.stream, &s.model, 2048, 4096).unwrap();
+    let mut want: Option<[Vec<u32>; 2]> = None;
+    let mut held = 0;
+    for room in [0usize, 100 << 20, 3 << 30, 20 << 30] {
+        let taken = (s.model.keep_halves(&s.stream, room - held)).expect("matrices kept");
+        assert!(taken <= room - held, "{taken} bytes in {}", room - held);
+        assert!(room == 0 || taken > 0, "nothing kept in {room} bytes");
+        held += taken;
+        let mut state = MuseState::new(&s.stream, &s.model, 4096).unwrap();
+        for (i, piece) in tokens.chunks(2048).enumerate() {
+            pass.prefill(&s.stream, &s.model, &mut state, piece, i == 1, None)
+                .unwrap();
+        }
+        let bits = |x: Vec<f32>| -> Vec<u32> {
+            assert!(x.iter().all(|v| v.is_finite()));
+            x.iter().map(|v| v.to_bits()).collect()
+        };
+        let prompt = bits(logits(&s, &pass, 1));
+        pass.decode(&s.stream, &s.model, &mut [&mut state], &[40_171])
+            .unwrap();
+        let got = [prompt, bits(logits(&s, &pass, 1))];
+        assert!(
+            want.get_or_insert_with(|| got.clone()) == &got,
+            "other logits with {held} bytes kept"
+        );
+        println!("{} MiB kept: the same bits", held >> 20);
+    }
+}
+
+/// Matrices that were kept and dropped again, some and then all, leave the
+/// bits as they were: a product reads what there is of its matrix.
+#[test]
+fn matrices_dropped_again_change_no_bit() {
+    let Some(mut s) = setup() else { return };
+    let tokens: Vec<u32> = (0..2048u32).map(|i| 1000 + (i * 7919) % 90_000).collect();
+    let mut pass = MusePass::new(&s.stream, &s.model, 2048, 4096).unwrap();
+    let kept = s.model.keep_halves(&s.stream, 6 << 30).unwrap();
+    assert_eq!(kept, s.model.kept_bytes());
+    let mut want: Option<Vec<u32>> = None;
+    for bytes in [0, 1, 2 << 30, usize::MAX] {
+        let before = s.model.kept_bytes();
+        let given = s.model.drop_halves(&s.stream, bytes).unwrap();
+        assert!(given >= bytes.min(before), "{given} bytes of {bytes}");
+        assert_eq!(s.model.kept_bytes(), before - given);
+        let mut state = MuseState::new(&s.stream, &s.model, 4096).unwrap();
+        pass.prefill(&s.stream, &s.model, &mut state, &tokens, true, None)
+            .unwrap();
+        let got: Vec<u32> = logits(&s, &pass, 1).iter().map(|v| v.to_bits()).collect();
+        assert!(
+            want.get_or_insert_with(|| got.clone()) == &got,
+            "other logits with {} bytes dropped",
+            kept - s.model.kept_bytes()
+        );
+        println!("{} MiB left: the same bits", s.model.kept_bytes() >> 20);
+    }
+    assert_eq!(s.model.kept_bytes(), 0);
+}
+
+/// A row of logits comes to page-locked memory as it comes to ordinary, and a
+/// row the last pass did not leave is refused: past its own, those of a wider
+/// pass before it, any after a piece nobody samples from or a pass that was
+/// refused, and every one by a row that is not as long as the pass's.
+#[test]
+fn a_row_of_logits_in_page_locked_memory_is_the_passes() {
+    let Some(s) = setup() else { return };
+    let tokens: Vec<u32> = s.golden.tokens().iter().map(|&t| t as u32).collect();
+    let vocab = s.model.vocab();
+    let mut pass = MusePass::new(&s.stream, &s.model, 64, 4096).unwrap();
+    let mut state = MuseState::new(&s.stream, &s.model, 4096).unwrap();
+    pass.prefill(&s.stream, &s.model, &mut state, &tokens, false, None)
+        .unwrap();
+    pass.verify(&s.stream, &s.model, &mut state, &[40_171, 13, 220], None)
+        .unwrap();
+    let want = logits(&s, &pass, 3);
+    let mut row = HostRow::new(&s.stream, vocab).unwrap();
+    for at in [0, 2, 1] {
+        let got = row.read(&s.stream, &pass, at).unwrap();
+        let same = |(a, b): (&f32, &f32)| a.is_finite() && a.to_bits() == b.to_bits();
+        assert_eq!(got.len(), vocab);
+        assert!(got.iter().zip(&want[at * vocab..]).all(same), "row {at}");
+        // A sampler works in the row; the next is read over it.
+        got.fill(f32::NEG_INFINITY);
+    }
+    let mut left = |pass: &mut MusePass, live: usize| {
+        assert_eq!(pass.logits_rows(), live);
+        for at in [live, live + 1, 7, usize::MAX] {
+            assert!(row.read(&s.stream, pass, at).is_err(), "row {at} of {live}");
+        }
+        assert!(pass.greedy(&s.stream, &s.model, live + 1).is_err());
+        for vocab in [vocab / 2, vocab - 1, vocab + 1, 2 * vocab] {
+            let mut other = HostRow::new(&s.stream, vocab).unwrap();
+            let read = other.read(&s.stream, pass, 0);
+            assert!(read.is_err(), "a row of {vocab}");
+        }
+        if live > 0 {
+            let want = logits(&s, pass, live);
+            let got = row.read(&s.stream, pass, live - 1).unwrap();
+            assert!(got == &want[(live - 1) * vocab..]);
+            assert_eq!(pass.greedy(&s.stream, &s.model, live).unwrap().len(), live);
+        }
+    };
+    left(&mut pass, 3);
+    // A piece that leaves one row over the three, and one that leaves none.
+    for asked in [true, false] {
+        pass.prefill(&s.stream, &s.model, &mut state, &[13, 220], asked, None)
+            .unwrap();
+        left(&mut pass, usize::from(asked));
+    }
+    // After a step, a pass that is refused and one that fails on its way.
+    let mut fails =
+        |_: usize, _: &cudarc::driver::CudaSlice<f32>| Err(MuseError("a tap".to_string()));
+    for refused in [true, false] {
+        pass.decode(&s.stream, &s.model, &mut [&mut state], &[13])
+            .unwrap();
+        left(&mut pass, 1);
+        let (tokens, tap): (&[u32], Option<Tap<'_>>) = match refused {
+            true => (&[13; 64], None),
+            false => (&[13; 2], Some(&mut fails)),
+        };
+        let ran = pass.verify(&s.stream, &s.model, &mut state, tokens, tap);
+        assert!(ran.is_err());
+        left(&mut pass, 0);
+    }
 }
 
 #[test]

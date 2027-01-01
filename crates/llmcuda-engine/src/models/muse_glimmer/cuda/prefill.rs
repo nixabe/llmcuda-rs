@@ -16,8 +16,10 @@ use super::weights::{Product, project};
 
 impl MusePass {
     /// Run `tokens` through `state` as one prefill piece; with `logits`, the
-    /// last row's logits into [`Self::logits`]. `tap`, if given, sees the
-    /// residual stream after each layer.
+    /// last row's logits into [`Self::logits`]. Without, as for every piece
+    /// of a prompt but its last, the state is left the same and the last
+    /// layer is run only as far as its caches. `tap`, if given, sees the
+    /// residual stream after each layer, the last among them.
     pub fn prefill(
         &mut self,
         stream: &Arc<CudaStream>,
@@ -44,6 +46,7 @@ impl MusePass {
         logits: bool,
         mut tap: Option<Tap<'_>>,
     ) -> Res<()> {
+        self.begin(model)?;
         let n = tokens.len();
         if n == 0 {
             return Ok(());
@@ -62,8 +65,9 @@ impl MusePass {
             )));
         }
         let first = state.position;
-        let ids: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
-        Cuda::copy_from_host(stream, &ids, &mut self.tokens, 0).map_err(err)?;
+        self.host_tokens.clear();
+        self.host_tokens.extend(tokens.iter().map(|&t| t as i32));
+        Cuda::copy_from_host(stream, &self.host_tokens, &mut self.tokens, 0).map_err(err)?;
         self.table(stream, model, &[&*state])?;
         self.host_seg.clear();
         self.host_seg.extend([0, first as i32]);
@@ -129,6 +133,7 @@ impl MusePass {
         )
         .map_err(err)?;
         let last_layer = model.layers.len() - 1;
+        let output_read = logits || tap.is_some();
         for (li, layer) in model.layers.iter().enumerate() {
             let hg = &model.hgemm;
             project(
@@ -165,6 +170,12 @@ impl MusePass {
                 )
             }
             .map_err(err)?;
+            // The queries and the gate were projected with the keys and
+            // values: a part of the matrix is another shape to the library,
+            // which would sum it in another order.
+            if li == last_layer && !output_read {
+                break;
+            }
             let (kc, vc) = &state.caches[li];
             let (ka, va) = (Cuda::address(kc, stream), Cuda::address(vc, stream));
             let shape = model.attn_shape(li);

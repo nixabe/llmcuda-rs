@@ -105,6 +105,7 @@ impl MoeKernels {
                 stream,
                 if kq_fp16 { g.max_tokens * g.hidden } else { 0 },
             )?,
+            input_staged: false,
             ih: Cuda::alloc_zeros::<u16>(
                 stream,
                 if kq_fp16 {

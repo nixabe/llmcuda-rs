@@ -44,7 +44,10 @@ use llmcuda_cuda::Cuda;
 use llmcuda_cuda::kernels::lm_head::HeadTensor;
 
 use super::layers::Logits;
-use super::{Matrix, MixerWeights, NO_LAYER, Qwen4Error, Qwen4Model, Qwen4Pass, Qwen4State, err};
+use super::streams::Reader;
+use super::{
+    Matrix, MixerWeights, NO_LAYER, Qwen4Error, Qwen4Model, Qwen4Pass, Qwen4State, Waypoint, err,
+};
 
 /// What the block reads besides a layer's weights, which are held with the
 /// trunk's at index `num_layers`.
@@ -197,6 +200,7 @@ impl Qwen4Pass {
             l,
             &mut |_, _, _| {},
             true,
+            Reader::Attention,
         )?;
         // Catch-up's rows are read by nothing: what a later chain reads of
         // them is their cache rows and block keys, so those are all that
@@ -381,7 +385,8 @@ impl Qwen4Pass {
         ran?;
         let ms = state.mtp.as_mut().expect("live");
         Cuda::copy(stream, &self.residual, 0, &mut ms.chain, 0, wide).map_err(err)?;
-        self.mix(stream, model, &w.head, NO_LAYER, &mut |_, _, _| {}, true)?;
+        let quiet: Waypoint<'_> = &mut |_, _, _| {};
+        self.mix(stream, model, &w.head, NO_LAYER, quiet, true, Reader::Head)?;
         let head = HeadTensor {
             bytes: &model.lm_head,
             format: model.lm_head_format,

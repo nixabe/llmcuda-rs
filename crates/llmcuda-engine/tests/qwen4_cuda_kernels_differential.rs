@@ -2011,116 +2011,142 @@ fn the_mtp_input_matches_the_reference() {
     report("mtp input", &got, &want, &THROUGH_ZERO);
 }
 
-/// `Qwen4SelectKernels::combine_norm_f16` updates the residual and writes both
-/// fp32 and fp16 normalized rows in one launch, matching `combine_norm` +
-/// `HgemmKernels::to_half` on both the vectorized (`hidden = 2048`) and scalar
-/// fallback (`hidden = 258`) paths.
+/// `Qwen4WideKernels::combine_norm` against the combine and the norm it
+/// fuses, and its binary16 rows and factors against the residual it leaves:
+/// to the bit, `residual * factor * weight`. `mix_gate` over the same three
+/// is then `Qwen4Kernels::mix_gate` over that product in fp32, to the bit.
+/// At the shipped width, and at one that leaves a block of either kernel
+/// with idle threads; over position counts that fill `mix_gate`'s blocks and
+/// that do not.
 #[test]
-fn the_fused_combine_norm_f16_matches_combine_norm_and_to_half() {
-    use llmcuda_cuda::kernels::hgemm::HgemmKernels;
-    use llmcuda_cuda::kernels::qwen4_step::Qwen4SelectKernels;
+fn the_wide_mixer_makes_the_norm_again_from_the_residual() {
+    use llmcuda_cuda::kernels::qwen4_wide::Qwen4WideKernels;
 
     let Some(ctx) = setup() else { return };
     let stream = ctx.default_stream();
     let kernels = Qwen4Kernels::new(&ctx).expect("kernels load");
-    let select = Qwen4SelectKernels::new(&ctx).expect("select kernels compile");
-    let hg = HgemmKernels::new(&ctx).expect("hgemm kernels compile");
+    let fused = Qwen4WideKernels::new(&ctx).expect("wide kernels compile");
 
     let mut rng = Xorshift64Star::new(0xC0B1_1E16);
-    for (label, hidden) in [("vec2048", 2048usize), ("scalar258", 258usize)] {
+    for (hidden, positions) in [(2048usize, 7usize), (2048, 64), (260, 5)] {
+        // No bottleneck in front of the injection weights, as the forward
+        // lays them out.
         let g = Streams {
             hidden,
             streams: 4,
             rank: 0,
         };
-        let positions = 7;
+        let label = format!("hidden {hidden} p={positions}");
         let wide = g.wide();
         let residual = rng.vec_f32(positions * wide, -1.0, 1.0);
         let output = rng.vec_f32(positions * hidden, -1.0, 1.0);
         let inject = rng.vec_f32(positions * g.streams, -2.0, 2.0);
         let weight = rng.vec_f32(wide, 0.5, 1.5);
-
-        let d_out_blk = Cuda::upload(&stream, &output).unwrap();
-        let d_inj = Cuda::upload(&stream, &inject).unwrap();
-        let d_w = Cuda::upload(&stream, &weight).unwrap();
+        let gate = rng.vec_f32(positions * wide, -6.0, 6.0);
+        let d_output = Cuda::upload(&stream, &output).unwrap();
+        let d_inject = Cuda::upload(&stream, &inject).unwrap();
+        let d_weight = Cuda::upload(&stream, &weight).unwrap();
+        let d_gate = Cuda::upload(&stream, &gate).unwrap();
 
         let mut ref_res = Cuda::upload(&stream, &residual).unwrap();
         let mut ref_norm = Cuda::alloc_zeros::<f32>(&stream, positions * wide).unwrap();
-        let mut ref_half = Cuda::alloc_zeros::<u16>(&stream, positions * wide).unwrap();
         kernels
             .combine_norm(
                 &stream,
                 g,
                 &mut ref_res,
-                &d_out_blk,
-                &d_inj,
-                &d_w,
+                &d_output,
+                &d_inject,
+                &d_weight,
                 &mut ref_norm,
                 positions,
                 EPS,
             )
             .unwrap();
-        hg.to_half(&stream, &ref_norm, &mut ref_half, positions * wide)
-            .unwrap();
-
         let mut got_res = Cuda::upload(&stream, &residual).unwrap();
-        let mut got_norm = Cuda::alloc_zeros::<f32>(&stream, positions * wide).unwrap();
+        let mut factors = Cuda::upload(&stream, &vec![f32::NAN; positions * g.streams]).unwrap();
         let mut got_half = Cuda::alloc_zeros::<u16>(&stream, positions * wide).unwrap();
-        select
-            .combine_norm_f16(
+        fused
+            .combine_norm(
                 &stream,
                 g,
                 &mut got_res,
-                &d_out_blk,
-                &d_inj,
-                &d_w,
-                &mut got_norm,
+                &d_output,
+                &d_inject,
+                &d_weight,
+                &mut factors,
                 &mut got_half,
                 positions,
                 EPS,
             )
             .unwrap();
-
-        let ref_res_h = Cuda::download(&stream, &ref_res).unwrap();
-        let got_res_h = Cuda::download(&stream, &got_res).unwrap();
+        let res = Cuda::download(&stream, &got_res).unwrap();
         report(
-            &format!("combine_norm_f16 {label} residual"),
-            &got_res_h,
-            &ref_res_h,
+            &format!("{label} residual"),
+            &res,
+            &Cuda::download(&stream, &ref_res).unwrap(),
             &THROUGH_ZERO,
         );
-
-        let ref_norm_h = Cuda::download(&stream, &ref_norm).unwrap();
-        let got_norm_h = Cuda::download(&stream, &got_norm).unwrap();
+        let f = Cuda::download(&stream, &factors).unwrap();
+        let norm: Vec<f32> = (0..positions * wide)
+            .map(|i| res[i] * f[i / hidden] * weight[i % wide])
+            .collect();
         report(
-            &format!("combine_norm_f16 {label} fp32"),
-            &got_norm_h,
-            &ref_norm_h,
+            &format!("{label} normalized"),
+            &norm,
+            &Cuda::download(&stream, &ref_norm).unwrap(),
             &THROUGH_ZERO,
         );
-
-        let got_half_h = Cuda::download(&stream, &got_half).unwrap();
-        let half_diff = got_half_h
+        let half = Cuda::download(&stream, &got_half).unwrap();
+        let differ = half
             .iter()
-            .zip(&got_norm_h)
-            .filter(|&(&h, &f)| h != half::f16::from_f32(f).to_bits())
+            .zip(&norm)
+            .filter(|&(&h, &v)| h != half::f16::from_f32(v).to_bits())
             .count();
-        assert_eq!(
-            half_diff, 0,
-            "{label}: fp16 output differs from f16::from_f32(fp32) in {half_diff} elems"
-        );
-        let ref_half_h = Cuda::download(&stream, &ref_half).unwrap();
-        let max_ulp = got_half_h
+        assert_eq!(differ, 0, "{label}: binary16 rows of another norm");
+
+        let d_norm = Cuda::upload(&stream, &norm).unwrap();
+        let mut want = Cuda::alloc_zeros::<f32>(&stream, positions * hidden).unwrap();
+        kernels
+            .mix_gate(&stream, g, &d_norm, &d_gate, &mut want, positions)
+            .unwrap();
+        let mut got = Cuda::upload(&stream, &vec![f32::NAN; positions * hidden]).unwrap();
+        let mut rounded = Cuda::upload(&stream, &vec![u16::MAX; positions * hidden]).unwrap();
+        fused
+            .mix_gate(
+                &stream,
+                g,
+                &got_res,
+                &d_weight,
+                &factors,
+                &d_gate,
+                &mut got,
+                Some(&mut rounded),
+                positions,
+            )
+            .unwrap();
+        let got = Cuda::download(&stream, &got).unwrap();
+        let want = Cuda::download(&stream, &want).unwrap();
+        same_bits(&format!("{label} mixed"), &got, &want);
+        let rounded = Cuda::download(&stream, &rounded).unwrap();
+        let differ = rounded
             .iter()
-            .zip(&ref_half_h)
-            .map(|(&a, &b)| a.abs_diff(b))
-            .max()
-            .unwrap_or(0);
-        assert!(
-            max_ulp <= 1,
-            "{label}: fp16 output differs from reference by {max_ulp} ULP"
-        );
+            .zip(&got)
+            .filter(|&(&h, &v)| h != half::f16::from_f32(v).to_bits())
+            .count();
+        assert_eq!(differ, 0, "{label}: binary16 of another output");
     }
+}
+
+fn same_bits(label: &str, got: &[f32], want: &[f32]) {
+    assert_eq!(got.len(), want.len());
+    assert!(want.iter().all(|v| v.is_finite()), "{label}: non-finite");
+    let differ = got
+        .iter()
+        .zip(want)
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    assert_eq!(differ, 0, "{label}: of {} elements", want.len());
 }
 
 /// `Qwen4WideKernels::norm_sigmoid_half` is `Qwen4Kernels::rms_norm_sigmoid`

@@ -84,6 +84,9 @@ pub struct MoeBuffers {
     /// FP16 activation and intermediate staging for `moe_kq`'s fp16
     /// tensor-core path (zero-length for narrow/decode and shared-only passes).
     pub(super) xh: CudaSlice<u16>,
+    /// Whether `xh` already holds the next routed pass's input. See
+    /// [`Self::stage_input`].
+    pub(super) input_staged: bool,
     pub(super) ih: CudaSlice<u16>,
     /// The shared expert's gate projection, held until `up` is ready to be
     /// combined with it. The fp32 kernel needs no such buffer because it
@@ -156,6 +159,22 @@ impl MoeBuffers {
     /// what reproduces the reference's order.
     pub fn partial(&self) -> &CudaSlice<f32> {
         &self.partial
+    }
+
+    /// Where the producer of the next routed pass's input writes it in fp16,
+    /// `[max_tokens][hidden]`, to save that pass the conversion: taking this
+    /// is a promise to. `None` where the wide fp16 kernels do not run.
+    pub fn stage_input(&mut self) -> Option<&mut CudaSlice<u16>> {
+        if self.xh.is_empty() {
+            return None;
+        }
+        self.input_staged = true;
+        Some(&mut self.xh)
+    }
+
+    /// Take back a [`Self::stage_input`] no pass has read.
+    pub fn unstage_input(&mut self) {
+        self.input_staged = false;
     }
 
     /// The shared expert's activated intermediate, `[max_tokens]

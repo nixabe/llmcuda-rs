@@ -119,6 +119,9 @@ pub struct GdnBlock {
     pub(super) sigmoid_half: Option<Qwen4WideKernels>,
     /// Whether a forward writes `out`. See [`Self::set_residual_sum`].
     pub(super) residual_sum: bool,
+    /// Whether the next forward finds its input staged. See
+    /// [`Self::set_input_staged`].
+    pub(super) input_staged: bool,
 }
 
 impl GdnBlock {
@@ -348,6 +351,7 @@ impl GdnBlock {
             },
             sigmoid_half: None,
             residual_sum: true,
+            input_staged: false,
             mma: MmaKernels::new(ctx).map_err(GdnBlockError::Mma)?,
             xq: None,
             half: None,
@@ -375,6 +379,13 @@ impl GdnBlock {
     /// is another sum of [`Self::projected`].
     pub fn set_residual_sum(&mut self, sum: bool) {
         self.residual_sum = sum;
+    }
+
+    /// Say whether the fp16 staging buffer ([`Self::half_stage_buf_mut`])
+    /// already holds the next forward's input, rounded, so that it is not
+    /// staged again. For a layer without an input norm.
+    pub fn set_input_staged(&mut self, staged: bool) {
+        self.input_staged = staged;
     }
 
     /// Choose between the folded scan kernel (the default) and the unfolded

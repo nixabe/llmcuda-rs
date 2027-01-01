@@ -29,6 +29,8 @@ impl MoeKernels {
         hidden_states: &CudaSlice<f32>,
     ) -> Result<(), MoeError> {
         buffers.require_routed("grouped_forward_partial")?;
+        // This pass's or nobody's: a path that does not read it drops it.
+        let staged = std::mem::take(&mut buffers.input_staged);
         let g = self.geometry;
         check_stack("gate", gate, g.stack_elements())?;
         check_stack("up", up, g.stack_elements())?;
@@ -46,6 +48,7 @@ impl MoeKernels {
                 (gate, up, down),
                 (formats, format),
                 hidden_states,
+                staged,
             );
         }
 
@@ -83,16 +86,19 @@ impl MoeKernels {
         (gate, up, down): (QuantTensor<'_>, QuantTensor<'_>, QuantTensor<'_>),
         ((gate_format, up_format), down_format): ((KqFormat, KqFormat), KqFormat),
         hidden_states: &CudaSlice<f32>,
+        staged: bool,
     ) -> Result<(), MoeError> {
         let g = self.geometry;
         let kq = self.kq.as_ref().expect("the path was chosen for it");
         let kq_shape = self.kq_shape();
-        kq.f32_to_f16(
-            stream,
-            hidden_states,
-            &mut buffers.xh,
-            g.max_tokens * g.hidden,
-        )?;
+        if !staged {
+            kq.f32_to_f16(
+                stream,
+                hidden_states,
+                &mut buffers.xh,
+                g.max_tokens * g.hidden,
+            )?;
+        }
         let dispatch = KqDispatch {
             sorted_token_ids: &buffers.sorted_token_ids,
             expert_ids: &buffers.expert_ids,

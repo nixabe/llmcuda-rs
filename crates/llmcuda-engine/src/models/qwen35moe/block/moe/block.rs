@@ -291,6 +291,17 @@ impl MoeBlock {
         &self.buffers
     }
 
+    /// Where a caller whose input needs no norm writes it in fp16 as well,
+    /// before [`Self::forward`] over it ([`MoeBuffers::stage_input`]).
+    pub fn stage_input(&mut self) -> Option<&mut CudaSlice<u16>> {
+        self.buffers.stage_input()
+    }
+
+    /// Take back a [`Self::stage_input`] no forward has read.
+    pub fn unstage_input(&mut self) {
+        self.buffers.unstage_input();
+    }
+
     /// Publish this pass's token count into the device scalar the MoE kernels
     /// gate on, ahead of the pass.
     ///

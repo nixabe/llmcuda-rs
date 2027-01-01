@@ -15,6 +15,7 @@ use super::super::{Qwen4Error, err};
 use super::model::{EngramWeights, Qwen4Model};
 use super::pass::{BlockOut, NO_LAYER, Qwen4Pass, Waypoint};
 use super::state::Qwen4State;
+use super::streams::Reader;
 use crate::models::qwen35moe::block::attention::{BatchRead, KvCache, SparseBatch};
 use crate::models::qwen35moe::block::gdn::GdnState;
 
@@ -244,7 +245,15 @@ impl Qwen4Pass {
                 self.engram_batch(stream, model, e, states, tokens)?;
             }
 
-            self.mix(stream, model, &model.mixers[l][0], l, quiet, true)?;
+            self.mix(
+                stream,
+                model,
+                &model.mixers[l][0],
+                l,
+                quiet,
+                true,
+                Reader::Head,
+            )?;
             match config.layer_kind(layer) {
                 LayerKind::GatedDeltaNet => {
                     let mut gdn: SmallVec<[&mut GdnState; 8]> =
@@ -315,7 +324,15 @@ impl Qwen4Pass {
                 }
             }
 
-            self.mix(stream, model, &model.mixers[l][1], l, quiet, true)?;
+            self.mix(
+                stream,
+                model,
+                &model.mixers[l][1],
+                l,
+                quiet,
+                true,
+                Reader::Head,
+            )?;
             self.moe
                 .forward(
                     stream,
@@ -330,7 +347,8 @@ impl Qwen4Pass {
         }
 
         // --- the head, over every row --------------------------------------
-        self.mix(stream, model, &model.head_mixer, NO_LAYER, quiet, true)?;
+        let mixer = &model.head_mixer;
+        self.mix(stream, model, mixer, NO_LAYER, quiet, true, Reader::Head)?;
         let head = self.batch.as_mut().expect("checked above");
         head.lm_head
             .forward(

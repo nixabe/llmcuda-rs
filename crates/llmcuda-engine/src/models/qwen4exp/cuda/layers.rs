@@ -14,6 +14,7 @@ use super::super::{Qwen4Error, err};
 use super::model::Qwen4Model;
 use super::pass::{BlockOut, NO_LAYER, Qwen4Pass, Waypoint};
 use super::state::Qwen4State;
+use super::streams::Reader;
 use super::widths::MIN_PARTIAL_ROWS;
 use crate::models::qwen35moe::block::attention::{BatchRead, MaskedRead, RopeSource, SparseRead};
 
@@ -117,8 +118,13 @@ impl Qwen4Pass {
             }
 
             // 1. the token mixer, from the mixed streams.
-            self.mix(stream, model, &model.mixers[l][0], l, on, fused)?;
-            match config.layer_kind(layer) {
+            let kind = config.layer_kind(layer);
+            let reader = match kind {
+                LayerKind::GatedDeltaNet => Reader::Gdn,
+                LayerKind::GatedAttention => Reader::Attention,
+            };
+            self.mix(stream, model, &model.mixers[l][0], l, on, fused, reader)?;
+            match kind {
                 LayerKind::GatedDeltaNet => {
                     self.gdn
                         .forward(
@@ -166,11 +172,12 @@ impl Qwen4Pass {
             // it: that mixer's first launch adds the last block's output.
             // Nothing else reads it.
             if catches_up {
-                self.normalize_streams(stream, model, &model.head_mixer.norm)?;
+                self.normalize_streams(stream, model, &model.head_mixer.norm, true)?;
             }
             self.pending = None;
         } else {
-            self.mix(stream, model, &model.head_mixer, NO_LAYER, on, fused)?;
+            let mixer = &model.head_mixer;
+            self.mix(stream, model, mixer, NO_LAYER, on, fused, Reader::Head)?;
             Cuda::copy(stream, &self.mixed, 0, &mut self.final_hidden, 0, t * n).map_err(err)?;
             on("result_norm", NO_LAYER, &self.final_hidden);
         }
@@ -339,7 +346,8 @@ impl Qwen4Pass {
         fused: bool,
     ) -> Result<(), Qwen4Error> {
         let t = self.rows;
-        self.mix(stream, model, &model.mixers[l][1], l, on, fused)?;
+        let mixer = &model.mixers[l][1];
+        self.mix(stream, model, mixer, l, on, fused, Reader::Experts)?;
         self.moe
             .forward(
                 stream,

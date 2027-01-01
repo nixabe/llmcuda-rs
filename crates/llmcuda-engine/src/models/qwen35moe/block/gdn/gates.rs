@@ -24,6 +24,7 @@ impl GdnBlock {
         tokens: usize,
     ) -> Result<(), GdnBlockError> {
         let g = self.geometry;
+        let staged = std::mem::take(&mut self.input_staged) && w.input_norm.is_none();
         let wide = self.takes_tensor_cores(tokens);
         let qkv_i8 = tc.and_then(|t| t.qkv_opt());
         let gate_i8 = tc.and_then(|t| t.gate_opt());
@@ -31,7 +32,8 @@ impl GdnBlock {
         if wide && self.half.is_some() {
             let qkv_hw = gdn_half_weight(qkv_i8, w.qkv.as_ref(), w.qkv_fmt);
             let gate_hw = gdn_half_weight(gate_i8, w.gate.as_ref(), w.gate_fmt);
-            if (qkv_hw.is_some() || gate_hw.is_some())
+            if !staged
+                && (qkv_hw.is_some() || gate_hw.is_some())
                 && let Some(h) = self.half.as_mut()
             {
                 h.stage(stream, w.normed(hidden, &s.normed), tokens * g.hidden)

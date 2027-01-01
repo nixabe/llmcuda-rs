@@ -11,6 +11,7 @@ use llmcuda_cuda::kernels::qwen4::Qwen4Kernels;
 use llmcuda_cuda::kernels::qwen4_attn;
 use llmcuda_cuda::kernels::qwen4_attn::MaskedAttention;
 use llmcuda_cuda::kernels::qwen4_step::{BATCH_SLOTS, Qwen4SelectKernels, Qwen4StepKernels};
+use llmcuda_cuda::kernels::qwen4_wide::Qwen4WideKernels;
 use llmcuda_model::config::LayerKind;
 
 use super::super::{Qwen4Error, err};
@@ -79,6 +80,14 @@ pub struct Qwen4Pass {
     pub(super) embedding: CudaSlice<f32>,
     pub(super) residual: CudaSlice<f32>,
     pub(super) normalized: CudaSlice<f32>,
+    /// What a wide pass keeps of the norm in place of `normalized`: a factor
+    /// a (position, stream) row ([`Qwen4WideKernels::combine_norm`]).
+    pub(super) inv_rms: CudaSlice<f32>,
+    /// Whether `half` holds the mixer's output for the next
+    /// [`Self::index`], which stages it otherwise.
+    pub(super) index_staged: bool,
+    /// The fused launches of a pass at tensor-core width.
+    pub(super) wide: Option<Qwen4WideKernels>,
     pub(super) bottleneck: CudaSlice<f32>,
     pub(super) inject: CudaSlice<f32>,
     pub(super) gate: CudaSlice<f32>,
@@ -343,6 +352,13 @@ impl Qwen4Pass {
             embedding: zeros(tokens * n)?,
             residual: zeros(tokens * wide)?,
             normalized: zeros(tokens * wide)?,
+            inv_rms: zeros(tokens * g.streams)?,
+            index_staged: false,
+            wide: if GdnBlock::uses_tensor_cores(tokens) && Qwen4WideKernels::serves(g) {
+                Some(Qwen4WideKernels::new(ctx).map_err(err)?)
+            } else {
+                None
+            },
             bottleneck: zeros(tokens * g.rank)?,
             inject: zeros(tokens * g.streams)?,
             gate: zeros(tokens * wide)?,

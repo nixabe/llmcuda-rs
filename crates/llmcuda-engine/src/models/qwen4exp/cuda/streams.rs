@@ -86,12 +86,13 @@ impl Qwen4Pass {
             .map_err(err)
     }
 
-    /// The first launch of [`Self::mix`]: every stream's row of the
-    /// residual under its RMS norm and `weight`, into `self.normalized`,
-    /// with the combine left to it ([`Self::settle`]'s, in the same launch)
-    /// applied to the residual first. With `reads_half`, where everything
-    /// that contracts them contracts fp16, a wide pass writes them in fp16
-    /// alone, where its projections read them ([`Normed::InResidual`]).
+    /// The first launch of [`Self::mix`] by `w`: every stream's row of the
+    /// residual under its RMS norm and the mixer's gains, into
+    /// `self.normalized`, with the combine left to it ([`Self::settle`]'s,
+    /// in the same launch) applied to the residual first. Where everything
+    /// that contracts them contracts fp16 ([`MixerWeights::reads_half`]), a
+    /// wide pass writes them in fp16 alone, where its projections read them
+    /// ([`Normed::InResidual`]).
     ///
     /// The residual it leaves is not [`Self::settle`]'s to the last bit: a
     /// wide pass's kernel adds with a fused multiply-add, and that one's
@@ -100,10 +101,10 @@ impl Qwen4Pass {
         &mut self,
         stream: &Arc<CudaStream>,
         model: &Qwen4Model,
-        weight: &CudaSlice<f32>,
-        reads_half: bool,
+        w: &MixerWeights,
     ) -> Result<Normed, Qwen4Error> {
         let (t, g) = (self.rows, model.streams);
+        let (weight, reads_half) = (&w.norm, w.reads_half());
         let wide = g.wide();
         let half_tc = self.gdn.takes_tensor_cores(t) && self.gdn.half_gemm_enabled();
         match self.pending.take() {
@@ -203,14 +204,7 @@ impl Qwen4Pass {
         self.gdn.set_input_staged(false);
         self.index_staged = false;
         self.moe.unstage_input();
-        let reads_half = [Some(&w.down), w.inject.as_ref()]
-            .into_iter()
-            .flatten()
-            .all(|m| match m {
-                Matrix::Split(_) => true,
-                Matrix::Stored(m) => m.half().is_some(),
-            });
-        let normed = self.normalize_streams(stream, model, &w.norm, reads_half)?;
+        let normed = self.normalize_streams(stream, model, w)?;
         let prestaged_half = normed == Normed::InResidual;
         on("hc_norm", layer, &self.normalized);
         let inject = match &w.inject {

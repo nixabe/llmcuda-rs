@@ -171,10 +171,11 @@ impl Qwen4Pass {
         // --- the head -----------------------------------------------------
         if logits == Logits::Nothing {
             // The MTP block reads the residual as the head's mixer leaves
-            // it: that mixer's first launch adds the last block's output.
-            // Nothing else reads it.
+            // it: that mixer's first launch adds the last block's output,
+            // and how it rounds the sum is that launch's to say. Nothing
+            // else reads it.
             if catches_up {
-                self.normalize_streams(stream, model, &model.head_mixer.norm, true)?;
+                self.normalize_streams(stream, model, &model.head_mixer)?;
             }
             self.pending = None;
         } else {

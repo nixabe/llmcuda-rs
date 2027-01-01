@@ -390,6 +390,7 @@ impl Backend for Hip {
             len,
             contents: HostContents::unwritten(),
             event,
+            untracked: AtomicBool::new(false),
             marker: PhantomData,
         })
     }
@@ -400,7 +401,7 @@ impl Backend for Hip {
     }
 
     fn host_slice<T: Element>(buffer: &HipHostBuffer<T>) -> Result<&[T], HipError> {
-        Self::synchronize_event(&buffer.event)?;
+        buffer.settle()?;
         buffer.clear_if_unwritten();
         // SAFETY: the allocation is `len * size_of::<T>()` bytes, page
         // aligned, live as long as `buffer`, all of them written, and every
@@ -410,7 +411,7 @@ impl Backend for Hip {
     }
 
     fn host_slice_mut<T: Element>(buffer: &mut HipHostBuffer<T>) -> Result<&mut [T], HipError> {
-        Self::synchronize_event(&buffer.event)?;
+        buffer.settle()?;
         buffer.clear_if_unwritten();
         // SAFETY: as `host_slice`, through the exclusive borrow.
         Ok(unsafe { core::slice::from_raw_parts_mut(buffer.base(), buffer.len) })
@@ -418,7 +419,7 @@ impl Backend for Hip {
 
     fn host_fill<T: Element>(buffer: &mut HipHostBuffer<T>, values: &[T]) -> Result<(), HipError> {
         assert_eq!(values.len(), buffer.len, "host_fill: the whole buffer");
-        Self::synchronize_event(&buffer.event)?;
+        buffer.settle()?;
         // SAFETY: both are `len` elements, and the buffer's are its own:
         // every copy recorded against it has run.
         unsafe { (buffer.base()).copy_from_nonoverlapping(values.as_ptr(), values.len()) };
@@ -545,10 +546,11 @@ impl Backend for Hip {
                 raw,
             )
         })?;
+        dst.order_after(stream, raw)?;
         if whole {
             dst.contents.written();
         }
-        dst.order_after(stream, raw)
+        Ok(())
     }
 
     fn compile(device: &Arc<HipDevice>, source: &str, name: &str) -> Result<HipImage, String> {

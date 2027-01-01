@@ -428,10 +428,11 @@ impl Backend for Cuda {
             sys::cuMemcpyDtoHAsync_v2(host, src.raw(), bytes, stream.cu_stream())
         }
         .result()?;
+        dst.order_after(stream)?;
         if whole {
             dst.contents.written();
         }
-        dst.order_after(stream)
+        Ok(())
     }
 
     fn compile(_device: &Self::Device, source: &str, name: &str) -> Result<Ptx, String> {
@@ -530,9 +531,10 @@ impl<T> CudaHostBuffer<T> {
     /// Zero the memory, if nothing was ever written to it.
     #[inline(always)]
     fn clear_if_unwritten(&self) {
-        // SAFETY: the buffer's own allocation, whole; and a copy into it
-        // calls this, or covers it all and says so, before it is submitted
-        // or before anyone else can touch the buffer it borrows.
+        // SAFETY: the buffer's own allocation, whole. A copy into it calls
+        // this before it is submitted, or covers it all and says so once the
+        // buffer waits for it; one that could do neither was waited for, or
+        // left the buffer `untracked`, which no one gets past to here.
         unsafe { self.contents.clear_if_unwritten(self.ptr, self.bytes) };
     }
 

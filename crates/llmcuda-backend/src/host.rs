@@ -9,7 +9,9 @@ use std::sync::Once;
 /// allocation would be paid by the buffers a copy fills anyway, gigabytes of
 /// them among the snapshots. So a backend keeps one of these a buffer, calls
 /// [`Self::clear_if_unwritten`] before anything but a copy over the whole of
-/// the buffer touches it, and [`Self::written`] after one of those.
+/// the buffer touches it, and [`Self::written`] once the buffer will wait for
+/// one of those. What a copy left that it cannot wait for is not counted: it
+/// was an error, and is cleared with the rest if the copy is known to be over.
 pub struct HostContents(Once);
 
 impl HostContents {
@@ -29,8 +31,8 @@ impl HostContents {
     ///
     /// # Safety
     /// `start` is good for writes of `bytes` bytes, which are the buffer's.
-    /// No copy into the buffer was submitted before the first call of this
-    /// or of [`Self::written`].
+    /// Until this or [`Self::written`] was called once, no copy into the
+    /// buffer is under way.
     #[inline(always)]
     pub unsafe fn clear_if_unwritten(&self, start: *mut u8, bytes: usize) {
         self.0.call_once(|| {

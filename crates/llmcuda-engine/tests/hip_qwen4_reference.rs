@@ -595,7 +595,10 @@ fn a_piece_without_logits_leaves_the_same_state() {
         (true, 6, "the device"),
     ];
     for (mtp, host_layers, home) in cases {
-        let loaded = Qwen4Model::load_serving(
+        if mtp && !qwen4_common::has_mtp(&file) {
+            return;
+        }
+        let model = Qwen4Model::load_serving(
             &ctx,
             &stream,
             &file,
@@ -603,15 +606,8 @@ fn a_piece_without_logits_leaves_the_same_state() {
             None,
             host_layers,
             mtp,
-        );
-        let model = match loaded {
-            Ok(model) => model,
-            Err(error) if mtp => {
-                println!("SKIPPED with the MTP block, which does not load: {error}");
-                return;
-            }
-            Err(error) => panic!("the model loads: {error}"),
-        };
+        )
+        .expect("the model loads");
         let vocab = model.config().vocab_size as usize;
         let ix = model.indexer();
         // Rows a pass, and passes a piece: groups past the last position

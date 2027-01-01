@@ -203,6 +203,12 @@ deeper contexts.
   time, the middle two against the outer two (`LLMCUDA_BENCH_AB` in
   `bench_qwen4`), which leaves 0.2% a round, of either sign. An absolute rate
   still wants the box to itself.
+- **A rate at a depth starts at that depth.** What a benchmark runs to warm up
+  or to attribute a pass moves the sequence on, so it is taken back before
+  anything is timed, as `bench_qwen4` does. Its figures here are from before it
+  did, all but QUASAR Q4_K_M's rates: an A/B's decode ran its warm-up's steps
+  past the depth named, and a run that attributed a pass that pass's rows
+  further. Both arms of a comparison did so alike.
 - **Re-measure after a rebase.** A +1.1% branch landed on a `main` that had
   meanwhile gone −5.0%.
 - **CUDA events, not `Instant`**, inside a pass.
@@ -772,21 +778,25 @@ expert's gate and up in two formats. Every one of them has a kernel that names i
 ([WHY](#qwen4exp-a-quasar-quant-chooses-a-format-a-tensor-so-every-reader-names-it)).
 Not compared with llama.cpp, nor with `UD-Q4_K_M` in the same session:
 the engine's own figures, `bench_qwen4` on one card, `--engram host`,
-2,048-row passes over `docs/*.md` through the file's vocabulary, three
-processes each. Q4_K_XL's are an earlier build's: the two columns are not
-each other's comparison. A `bench_qwen4` rate has no server around it, so
-read it apart from the head-to-head above.
+2,048-row passes over `docs/*.md` through the file's vocabulary, 64 steps of
+decode from the depth named: the range over eight processes at one sequence,
+with its median where a run or more fell well short, and over three at three.
+Q4_K_XL's are an earlier build's, three processes each, by a `bench_qwen4`
+that timed decode some 2,100 positions past the depth and began the next
+stretch of prefill there: the two columns are not each other's comparison. A
+`bench_qwen4` rate has no server around it, so read it apart from the
+head-to-head above.
 
 | Cell | Q4_K_M | Q4_K_XL |
 | --- | --- | --- |
-| Prefill to 2,048, tok/s | 3,928–4,023 | 3,526–3,642 |
-| Prefill 2,048 → 32,768, tok/s | 3,752–3,755 | 3,405–3,410 |
-| Prefill to 2,048, three sequences, tok/s | 3,976–4,060 | 3,716–3,762 |
-| Prefill 2,048 → 32,768, three sequences, tok/s | 3,721–3,725 | 3,327–3,334 |
-| Decode N=1 at 2,048, tok/s | 98.9–99.0 | 93.5–93.8 |
-| Decode N=1 at 32,768, tok/s | 97.5–97.7 | 91.3–91.7 |
-| Decode N=3 at 2,048, aggregate tok/s | 204.5–205.2 | 194.5–194.7 |
-| Decode N=3 at 32,768, aggregate tok/s | 198.5–199.8 | 182.3–182.5 |
+| Prefill to 2,048, tok/s | 4,004–4,151, median 4,143 | 3,526–3,642 |
+| Prefill 2,048 → 32,768, tok/s | 3,743–3,766 | 3,405–3,410 |
+| Prefill to 2,048, three sequences, tok/s | 4,049–4,059 | 3,716–3,762 |
+| Prefill 2,048 → 32,768, three sequences, tok/s | 3,706–3,721 | 3,327–3,334 |
+| Decode N=1 at 2,048, tok/s | 94.5–100.2, median 99.9 | 93.5–93.8 |
+| Decode N=1 at 32,768, tok/s | 97.4–98.4 | 91.3–91.7 |
+| Decode N=3 at 2,048, aggregate tok/s | 204.2–205.1 | 194.5–194.7 |
+| Decode N=3 at 32,768, aggregate tok/s | 197.3–197.8 | 182.3–182.5 |
 
 ### Three slots of 262,144 on the card
 

@@ -26,13 +26,18 @@
 //! - `LLMCUDA_BENCH_DEPTHS` (default `2048`): comma-separated positions.
 //! - `LLMCUDA_BENCH_PASS` (default 512), `LLMCUDA_BENCH_DECODE` (default 64).
 //! - `LLMCUDA_BENCH_SEQS` (default 1): sequences decoded together.
-//! - `LLMCUDA_BENCH_AB=<VAR>[=<value>]`: an A/B of one switch a pass reads
-//!   when it is built. Two sets of passes are made, one with `VAR` unset
-//!   and one with it set (to `1` unless a value is given), and
+//! - `LLMCUDA_BENCH_AB=<VAR>[=<value>[,<value>...]]`: an A/B of one switch a
+//!   pass reads when it is built. A set of passes is made with `VAR` unset and
+//!   one with it set to each value (`1` if none is given), and
 //!   `LLMCUDA_BENCH_ROUNDS` (default 3) rounds run each in turn from a fresh
-//!   sequence — interleaved pairs for one load of the model, where a pair
-//!   of processes is two. The attributed runs are left out. Not for a
-//!   switch the model reads when it loads.
+//!   sequence — interleaved pairs for one load of the model, where a pair of
+//!   processes is two — the last of a round going first in the next. The
+//!   attributed runs are left out. Not for a switch the model reads when it
+//!   loads. Sets that differ in nothing differ by up to 0.3% at prefill and
+//!   0.5% at decode, by where their buffers lie and whose turn it is: for less
+//!   than that, make four and compare the middle two with the outer two
+//!   (`<VAR>=1,1,0` where `0` is what unset means), which leaves 0.2% a
+//!   round, of either sign.
 //! - `LLMCUDA_QWEN4_ENGRAM`: `device` (default), `host` or `mapped`.
 //!   `mapped` loads in a third of the time and reads its table rows through
 //!   the page cache, so the whole measurement then runs twice and the first
@@ -300,9 +305,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             Passes::new(&ctx, &stream, &model, width, seqs, max_seq)?,
         )),
         Some(spec) => {
-            let (name, value) = spec.split_once('=').unwrap_or((spec, "1"));
+            let (name, values) = spec.split_once('=').unwrap_or((spec, "1"));
             let before = std::env::var_os(name);
-            for on in [false, true] {
+            let set = values.split(',').map(|value| (true, value));
+            for (on, value) in [(false, "")].into_iter().chain(set) {
                 // SAFETY: the only thread there is; the workers a pass may
                 // start are not started yet, and read nothing of the
                 // environment after their construction.
@@ -351,6 +357,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         };
     for round in 0..rounds {
         let report = round >= warm;
+        // The arm that runs second finds a warmer card: turns about.
+        if round > 0 {
+            arms.reverse();
+        }
         for (label, passes) in &mut arms {
             let Passes {
                 wide,

@@ -43,10 +43,10 @@ use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use std::sync::Arc;
 
-use cudarc::driver::CudaContext;
+use cudarc::driver::{CudaContext, CudaSlice};
 use llmcuda_cuda::device::{DeviceInfo, driver_available};
 use llmcuda_cuda::kernels::moe::{
-    ExpertQuant, MoeGeometry, MoeKernels, QuantTensor, to_device_layout,
+    ExpertQuant, MoeBuffers, MoeGeometry, MoeKernels, QuantTensor, to_device_layout,
 };
 use llmcuda_kernels::compare::{Tolerance, assert_matches, compare};
 use llmcuda_kernels::moe::gemm::{ExpertWeights, naive_forward};
@@ -56,6 +56,16 @@ use llmcuda_kernels::quant::{
     dequantize_q8_0, quantize_q4_0, quantize_q4_k, quantize_q5_k, quantize_q6_k, quantize_q8_0,
 };
 use llmcuda_kernels::rng::Xorshift64Star;
+
+/// Whether a wide pass over stacks in these formats contracts binary16
+/// activations from end to end (`MoeKernels::routed_fp16`): a gate and up of
+/// a community format, or of two formats, and a K-quant down. The tuned
+/// integer kernels quantize theirs, and make nothing infinite of an infinite
+/// activation.
+fn runs_fp16(gate: ExpertQuant, up: ExpertQuant, down: ExpertQuant) -> bool {
+    use ExpertQuant::{Iq4Xs, Q4K, Q5K, Q8_0};
+    (gate != up || matches!(gate, Iq4Xs | Q4K | Q5K)) && down != Q8_0
+}
 
 /// Small, but with every divisibility the real geometry has.
 ///
@@ -360,44 +370,61 @@ fn check_triple_case(
     flat_logits.resize(max_tokens * EXPERTS, 0.0);
     let d_logits = Cuda::upload(&stream, &flat_logits).expect("upload logits");
 
-    kernels
-        .set_valid_tokens(&stream, &mut buffers, num_tokens)
-        .expect("valid_tokens");
-    // Through the entry the forward pass uses, which decides whether a
-    // dispatch table is built. Routing and building it by hand here once hid
-    // that a batch of two to four tokens in a community format got none, and
-    // read a stale one.
-    kernels
-        .route_and_dispatch(
-            &stream,
-            &mut buffers,
-            &d_logits,
-            [gate_quant, up_quant, down_quant],
-        )
-        .expect("route");
+    let mut d_out = Cuda::alloc_zeros::<f32>(&stream, max_tokens * HIDDEN).expect("out allocates");
+    let mut forward = |buffers: &mut MoeBuffers, tokens: usize, hidden: &CudaSlice<f32>| {
+        kernels
+            .set_valid_tokens(&stream, buffers, tokens)
+            .expect("valid_tokens");
+        // Through the entry the forward pass uses, which decides whether a
+        // dispatch table is built. Routing and building it by hand here once
+        // hid that a batch of two to four tokens in a community format got
+        // none, and read a stale one.
+        kernels
+            .route_and_dispatch(
+                &stream,
+                buffers,
+                &d_logits,
+                [gate_quant, up_quant, down_quant],
+            )
+            .expect("route");
+        kernels
+            .grouped_forward(
+                &stream,
+                buffers,
+                QuantTensor {
+                    bytes: &d_gate,
+                    quant: gate_quant,
+                },
+                QuantTensor {
+                    bytes: &d_up,
+                    quant: up_quant,
+                },
+                QuantTensor {
+                    bytes: &d_down,
+                    quant: down_quant,
+                },
+                hidden,
+                &mut d_out,
+            )
+            .expect("grouped forward");
+    };
 
     // --- device -----------------------------------------------------------
-    let mut d_out = Cuda::alloc_zeros::<f32>(&stream, max_tokens * HIDDEN).expect("out allocates");
-    kernels
-        .grouped_forward(
-            &stream,
-            &mut buffers,
-            QuantTensor {
-                bytes: &d_gate,
-                quant: gate_quant,
-            },
-            QuantTensor {
-                bytes: &d_up,
-                quant: up_quant,
-            },
-            QuantTensor {
-                bytes: &d_down,
-                quant: down_quant,
-            },
-            &d_hidden,
-            &mut d_out,
-        )
-        .expect("grouped forward");
+    // A pass of every row before the one that is compared, which leaves no
+    // finite number in the scratch: not every path clears what it writes its
+    // pairs' outputs to, so a pair it missed, or a row past the live ones it
+    // read, would otherwise be a plausible number out of that pass.
+    let poison = vec![f32::INFINITY; max_tokens * HIDDEN];
+    let d_poison = Cuda::upload(&stream, &poison).expect("upload poison");
+    forward(&mut buffers, max_tokens, &d_poison);
+    let left = Cuda::download(&stream, buffers.partial()).expect("partials back");
+    let pairs = max_tokens * TOP_K * HIDDEN;
+    assert!(
+        int8.is_some_and(|_| !runs_fp16(gate_quant, up_quant, down_quant))
+            || left[..pairs].iter().all(|x| !x.is_finite()),
+        "{label}: the pass before left finite partials, so the next proves nothing of them",
+    );
+    forward(&mut buffers, num_tokens, &d_hidden);
     Cuda::synchronize(&stream).expect("sync");
     let got = Cuda::download(&stream, &d_out).expect("out back");
 

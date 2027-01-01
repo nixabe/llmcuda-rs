@@ -115,7 +115,9 @@ impl MoeKernels {
             &dispatch,
             &mut buffers.ih,
         )?;
-        Cuda::zero(stream, &mut buffers.partial)?;
+        // No clear of `partial` first: every live pair has one slot, and the
+        // kernel writes that pair's whole row; what reads the rows stops at
+        // the live ones. At 2,048 tokens it was 128 MiB a layer of writes.
         kq.down_fp16(
             stream,
             down_format,

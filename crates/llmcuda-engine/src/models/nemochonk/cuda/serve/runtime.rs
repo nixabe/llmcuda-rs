@@ -6,7 +6,7 @@ use llmcuda_grammar::ToolConstraint;
 use llmcuda_sched::request::{BatchDescription, NewRequest, RequestId};
 use smallvec::SmallVec;
 
-use super::super::NemoPass;
+use super::super::{NemoPass, NemoSequence};
 use super::drafted::DRAFTS;
 use super::images::{self, ImageRows};
 use super::load::{NemoRuntime, Sequence};
@@ -54,6 +54,26 @@ impl NemoRuntime {
         self.residents
             .checkpoint(&seq.state, &self.cards, &mut seq.checkpoints)?;
         Ok(chosen)
+    }
+
+    /// The caches and states of a new sequence of up to `capacity` positions.
+    ///
+    /// Weights kept in binary16 make way for one that the cards were not
+    /// planned for. One that they were finds its room, without a question that
+    /// would wait for the passes under way; unless another program has taken
+    /// that, and then they make way all the same.
+    fn new_sequence(&mut self, capacity: usize) -> Result<NemoSequence, RuntimeError> {
+        let (cache, drafted) = (self.cache, self.drafting.is_some());
+        let live = self.sequences.values().map(|seq| seq.state.capacity());
+        if !self.residents.planned(capacity, live) {
+            self.cards.make_way(capacity, cache, drafted)?;
+        }
+        let made = self.cards.sequence(capacity, cache, drafted);
+        if made.is_ok() || self.cards.kept_bytes().iter().all(|&kept| kept == 0) {
+            return Ok(made?);
+        }
+        self.cards.make_way(capacity, cache, drafted)?;
+        Ok(self.cards.sequence(capacity, cache, drafted)?)
     }
 
     /// One token of a sequence that decodes by itself, after `token`, or
@@ -196,8 +216,7 @@ impl ModelRuntime for NemoRuntime {
                 let has = |bytes| self.cards.have_free(bytes);
                 (self.residents.make_room_for(capacity, live, has))
                     .map_err(|NoRoom| RuntimeError::NoRoom { positions: full })?;
-                let drafted = self.drafting.is_some();
-                let state = self.cards.sequence(capacity, self.cache, drafted)?;
+                let state = self.new_sequence(capacity)?;
                 (state, self.residents.no_checkpoints())
             }
         };

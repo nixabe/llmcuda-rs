@@ -169,7 +169,7 @@ impl ModelSpec for NemoChonk {
             if options.prefill_chunk >= MIN_ROWS {
                 plan.notes.push(
                     "left over        for the dense weights in binary16 too, which prompts read \
-                     faster, all but 2 GiB"
+                     faster, all but 2 GiB; what a longer request needs of it they give back"
                         .to_owned(),
                 );
             }

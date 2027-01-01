@@ -233,7 +233,8 @@ impl NemoRuntime {
             Home::describe(on_card, in_host),
             runtime.retention_interval.max(1),
         );
-        // Last, when what is left is known but for the sequences to come.
+        // Last, when what is left is known but for the sequences to come. What
+        // those take beyond a share each, the weights kept make way for.
         let each = cards.sequence_bytes(ceiling, config.kv_cache.k, drafting.is_some());
         cards.keep_spare(each.iter().map(|bytes| bytes * runtime.max_batch))?;
         tracing::info!(

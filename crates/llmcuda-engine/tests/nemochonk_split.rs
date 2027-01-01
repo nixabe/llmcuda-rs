@@ -406,6 +406,79 @@ fn a_pass_whose_rows_are_divided_is_the_same_pass() {
     }
 }
 
+/// Matrices that are kept in binary16 make way while the passes that read them
+/// are still under way on both cards, which wait for each other: some of one
+/// card's, some of the other's, and then all. What a prompt goes on with is the
+/// same bits, and what went is the cards' again to give out.
+#[test]
+fn matrices_that_make_way_change_no_bit() {
+    const WIDE: usize = 2048;
+    const SOME: usize = 1 << 30;
+    let _cards = nemochonk_common::alone();
+    let Some((file, streams)) = there() else {
+        return;
+    };
+    let layers = ModelConfig::from_gguf(&file).expect("it parses").num_layers as usize;
+    // Three passes through the library, one that is too short for it, and a
+    // token by itself.
+    let prompt = tokens(1, 3 * WIDE + 301);
+    let free = |card: usize| {
+        let device = Cuda::stream_device(&streams[card]);
+        Cuda::synchronize_device(device).unwrap();
+        Cuda::memory_info(device).unwrap().free as usize
+    };
+    for halves in [false, true] {
+        let cards = match halves {
+            true => NemoCards::load_halves(&streams, &file, WIDE, prompt.len(), false),
+            false => {
+                let ranges = [0..layers / 2, layers / 2..layers];
+                NemoCards::load(&streams, &file, &ranges, WIDE, prompt.len(), false)
+            }
+        };
+        let mut cards = cards.expect("the model loads");
+        // The logits of the prompt's last rows, and what went of each card's
+        // matrices behind its first two passes, of which nobody waits for one.
+        let read = |cards: &mut NemoCards, bytes: [usize; 2]| {
+            let made = cards.sequence(prompt.len(), KvCacheType::F16, false);
+            let mut sequence = made.unwrap();
+            let (first, rest) = prompt.split_at(2 * WIDE);
+            for piece in first.chunks(WIDE) {
+                cards.read(&mut sequence, piece).unwrap();
+            }
+            let gone = cards.drop_halves(&bytes).unwrap();
+            let (many, one) = rest.split_at(rest.len() - 1);
+            let rows = many.chunks(WIDE).chain([one]).map(|piece| {
+                cards.run(&mut sequence, piece, 1, None).unwrap();
+                let mut logits = vec![0.0; cards.vocab()];
+                cards.logits(0, &mut logits).unwrap();
+                logits
+            });
+            (rows.collect::<Vec<_>>(), gone)
+        };
+        let (want, gone) = read(&mut cards, [usize::MAX; 2]);
+        assert_eq!(gone, [0, 0], "nothing is kept yet");
+        let all = cards.keep_halves(&[usize::MAX; 2]).unwrap();
+        assert!(all.iter().all(|&kept| kept > 2 * SOME), "{all:?} kept");
+        assert_eq!(cards.kept_bytes(), all);
+        for bytes in [[0, 0], [1, 0], [0, SOME], [SOME, 1], [usize::MAX; 2]] {
+            let (before, had) = (cards.kept_bytes(), [0, 1].map(free));
+            let (got, gone) = read(&mut cards, bytes);
+            assert!(same_rows(&got, &want), "halves {halves}, {gone:?} dropped");
+            let left = cards.kept_bytes();
+            for card in [0, 1] {
+                assert!(gone[card] >= bytes[card].min(before[card]), "{gone:?}");
+                assert_eq!(gone[card] > 0, bytes[card] > 0, "{gone:?} of {bytes:?}");
+                assert_eq!(left[card], before[card] - gone[card]);
+                // But for what the allocator holds on to, to give out itself.
+                let back = free(card).saturating_sub(had[card]);
+                assert!(back.abs_diff(gone[card]) < 256 << 20, "{back} of {gone:?}");
+            }
+            println!("halves {halves}: {gone:?} bytes went, {left:?} are left, the same bits");
+        }
+        assert_eq!(cards.kept_bytes(), [0, 0]);
+    }
+}
+
 /// Nothing is kept for passes that are too narrow for the library, which alone
 /// reads it.
 #[test]

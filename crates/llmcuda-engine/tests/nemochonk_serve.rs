@@ -10,22 +10,34 @@
 //! prompt's images are its own and no other's. With the MTP block's, all of
 //! it again with drafts, and the texts are those written without.
 //!
-//! One test, because it loads the model, over several cards where one does not
-//! hold it. Needs the devices and the model; SKIPS without them, the images without the projector and the drafts
-//! without the block.
+//! Then what a server has of the cards' memory: its dense weights in binary16
+//! are in what is left over, and make way for a request that takes more of the
+//! context than its share, for one that resumes such a sequence, and for
+//! whatever else has taken what the slots were planned for.
+//!
+//! The tests take turns, because each loads the model, over several cards where
+//! one does not hold it. Needs the devices and the model; SKIPS without them,
+//! the images without the projector and the drafts without the block.
 #[allow(dead_code)]
 mod nemochonk_common;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use cudarc::driver::{CudaSlice, CudaStream};
+use llmcuda_backend::Backend;
 use llmcuda_cache::CacheConfig;
+use llmcuda_cuda::Cuda;
+use llmcuda_cuda::kernels::nemo::{CacheRow, INDEX_DIM};
 use llmcuda_engine::image::{ImagePlacement, SequenceImage};
 use llmcuda_engine::{
     Devices, Engine, SamplingParams, ServingConfig, SnapshotArenaSize, Speculation, WorkerPlan,
 };
 use llmcuda_kernels::pixtral_vision::preprocess;
-use llmcuda_model::{DeviceBackend, KvCacheType, ModelConfig, PixtralConfig, SplitMode};
+use llmcuda_model::{
+    DeviceBackend, KvCacheType, ModelConfig, NemoConfig, PixtralConfig, SplitMode,
+};
 use llmcuda_sched::SchedulerConfig;
 use llmcuda_sched::config::DEFAULT_WATERMARK_FRACTION;
 use llmcuda_sched::request::{NewRequest, RequestId};
@@ -67,31 +79,51 @@ impl Served {
         mmproj: Option<PathBuf>,
         block: Option<PathBuf>,
     ) -> Self {
-        const DRAFTS: u32 = 3;
-        let cache = CacheConfig::with_defaults(model.clone()).expect("cache configuration");
-        let page = cache.attention_block_size();
-        let drafts = if block.is_some() { DRAFTS } else { 0 };
-        let watermark = DEFAULT_WATERMARK_FRACTION;
-        let sched = SchedulerConfig::new(4096, page, SLOTS, watermark, drafts)
-            .expect("scheduler configuration")
-            .with_prefill_slice(cache.gdn_retention_interval());
         let split = match cards.len() {
             1 => SplitMode::None,
             _ if nemochonk_common::halves() => SplitMode::Tensor,
             _ => SplitMode::Layer,
         };
+        Self::over(
+            path,
+            model,
+            (cards, split),
+            (SLOTS, POSITIONS),
+            mmproj,
+            block,
+        )
+    }
+
+    /// [`Self::load`] with as many slots, of so many positions in all, over
+    /// the cards and split as given.
+    fn over(
+        path: &Path,
+        model: &ModelConfig,
+        (cards, split): (&[usize], SplitMode),
+        (slots, positions): (u32, u32),
+        mmproj: Option<PathBuf>,
+        block: Option<PathBuf>,
+    ) -> Self {
+        const DRAFTS: u32 = 3;
+        let cache = CacheConfig::with_defaults(model.clone()).expect("cache configuration");
+        let page = cache.attention_block_size();
+        let drafts = if block.is_some() { DRAFTS } else { 0 };
+        let watermark = DEFAULT_WATERMARK_FRACTION;
+        let sched = SchedulerConfig::new(4096, page, slots, watermark, drafts)
+            .expect("scheduler configuration")
+            .with_prefill_slice(cache.gdn_retention_interval());
         let devices = Devices::sharing(DeviceBackend::Cuda, cards.iter().copied(), split);
         let engine = Engine::with_workers(vec![WorkerPlan {
             devices,
             card: String::new(),
             cache,
             sched,
-            attention_blocks: POSITIONS / page,
-            gdn_slots: SLOTS,
+            attention_blocks: positions / page,
+            gdn_slots: slots,
         }]);
         let serving = ServingConfig {
             // Three a slot, with the one on the card.
-            snapshot_slots: SnapshotArenaSize::dense(3 * SLOTS as usize - 1),
+            snapshot_slots: SnapshotArenaSize::dense(3 * slots as usize - 1),
             vram_checkpoints: 1,
             speculation: match block {
                 Some(_) => Speculation::Mtp,
@@ -178,6 +210,29 @@ impl Served {
         }
         self.steps += steps;
         (ids.iter().map(|id| tokens[id].clone()).collect(), first)
+    }
+
+    /// Step until the requests `ids` have ended, whatever else runs beside them:
+    /// the tokens of each, and of those that began meanwhile how much of their
+    /// prompts was computed already.
+    fn run(&mut self, ids: &[u64]) -> (Vec<Vec<i32>>, BTreeMap<u64, u32>) {
+        let mut tokens: BTreeMap<u64, Vec<i32>> = ids.iter().map(|&id| (id, vec![])).collect();
+        let (mut begun, mut done) = (BTreeMap::new(), 0);
+        for _ in 0..200 {
+            for (_, step) in self.engine.step_devices().expect("the step runs") {
+                assert!(step.refused.is_empty(), "refused: {:?}", step.refused);
+                begun.extend(step.begun.iter().map(|&(id, reused)| (id.0, reused)));
+                for (id, token) in step.generated {
+                    tokens.entry(id.0).and_modify(|all| all.push(token));
+                }
+                let ours = step.completed.iter().filter(|id| ids.contains(&id.0));
+                done += ours.count();
+            }
+            if done == ids.len() {
+                return (ids.iter().map(|id| tokens[id].clone()).collect(), begun);
+            }
+        }
+        panic!("{done} of {} requests completed", ids.len());
     }
 
     /// Fill every slot with short strangers, which leaves no kept sequence.
@@ -377,8 +432,198 @@ fn guests(s: &mut Served, pictured: bool) -> Vec<Vec<i32>> {
     alone
 }
 
+const GIB: usize = 1 << 30;
+
+/// Device bytes that a position takes of each of `cards`, in binary16: every
+/// attention layer's caches of two cards that divide the layers' widths, and of
+/// cards that divide the layers as many each, their own.
+fn per_position(model: &ModelConfig, cards: usize, split: SplitMode) -> Vec<usize> {
+    let nemo: &NemoConfig = model.get().expect("a nemochonk configuration");
+    let (layers, count) = (model.num_layers as usize, cards);
+    let caches = |card: usize| {
+        let own = match split {
+            SplitMode::Layer => card * layers / count..(card + 1) * layers / count,
+            _ => 0..layers,
+        };
+        let attends = own.filter(|&l| nemo.is_attention(l as u32)).count();
+        attends * 2 * (CacheRow::F16.bytes() + INDEX_DIM)
+    };
+    (0..cards).map(caches).collect()
+}
+
+/// What of the cards' memory is not the engine's.
+struct Others {
+    streams: Vec<Arc<CudaStream>>,
+    held: Vec<CudaSlice<u8>>,
+}
+
+impl Others {
+    fn on(cards: &[usize]) -> Self {
+        let open = |&card: &usize| Cuda::new_stream(&Cuda::open(card).expect("it opens"));
+        Self {
+            streams: cards.iter().map(|c| open(c).expect("a stream")).collect(),
+            held: Vec::new(),
+        }
+    }
+
+    /// Bytes each card has free, by the driver's count.
+    fn free(&self) -> Vec<usize> {
+        let free = |stream: &Arc<CudaStream>| {
+            let device = Cuda::stream_device(stream);
+            Cuda::synchronize_device(device).expect("it ends");
+            Cuda::memory_info(device).expect("its memory").free as usize
+        };
+        self.streams.iter().map(free).collect()
+    }
+
+    /// Take all of each card but `bytes` of it.
+    fn leave(&mut self, bytes: &[usize]) {
+        let free = self.free();
+        for ((stream, free), bytes) in self.streams.iter().zip(free).zip(bytes) {
+            let more = free.checked_sub(*bytes);
+            let more = more.unwrap_or_else(|| panic!("{free} bytes free, for {bytes}"));
+            // SAFETY: nothing reads it.
+            let held = unsafe { Cuda::alloc_uninit::<u8>(stream, more) };
+            self.held.push(held.expect("what is free"));
+        }
+    }
+}
+
+/// A server of some slots on cards that have as much left, once it has loaded,
+/// as it leaves of a fuller one: what the slots were planned for and 2 GiB. The
+/// rest of what it found is the dense weights' in binary16, and the test's.
+struct Tight {
+    served: Served,
+    others: Others,
+    /// Bytes of a position on each card, and positions of a slot's share.
+    each: Vec<usize>,
+    share: usize,
+    /// What each card was left with.
+    left: Vec<usize>,
+}
+
+impl Tight {
+    /// Of a sequence besides its positions, and a little that is not counted.
+    const STATES: usize = 48 << 20;
+
+    /// Slots of 1.5 GiB each on the card that has the most of them.
+    fn load(
+        path: &Path,
+        model: &ModelConfig,
+        (cards, split): (&[usize], SplitMode),
+        slots: u32,
+        mmproj: Option<PathBuf>,
+    ) -> Self {
+        let each = per_position(model, cards.len(), split);
+        let share = Self::positions(&each, 3 * GIB / 2);
+        let of_all = (slots, slots * share as u32);
+        let served = Served::over(path, model, (cards, split), of_all, mmproj, None);
+        let planned = |each: &usize| slots as usize * (share * each + Self::STATES);
+        let left: Vec<usize> = each.iter().map(|each| planned(each) + 2 * GIB).collect();
+        let mut others = Others::on(cards);
+        others.leave(&left);
+        Self {
+            served,
+            others,
+            each,
+            share,
+            left,
+        }
+    }
+
+    /// Positions that take `bytes` of the card that has the most of them.
+    fn positions(each: &[usize], bytes: usize) -> usize {
+        let most = each.iter().max().expect("a card");
+        (bytes / most).next_multiple_of(1024)
+    }
+
+    fn place(&mut self, prompt: &[i32]) -> u64 {
+        self.served.place((prompt, &[]), 6)
+    }
+
+    /// Of each card what the weights have given back, with sequences of so many
+    /// positions in all on it; to some MiB.
+    fn given(&self, positions: usize) -> Vec<i64> {
+        let free = self.others.free();
+        let cards = free.iter().zip(&self.left).zip(&self.each);
+        cards
+            .map(|((free, left), each)| (free + positions * each) as i64 - *left as i64)
+            .collect()
+    }
+}
+
+/// The model, its configuration and the cards to serve it from.
+fn there() -> Option<(PathBuf, ModelConfig, Vec<usize>)> {
+    let (path, file) = nemochonk_common::model_at()?;
+    let model = ModelConfig::from_gguf(&file).expect("the configuration reads");
+    let cards = nemochonk_common::cards(&file)?;
+    Some((path, model, cards))
+}
+
+/// One request has 2.5 GiB of caches more than its share, and two that come
+/// after it a whole share each. Then one resumes that long sequence, and has
+/// all of its caches for the few positions the scheduler counts, beside another
+/// that is longer than its share. The cards have that room as long as nothing
+/// is kept in it that can be made again. Over two cards in either split.
+#[test]
+fn a_request_longer_than_its_share_finds_room_beside_others() {
+    /// How much of the long prompt is asked for again: past its checkpoints at
+    /// 2,048 and 4,096, where it resumes at one of them, and not in place.
+    const SHARED: usize = 5_000;
+    let _cards = nemochonk_common::alone();
+    let Some((path, model, cards)) = there() else {
+        return;
+    };
+    let splits: &[SplitMode] = match cards.len() {
+        1 => &[SplitMode::None],
+        2 => &[SplitMode::Tensor, SplitMode::Layer],
+        _ => &[SplitMode::Layer],
+    };
+    for &split in splits {
+        let mut s = Tight::load(&path, &model, (&cards, split), 3, None);
+        let share = s.share;
+        let more = |bytes| share + Tight::positions(&s.each, bytes);
+        let (long, longer) = (more(5 * GIB / 2), more(3 * GIB / 4));
+        let first = prompt(1, long - 64);
+        let (long_one, a, b) = (
+            s.place(&first),
+            s.place(&prompt(2, 40)),
+            s.place(&prompt(3, 40)),
+        );
+        let (said, begun) = s.served.run(&[a, b]);
+        assert!(said.iter().all(|said| said.len() == 6), "{said:?}");
+        assert!(begun.values().all(|&reused| reused == 0), "{begun:?}");
+        let given = s.given(long + 2 * share);
+        println!("{split:?}: beside one of {long} positions {said:?}, {given:?} bytes given back");
+        assert!(given.iter().any(|&given| given > GIB as i64), "{given:?}");
+
+        // It ends early, and is kept with what it has read.
+        assert!(s.served.engine.cancel(RequestId(long_one)));
+        let (again, other, c) = (
+            s.place(&first[..SHARED]),
+            s.place(&prompt(5, longer - 64)),
+            s.place(&prompt(6, 40)),
+        );
+        let (said, begun) = s.served.run(&[again, c]);
+        assert!(said.iter().all(|said| said.len() == 6), "{said:?}");
+        assert!(
+            begun[&again] >= 2048 && (begun[&again] as usize) < SHARED,
+            "the long sequence was not resumed at a checkpoint: {begun:?}"
+        );
+        assert_eq!((begun[&other], begun[&c]), (0, 0));
+        let more = s.given(long + longer + share);
+        println!(
+            "{split:?}: resumed at {}, {more:?} given back",
+            begun[&again]
+        );
+        assert!(more.iter().zip(&given).any(|(more, given)| more > given));
+        assert!(s.served.engine.cancel(RequestId(other)));
+    }
+}
+
 #[test]
 fn company_resuming_and_drafts_change_no_token() {
+    let _cards = nemochonk_common::alone();
     let Some((path, file)) = nemochonk_common::model_at() else {
         return;
     };

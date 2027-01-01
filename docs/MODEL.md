@@ -2207,9 +2207,12 @@ of 520,000 tokens each are read in a little over four minutes, and write some
 300 tok/s in all then
 ([BENCHMARKS.md](BENCHMARKS.md#mxfp4_moe-over-two-cards)).
 
-What a server has left once it has loaded, but for what its slots will take and
-2 GiB, it keeps the dense weights in, in binary16 beside their blocks: prompts
-are read 3 to 4% faster for it, and answers are the same.
+What a server has left once it has loaded, but for what its slots are planned
+for and 2 GiB, it keeps the dense weights in, in binary16 beside their blocks:
+prompts are read 3 to 4% faster for it, and answers are the same. They make way
+for a request that takes more of the context than its slot's share, or that
+resumes such a one, and are not had back before the server starts again; the log
+says how much went.
 
 ## Images (`--mmproj`)
 

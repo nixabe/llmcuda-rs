@@ -543,6 +543,14 @@ pub(crate) fn log_resume(model: &str, id: RequestId, position: usize, prompt: us
 }
 
 impl<S: SequenceSave + Footprint, D: Footprint> Residents<S, D> {
+    /// Whether the device was planned for a new sequence made for `positions`
+    /// beside the `live` ones and those kept: each has a slot's share at most.
+    pub(crate) fn planned(&self, positions: usize, live: impl Iterator<Item = usize>) -> bool {
+        let share = self.retention.ceiling;
+        let kept = self.kept.iter().map(|resident| resident.state.max_seq());
+        live.chain(kept).chain([positions]).all(|own| own <= share)
+    }
+
     /// Free as many of the oldest residents as a new sequence made for
     /// `positions` needs to fit beside the `live` ones, given by the
     /// positions each is made for: in number and in bytes. Where all of them
@@ -561,10 +569,7 @@ impl<S: SequenceSave + Footprint, D: Footprint> Residents<S, D> {
         mut has: impl FnMut(usize) -> bool,
     ) -> Result<(), NoRoom> {
         let running = live.len();
-        let share = self.retention.ceiling;
-        let kept = self.kept.iter().map(|resident| resident.state.max_seq());
-        let planned = live.chain(kept).chain([positions]).all(|own| own <= share);
-        if planned || self.kept.is_empty() {
+        if self.planned(positions, live) || self.kept.is_empty() {
             self.make_room(running);
             return Ok(());
         }

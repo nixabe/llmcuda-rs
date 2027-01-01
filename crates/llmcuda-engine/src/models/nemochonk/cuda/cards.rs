@@ -34,7 +34,6 @@ use super::share::{Aid, Sharing};
 use super::verify::DRAFTED_TOGETHER;
 use super::vision::{NemoVision, Place};
 use super::{Res, err};
-use crate::device::room::has_free;
 
 /// One card's layers and the memory of passes over them.
 pub(super) struct NemoCard {
@@ -566,12 +565,6 @@ impl NemoCards {
             (own < card.model.layers.len()).then_some((i, own))
         });
         found.ok_or_else(|| err(format!("layer {l} is on no card")))
-    }
-
-    /// Whether every card would give out `bytes` more as it stands.
-    pub(super) fn have_free(&self, bytes: usize) -> bool {
-        let mut cards = self.cards.iter();
-        cards.all(|card| has_free::<Cuda>(&card.stream, bytes))
     }
 
     /// The most prompt steps to have with the cards at once: see

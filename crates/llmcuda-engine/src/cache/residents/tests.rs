@@ -484,6 +484,19 @@ fn a_share_takes_the_place_of_a_share_unasked() {
     );
 }
 
+/// The device is planned for a share each, and not for a sequence beside one
+/// that has more, whether that runs or has ended.
+#[test]
+fn a_sequence_is_planned_for_while_every_one_has_its_share() {
+    let planned = |kept: &[usize], positions, live: &[usize]| {
+        ended(4, kept).planned(positions, live.iter().copied())
+    };
+    assert!(planned(&[], 100, &[]) && planned(&[100], 100, &[40, 100]));
+    assert!(!planned(&[], 101, &[]));
+    assert!(!planned(&[], 100, &[101]));
+    assert!(!planned(&[100, 101], 100, &[]));
+}
+
 #[test]
 fn a_drafter_context_counts_on_both_sides() {
     let mut store: Residents<Counter, Arc<()>> = store(2, 0, Some(50));

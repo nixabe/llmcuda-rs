@@ -4268,13 +4268,28 @@ interleaved rounds: 3,001 → 3,542 tok/s.
 **A card with memory to spare keeps what comes of that.** The matrices of a pass
 are turned into binary16 again for every 2,048 rows of a prompt, 10.7 ms of
 some 290 on each of two cards, at 86% of what the bus gives. So once a server
-has all it loads, it sets aside what its slots will take and 2 GiB more, and
+has all it loads, it sets aside what its slots are planned for, each one's
+caches of a share of the context and its states, and 2 GiB more, and
 what is left goes to the matrices in binary16, one after another
 (`kept.rs`); decoding reads the blocks as before. `MXFP4_MOE` over two cards
 takes 3.4 GiB on each for all of them. A pass of 2,048 rows, 32,768 tokens in,
 two loads of each in mirrored order: 289.3 and 290.5 → **280.2 and 280.5 ms**,
-to the bit the same logits. A server whose pieces are under 512 rows keeps none,
-for they never reach the library.
+to the bit the same logits.
+
+That is not a reservation for all that can be asked for, no more than
+[`muse-glimmer`'s](#muse-glimmer-a-wide-prefill-is-the-librarys-once-the-weight-is-binary16):
+a request may be longer than its share, those beside it get a whole share each,
+and one that resumes a longer sequence has all of that one's caches. So the
+matrices make way. Before the cards are asked for more than was planned, a card
+that is short drops its matrices from the last, 1 GiB at a time, until it has
+what is asked and 1 GiB beside it; where kept conversations are weighed against
+a new one the matrices count as free. Every card comes to the end of its work
+before the first matrix goes, for two that divide the layers read theirs in
+passes that wait for each other. What was dropped is turned into binary16 for
+each product again, to the same bits. A request within its share is not checked:
+its room was set aside, and the check would wait for the passes under way. A
+server whose pieces are under 512 rows keeps none, for they never reach the
+library.
 
 A decode step has the opposite trouble. It was 1,078 launches, most of them
 a layer's projections: matrices that read the same row, each too small to

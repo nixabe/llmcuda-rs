@@ -64,7 +64,8 @@ unsafe impl DeviceRepr for RunsArg {}
 
 /// Where a narrow pass leaves what is carried as it is after each row but a
 /// sequence's last: the history and then the state of the `i`th such row of
-/// the pass at `at + i * apart` of `floats`.
+/// the pass at `at + i * apart` of `floats`. Both are multiples of four, for
+/// they are written four floats at a time.
 pub struct DeltaKept<'a> {
     pub floats: &'a mut CudaSlice<f32>,
     pub at: usize,
@@ -85,6 +86,9 @@ const CHUNK_ROWS: usize = 16;
 const CHUNK_WORDS: usize = 6932;
 /// The most a grid holds along its second axis, which has a pass's chunks.
 const GRID_CHUNKS: usize = 65_535;
+/// The floats that `turn.cuh` writes of a kept row at a time, a `float4`, whose
+/// address is a multiple of its size.
+const KEPT_LANE: usize = 4;
 
 /// A pass's rows and heads, once they are known to fit what counts them: the
 /// kernels count rows, a row's channels and a pass's heads in `i32`, and a
@@ -146,6 +150,10 @@ impl Extent {
     /// on and `apart` from each other, and that distance as the kernel has it.
     fn kept(self, at: usize, apart: usize, count: usize) -> Result<(usize, i64), InklingError> {
         let one = self.heads as usize * (3 * DELTA_RECORD + DELTA_VALUE * DELTA_KEY);
+        let begins = |at: usize| at.is_multiple_of(KEPT_LANE);
+        if !begins(at) || (count > 1 && !begins(apart)) {
+            return Err(InklingError::Shape("kept rows that no float4 begins at"));
+        }
         if count > 1 && apart < one {
             return Err(InklingError::Shape("kept rows that lie over each other"));
         }
@@ -558,10 +566,13 @@ mod tests {
     fn kept_rows_lie_apart_and_end_where_a_usize_does() {
         let pass = Extent::of(4, 24).unwrap();
         let one = 24 * (3 * 704 + 64 * 128);
-        assert_eq!(pass.kept(7, one, 3).unwrap(), (7 + 3 * one, one as i64));
-        assert_eq!(pass.kept(7, 2 * one, 2).unwrap().0, 7 + 3 * one);
-        // One row lies over nothing.
-        assert_eq!(pass.kept(7, 0, 1).unwrap(), (7 + one, 0));
+        for at in [0, 4, 8] {
+            assert_eq!(pass.kept(at, one, 3).unwrap(), (at + 3 * one, one as i64));
+            assert_eq!(pass.kept(at, one + 4, 2).unwrap().0, at + 2 * one + 4);
+            // One row lies over nothing, and nothing is so far from it.
+            assert_eq!(pass.kept(at, 0, 1).unwrap(), (at + one, 0));
+            assert_eq!(pass.kept(at, 7, 1).unwrap(), (at + one, 7));
+        }
         let refused = |at, apart, count| {
             let kept = pass.kept(at, apart, count);
             assert!(
@@ -569,13 +580,21 @@ mod tests {
                 "{at} {apart} {count}"
             );
         };
-        refused(0, one - 1, 2);
-        // The product, either sum, and a distance that an i64 has as negative.
-        refused(0, usize::MAX / 2, 4);
-        refused(usize::MAX - one, one, 2);
-        refused(usize::MAX - one + 1, 0, 1);
+        // Between two float4, from the start on or from the second row on.
+        for off in [1, 2, 3, 7] {
+            refused(off, one, 1);
+            refused(off, one, 3);
+            refused(0, one + off, 2);
+        }
+        refused(0, one - 4, 2);
+        // The product, either sum, and a distance that an i64 has as negative,
+        // all of them multiples of four.
+        let last = usize::MAX - 3;
+        refused(0, 1 << 62, 5);
+        refused(last - one, one, 2);
+        refused(last - one + 4, 0, 1);
         refused(0, i64::MAX as usize + 1, 2);
-        assert_eq!(pass.kept(usize::MAX - one, 0, 1).unwrap().0, usize::MAX);
+        assert_eq!(pass.kept(last - one, 0, 1).unwrap().0, last);
         assert_eq!(pass.kept(0, i64::MAX as usize, 1).unwrap().1, i64::MAX);
     }
 }

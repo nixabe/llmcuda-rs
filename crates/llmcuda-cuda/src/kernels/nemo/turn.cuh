@@ -107,7 +107,7 @@ extern "C" __global__ void __launch_bounds__(256) nemo_turn(
                 h[row] = x1;
                 h[2 * row] = x2;
             }
-            after += 3 * heads * ND_REC + ((long long)head * ND_V + first) * ND_K;
+            after += 3LL * heads * ND_REC + ((long long)head * ND_V + first) * ND_K;
 #pragma unroll
             for (int c = 0; c < ND_COLS; ++c)
                 ((float4*)after)[(c ^ team) * (ND_K / 4) + lane] = s[c];

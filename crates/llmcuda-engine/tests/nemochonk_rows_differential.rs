@@ -1132,13 +1132,20 @@ fn a_narrow_pass_that_does_not_fit_leaves_the_history() {
     assert_eq!(run(&[0, 3], heads, fits), (false, true));
     assert_eq!(run(&[2, 0, 1], heads, fits), (false, true));
     assert_eq!(run(&[0], heads, fits), (false, true));
-    assert_eq!(run(&[3], heads, (0, one - 1)), (false, true));
-    assert_eq!(run(&[3], heads, (one + 1, one)), (false, true));
-    assert_eq!(run(&[3], heads, (one, usize::MAX)), (false, true));
+    assert_eq!(run(&[3], heads, (0, one - 4)), (false, true));
+    assert_eq!(run(&[3], heads, (one + 4, one)), (false, true));
+    // The card writes four floats at a time, from a multiple of four on.
+    for off in [1, 2, 3] {
+        assert_eq!(run(&[2], heads, (off, one)), (false, true));
+        assert_eq!(run(&[3], heads, (0, one + off)), (false, true));
+    }
+    assert_eq!(run(&[3], heads, (one, usize::MAX - 3)), (false, true));
     assert_eq!(run(&[3], heads, (0, 1 << 63)), (false, true));
     assert_eq!(run(&[3], usize::MAX, fits), (false, true));
     assert_eq!(run(&[3], 0, fits), (true, true));
     assert_eq!(run(&[1, 2], heads, fits), (true, false));
+    assert_eq!(run(&[2], heads, (4, 1)), (true, false));
+    assert_eq!(run(&[3], heads, (8, one + 4)), (true, false));
 }
 
 /// What a pass over drafts leaves of a row that stands is what a pass that

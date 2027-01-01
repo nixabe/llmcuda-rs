@@ -177,7 +177,8 @@ __device__ __forceinline__ void kq_fp16_store_w_dyn(
 }
 
 // Fused gate + up + SwiGLU -> fp16 intermediate (`ih`), M = 32 or 64 slots,
-// BN = 64 output rows, 2x4 warps (each warp owns M/2 x 16).
+// BN = 64 output rows, 2x4 warps (each warp owns M/2 x 16, or M/2 x 8 in a
+// block no more than half full, as an expert's last can be).
 // `F_FIXED >= 0` specializes both gate and up to that format with zero runtime
 // branches; `F_FIXED == -1` dispatches dynamically per warp on `(fg, fu)`.
 //
@@ -279,7 +280,15 @@ __device__ __forceinline__ void kq_ffn_fp16_impl(
                 accu[mt][nt][i] = 0.0f;
             }
 
-    const int wm = (warp >> 2) * WM;
+    // Dispatch pads only the tail of a run, so a tile of sixteen slots is
+    // padding where its first is, and the second half of the block where its
+    // first is. Such a half's warps have no row of their own (`few`): they
+    // take half of the other four's output rows instead.
+    const bool few = rows[WM] < 0;
+    const int wm = few ? 0 : (warp >> 2) * WM;
+    bool live[MT];
+    #pragma unroll
+    for (int mt = 0; mt < MT; ++mt) live[mt] = rows[wm + mt * 16] >= 0;
     const int wn = (warp & 3) * WN;
     const int lj = lane >> 3, lr = lane & 7, sw = (lr >> 1) & 3;
     const unsigned a_lane = (unsigned)((wm + (lj & 1) * 8 + lr) * KQ_FP16_BK) * 2;
@@ -316,6 +325,7 @@ __device__ __forceinline__ void kq_ffn_fp16_impl(
             for (int mt = 0; mt < MT; ++mt) {
                 #pragma unroll
                 for (int nt = 0; nt < NT; ++nt) {
+                    if (!live[mt] || (few && nt != (warp >> 2))) continue;
                     kq_mma_f16(accg[mt][nt], a[mt][0], a[mt][1], bg[nt * 2]);
                     kq_mma_f16(accg[mt][nt], a[mt][2], a[mt][3], bg[nt * 2 + 1]);
                     kq_mma_f16(accu[mt][nt], a[mt][0], a[mt][1], bu[nt * 2]);
@@ -338,6 +348,7 @@ __device__ __forceinline__ void kq_ffn_fp16_impl(
             unsigned short* dst_row = ih + slot * intermediate;
             #pragma unroll
             for (int nt = 0; nt < NT; ++nt) {
+                if (few && nt != (warp >> 2)) continue;
                 const int n = r0 + wn + nt * 8 + t2;
                 if (n < intermediate) {
                     float g0 = accg[mt][nt][half * 2];
@@ -354,7 +365,8 @@ __device__ __forceinline__ void kq_ffn_fp16_impl(
 }
 
 // Down projection from fp16 intermediate (`ih`) -> weighted fp32 `partial`,
-// M = 32 or 64 slots, BN = 128 output rows, 2x4 warps (each warp owns M/2 x 32).
+// M = 32 or 64 slots, BN = 128 output rows, 2x4 warps (each warp owns M/2 x 32,
+// or M/2 x 16 in a block no more than half full).
 //
 // grid: (ceil(hidden / 128), expert_block_capacity), 256 threads.
 template <int F, int M>
@@ -441,7 +453,15 @@ __device__ __forceinline__ void kq_down_fp16_impl(
             #pragma unroll
             for (int i = 0; i < 4; ++i) acc[mt][nt][i] = 0.0f;
 
-    const int wm = (warp >> 2) * WM;
+    // Dispatch pads only the tail of a run, so a tile of sixteen slots is
+    // padding where its first is, and the second half of the block where its
+    // first is. Such a half's warps have no row of their own (`few`): they
+    // take half of the other four's output rows instead.
+    const bool few = rows[WM] < 0;
+    const int wm = few ? 0 : (warp >> 2) * WM;
+    bool live[MT];
+    #pragma unroll
+    for (int mt = 0; mt < MT; ++mt) live[mt] = rows[wm + mt * 16] >= 0;
     const int wn = (warp & 3) * WN;
     const int lj = lane >> 3, lr = lane & 7, sw = (lr >> 1) & 3;
     const unsigned a_lane = (unsigned)((wm + (lj & 1) * 8 + lr) * KQ_FP16_BK) * 2;
@@ -479,6 +499,7 @@ __device__ __forceinline__ void kq_down_fp16_impl(
             for (int mt = 0; mt < MT; ++mt)
                 #pragma unroll
                 for (int nt = 0; nt < NT; ++nt) {
+                    if (!live[mt] || (few && (nt >> 1) != (warp >> 2))) continue;
                     kq_mma_f16(acc[mt][nt], a[mt][0], a[mt][1], b[nt >> 1][(nt & 1) * 2]);
                     kq_mma_f16(acc[mt][nt], a[mt][2], a[mt][3], b[nt >> 1][(nt & 1) * 2 + 1]);
                 }
@@ -500,6 +521,7 @@ __device__ __forceinline__ void kq_down_fp16_impl(
             float* dst_row = partial + (long long)flat * hidden;
             #pragma unroll
             for (int nt = 0; nt < NT; ++nt) {
+                if (few && (nt >> 1) != (warp >> 2)) continue;
                 const int n = r0 + wn + nt * 8 + t2;
                 if (n < hidden) {
                     *(float2*)(dst_row + n) = make_float2(

@@ -20,7 +20,6 @@ use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::device::driver_available;
 use llmcuda_engine::models::qwen4exp::cuda::{EngramPlacement, Qwen4Model, Qwen4Pass};
-use llmcuda_gguf::GgufFile;
 
 /// Single steps after the prompt.
 const STEPS: usize = 4;
@@ -61,6 +60,9 @@ fn with_model(mtp: bool) {
     let Some(file) = qwen4_common::model() else {
         return;
     };
+    if mtp && !qwen4_common::has_mtp(&file) {
+        return;
+    }
     if !driver_available() {
         println!("SKIPPED: no CUDA driver present");
         return;
@@ -73,27 +75,12 @@ fn with_model(mtp: bool) {
         }
     };
     let (file, stream) = (Arc::new(file), Cuda::default_stream(&ctx));
-    let loaded = load(&ctx, &stream, &file, mtp);
-    let model = match loaded {
-        Ok(model) => model,
-        Err(error) if mtp => {
-            println!("SKIPPED: the MTP block does not load: {error}");
-            return;
-        }
-        Err(error) => panic!("the model loads: {error}"),
-    };
+    let placement = EngramPlacement::Mapped;
+    let model = Qwen4Model::load_serving(&ctx, &stream, &file, placement, None, 0, mtp)
+        .expect("the model loads, and its MTP block where it is asked for");
+    assert_eq!(model.has_mtp(), mtp);
     check(&ctx, &stream, &model, mtp);
     only_the_last_runs_logits_are_read(&ctx, &stream, &model, mtp);
-}
-
-fn load(
-    ctx: &Arc<CudaContext>,
-    stream: &Arc<CudaStream>,
-    file: &Arc<GgufFile>,
-    mtp: bool,
-) -> Result<Qwen4Model, String> {
-    Qwen4Model::load_serving(ctx, stream, file, EngramPlacement::Mapped, None, 0, mtp)
-        .map_err(|e| e.to_string())
 }
 
 /// A pass answers for the run that came last, and for no more than that one

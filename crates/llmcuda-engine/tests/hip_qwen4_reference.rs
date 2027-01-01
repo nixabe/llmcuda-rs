@@ -827,26 +827,17 @@ fn a_window_and_a_draft_chain_leave_a_sequence_as_steps_do() {
     let Some(file) = qwen4_common::model() else {
         return;
     };
+    if !qwen4_common::has_mtp(&file) {
+        return;
+    }
     let Ok(ctx) = Hip::open(0) else {
         println!("SKIPPED: no HIP device");
         return;
     };
     let (file, stream) = (Arc::new(file), Hip::default_stream(&ctx));
-    let model = match Qwen4Model::load_serving(
-        &ctx,
-        &stream,
-        &file,
-        EngramPlacement::Mapped,
-        None,
-        4,
-        true,
-    ) {
-        Ok(model) => model,
-        Err(error) => {
-            println!("SKIPPED: the MTP block does not load: {error}");
-            return;
-        }
-    };
+    let placement = EngramPlacement::Mapped;
+    let model = Qwen4Model::load_serving(&ctx, &stream, &file, placement, None, 4, true)
+        .expect("the model and its MTP block load");
     let vocab = model.config().vocab_size as usize;
     let wide = 32;
     let token = |i: u32, salt: u32| (i * 7919 + salt) % 150_000;

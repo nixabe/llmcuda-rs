@@ -37,6 +37,9 @@ fn a_window_and_a_draft_chain_leave_a_sequence_as_steps_do() {
     let Some(file) = qwen4_common::model() else {
         return;
     };
+    if !qwen4_common::has_mtp(&file) {
+        return;
+    }
     if !driver_available() {
         println!("SKIPPED: no CUDA driver present");
         return;
@@ -49,21 +52,9 @@ fn a_window_and_a_draft_chain_leave_a_sequence_as_steps_do() {
         }
     };
     let (file, stream) = (Arc::new(file), Cuda::default_stream(&ctx));
-    let model = match Qwen4Model::load_serving(
-        &ctx,
-        &stream,
-        &file,
-        EngramPlacement::Host,
-        None,
-        0,
-        true,
-    ) {
-        Ok(model) => model,
-        Err(error) => {
-            println!("SKIPPED: the MTP block does not load: {error}");
-            return;
-        }
-    };
+    let placement = EngramPlacement::Host;
+    let model = Qwen4Model::load_serving(&ctx, &stream, &file, placement, None, 0, true)
+        .expect("the model and its MTP block load");
     assert!(model.has_mtp());
     let vocab = model.config().vocab_size as usize;
     let wide = 32;

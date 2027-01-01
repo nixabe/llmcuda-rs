@@ -28,6 +28,17 @@ pub fn model() -> Option<GgufFile> {
     Some(GgufFile::open(&path).expect("the model parses"))
 }
 
+/// Whether `file` has an MTP block to load, as a server asks; `false` with a
+/// `SKIPPED` line. One that is there and does not load is a failure.
+pub fn has_mtp(file: &GgufFile) -> bool {
+    let config = llmcuda_model::ModelConfig::from_gguf(file).expect("a supported architecture");
+    let there = config.mtp_available(file);
+    if !there {
+        println!("SKIPPED: the file has no MTP block");
+    }
+    there
+}
+
 /// The model and the capture taken from it, or `None` with a `SKIPPED` line.
 pub fn model_and_golden() -> Option<(GgufFile, Golden)> {
     let file = model()?;

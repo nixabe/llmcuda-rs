@@ -313,6 +313,35 @@ fn matrices_kept_in_binary16_change_no_bit() {
     }
 }
 
+/// Matrices that were kept and dropped again, some and then all, leave the
+/// bits as they were: a product reads what there is of its matrix.
+#[test]
+fn matrices_dropped_again_change_no_bit() {
+    let Some(mut s) = setup() else { return };
+    let tokens: Vec<u32> = (0..2048u32).map(|i| 1000 + (i * 7919) % 90_000).collect();
+    let mut pass = MusePass::new(&s.stream, &s.model, 2048, 4096).unwrap();
+    let kept = s.model.keep_halves(&s.stream, 6 << 30).unwrap();
+    assert_eq!(kept, s.model.kept_bytes());
+    let mut want: Option<Vec<u32>> = None;
+    for bytes in [0, 1, 2 << 30, usize::MAX] {
+        let before = s.model.kept_bytes();
+        let given = s.model.drop_halves(&s.stream, bytes).unwrap();
+        assert!(given >= bytes.min(before), "{given} bytes of {bytes}");
+        assert_eq!(s.model.kept_bytes(), before - given);
+        let mut state = MuseState::new(&s.stream, &s.model, 4096).unwrap();
+        pass.prefill(&s.stream, &s.model, &mut state, &tokens, true, None)
+            .unwrap();
+        let got: Vec<u32> = logits(&s, &pass, 1).iter().map(|v| v.to_bits()).collect();
+        assert!(
+            want.get_or_insert_with(|| got.clone()) == &got,
+            "other logits with {} bytes dropped",
+            kept - s.model.kept_bytes()
+        );
+        println!("{} MiB left: the same bits", s.model.kept_bytes() >> 20);
+    }
+    assert_eq!(s.model.kept_bytes(), 0);
+}
+
 /// A row of logits comes to page-locked memory as it comes to ordinary, and a
 /// row the last pass did not leave is refused: past its own, those of a wider
 /// pass before it, any after a piece nobody samples from or a pass that was

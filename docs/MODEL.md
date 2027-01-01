@@ -1467,9 +1467,10 @@ llama-quantize --allow-requantize --pure --imatrix imatrix_unsloth.gguf_file \
 Prefill contracts the projections on the tensor cores in fp16 with fp32
 sums: a piece of 512 rows or more through cuBLASLt, each weight first
 turned into the binary16 `hgemm` would stage it as, in one 254 MiB scratch
-(`muse::library`), or kept so where the card has memory its slots can never
-ask for (`kept.rs`; all but 2 GiB of that, so a second program on the card
-has to be there first); a narrower one through `kernels::hgemm`, shared with
+(`muse::library`), or kept so where the card has memory its slots are not
+planned for (`kept.rs`; all but 2 GiB of that, so a second program on the card
+has to be there first), until a request needs more than was planned and they
+make way for it; a narrower one through `kernels::hgemm`, shared with
 the other dense models. Attention is fp16 with fp32 accumulation. A
 decode step contracts the projections on integer dot products against
 activations rounded to 22 bits a block of 32 (`muse/gemv.cuh`, the form

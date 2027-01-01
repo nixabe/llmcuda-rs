@@ -3469,10 +3469,10 @@ at 2,048. In the model (`bench_muse`, three interleaved pairs): prefill
 ([below](#nemochonk-wide-dense-products-are-the-librarys-narrow-ones-go-together)).
 The conversion is 2.5 ms a layer whatever the piece's width, and 46.9 GiB
 would hold every layer's. So once a
-server has all it loads, it sets aside what its slots can ever ask for — each
-one's caches at their longest, its drafter's context, its images' rows — and
-2 GiB more, and what is left goes to matrices in binary16, one after another
-(`kept.rs`). Decoding reads the blocks as before. An RTX 8000, IQ4_XS,
+server has all it loads, it sets aside what its slots are planned for — each
+one's caches of a share of the context, its drafter's context, its images'
+rows — and 2 GiB more, and what is left goes to matrices in binary16, one
+after another (`kept.rs`). Decoding reads the blocks as before. An RTX 8000, IQ4_XS,
 27.3 GiB kept (made in 0.12 s), four rounds in turns on one loaded model with
 the copies used or not, CUDA events, the same logits to the bit:
 
@@ -3487,6 +3487,19 @@ A step after them is level (27.22–27.84 ms, within 0.1% either way). What a
 server has to spare is its context's to say. With the DFlash2 drafter loaded,
 one slot of 32,768 keeps 27.7 GiB and three of 524,288 keep 8.1, by the
 server's own log.
+
+What is planned is not all that can be asked for. The scheduler lets a request
+have more of the context than its share, those beside it still get caches of a
+whole share each, and one that resumes a longer sequence has all of that one's
+while the scheduler counts its own few blocks: in the worst case every slot
+holds the whole context, and a reserve for that would leave most servers of
+several slots nothing to keep. So the matrices make way instead. Before the
+card is asked for a request's caches, its images' rows or a larger workspace,
+they are dropped from the last until that much is free with 1 GiB beside it,
+they count as free where kept conversations are weighed against a new one, and
+what is dropped is turned into binary16 for each product again. An encoder on
+demand gets the card as it was planned, nothing kept, and so does a server
+whose pieces are under 512 rows, which never reach the library.
 
 Served so, `-c 32768 -s 1` with the drafter, against the server from before
 this and before an unread piece stopped early: three alternating pairs of

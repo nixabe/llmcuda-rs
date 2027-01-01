@@ -4,6 +4,15 @@
 //! blocks is turned into that before each one. A card with memory left over
 //! keeps what comes of it: the same values, so the same bits. Narrow pieces
 //! and decode steps go on reading the blocks, which have fewer bytes.
+//!
+//! They are had in what nobody has asked for, and are the first to go when
+//! somebody does. A server leaves what its slots were planned for
+//! ([`MuseModel::keep_spare`]), and that is not all they may come to: a
+//! request may have more of the context than its share, those beside it get
+//! caches of a whole share each, and one that resumes a longer sequence has
+//! that one's. So before the card is asked for a request's memory the
+//! matrices make way for it ([`MuseModel::make_way`]), and it is refused
+//! nothing that it would have had without them.
 
 use std::sync::Arc;
 
@@ -18,10 +27,19 @@ use super::dflash2::MuseDflash2;
 use super::model::MuseModel;
 use super::pass::MusePass;
 use super::state::MuseState;
+use crate::device::room::has_free;
 use crate::serving::runtime::RuntimeConfig;
 
 /// Memory of a card that is left to whatever else may want some.
 const LEFT: usize = 2 << 30;
+
+/// How much of that is to be there still beside what a request asks for.
+/// Less than all of it, so that the requests a server is planned for, which
+/// take a little more than is counted, find nothing in their way.
+const BESIDE: usize = LEFT / 2;
+
+/// Matrices make way by so much at a time, and the card is asked again.
+const AT_A_TIME: usize = 1 << 30;
 
 impl MuseModel {
     /// [`Self::keep_halves`] in what a card has free once a server has loaded,
@@ -82,6 +100,83 @@ impl MuseModel {
             }
         }
         Ok(taken)
+    }
+
+    /// Bytes of the matrices that are kept in binary16.
+    pub fn kept_bytes(&self) -> usize {
+        let layers = self.layers.iter();
+        let matrices = layers.flat_map(|l| [&l.gate_up, &l.down, &l.qkvg, &l.o]);
+        let kept = matrices.filter_map(|w| w.kept.as_ref());
+        kept.map(|kept| size_of::<u16>() * kept.len()).sum()
+    }
+
+    /// Give matrices that are kept back to the card, the last first, until
+    /// `bytes` of them have gone or none is left: what that comes to. Their
+    /// products turn the blocks into binary16 each time again, to the same
+    /// bits.
+    pub fn drop_halves(&mut self, stream: &Arc<CudaStream>, bytes: usize) -> Res<usize> {
+        // None is dropped that a pass under way still reads.
+        Cuda::synchronize(stream).map_err(err)?;
+        let mut given = 0;
+        for layer in self.layers.iter_mut().rev() {
+            for w in [
+                &mut layer.o,
+                &mut layer.qkvg,
+                &mut layer.down,
+                &mut layer.gate_up,
+            ] {
+                if given >= bytes {
+                    return Ok(given);
+                }
+                given += size_of::<u16>() * w.kept.take().map_or(0, |kept| kept.len());
+            }
+        }
+        Ok(given)
+    }
+
+    /// Have the matrices that are kept make way for a sequence of up to
+    /// `max_seq` positions with its context of the `drafter`, and for
+    /// `growth` bytes of the pass's.
+    pub(crate) fn make_way(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        max_seq: usize,
+        growth: usize,
+        drafter: Option<&MuseDflash2>,
+    ) -> Res<()> {
+        self.make_way_of(stream, self.sequence_bytes(max_seq, drafter) + growth)
+    }
+
+    /// As [`Self::make_way`], for `rows` rows of images.
+    pub(crate) fn make_way_for_rows(&mut self, stream: &Arc<CudaStream>, rows: usize) -> Res<()> {
+        match rows {
+            0 => Ok(()),
+            rows => self.make_way_of(stream, self.row_bytes(rows)),
+        }
+    }
+
+    /// Drop matrices until the card has `bytes`, and [`BESIDE`], or there is
+    /// none left to drop.
+    fn make_way_of(&mut self, stream: &Arc<CudaStream>, bytes: usize) -> Res<()> {
+        let wanted = bytes.saturating_add(BESIDE);
+        let counted = || -> Res<bool> {
+            let memory = Cuda::memory_info(Cuda::stream_device(stream)).map_err(err)?;
+            Ok(memory.free as usize >= wanted)
+        };
+        let mut given = 0;
+        // The driver counts what the allocator holds on to as used, so its
+        // word is taken for enough and not for too little.
+        while self.kept_bytes() > 0 && !counted()? && !has_free::<Cuda>(stream, wanted) {
+            given += self.drop_halves(stream, AT_A_TIME)?;
+        }
+        if given > 0 {
+            tracing::info!(
+                "muse-glimmer: {} MiB of matrices kept in binary16 made way for a request, {} are left",
+                given >> 20,
+                self.kept_bytes() >> 20,
+            );
+        }
+        Ok(())
     }
 
     /// What a sequence of up to `max_seq` positions takes of the card, with

@@ -70,15 +70,25 @@ fn served() -> Option<(PathBuf, ModelConfig)> {
     Some((path, model))
 }
 
-/// One card serving the model with three slots, a step's prefill grant
-/// capped at the retention interval as the server caps it.
+/// One card serving the model with three slots.
 fn engine_with(path: &std::path::Path, model: &ModelConfig, serving: ServingConfig) -> Engine {
+    engine_over(path, model, serving, 16_384)
+}
+
+/// The same over a context of so many positions, a step's prefill grant
+/// capped at the retention interval as the server caps it.
+fn engine_over(
+    path: &std::path::Path,
+    model: &ModelConfig,
+    serving: ServingConfig,
+    context: u32,
+) -> Engine {
     let cache = CacheConfig::with_defaults(model.clone()).expect("cache configuration");
     let block = cache.attention_block_size();
     let sched = SchedulerConfig::with_defaults(4096, block, 3)
         .expect("scheduler configuration")
         .with_prefill_slice(cache.gdn_retention_interval());
-    let engine = Engine::new(&[DeviceId::cuda(0)], cache, sched, 16_384 / block, 3);
+    let engine = Engine::new(&[DeviceId::cuda(0)], cache, sched, context / block, 3);
     let started = std::time::Instant::now();
     engine
         .bind_devices(path, model.clone(), serving)
@@ -528,4 +538,74 @@ fn an_encoder_on_demand_finds_its_room() {
     assert_ne!(a, b, "another picture changed nothing");
     // The weights, and the caches of three sequences of 5,461 positions.
     assert!(free > weights + (4 << 30), "{:.2} GiB free", gib(free));
+}
+
+/// The scheduler lets one request have more of the context than its share,
+/// and each beside it is still given caches of a whole share: three of a
+/// context of 1,572,864 ask for 1,948,576 positions here, 4.7 GiB more than
+/// three shares. The matrices kept in binary16 are what makes way for that.
+///
+/// First with nothing kept, then over the long sequence once it has ended:
+/// a request that resumes it has all of its caches and holds few of the
+/// scheduler's blocks, so that another as long may run beside it.
+#[test]
+fn a_request_longer_than_its_share_finds_room_beside_others() {
+    const CONTEXT: u32 = 1_572_864;
+    const LONG: usize = 900_000;
+    let _resident = RESIDENT_MODEL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((path, model)) = served() else {
+        return;
+    };
+    let (_, total) = memory();
+    if total < 47 << 30 {
+        println!(
+            "SKIPPED: a card of {:.1} GiB, and this fills 48",
+            gib(total)
+        );
+        return;
+    }
+    let mut engine = engine_over(
+        &path,
+        &model,
+        ServingConfig {
+            snapshot_slots: SnapshotArenaSize::dense(6),
+            ..ServingConfig::new(2048)
+        },
+        CONTEXT,
+    );
+    let (free, _) = memory();
+    println!("{:.2} GiB free once bound", gib(free));
+    // Three shares' caches are 20.3 GiB, and 2 GiB is left beside them: with
+    // nothing kept there would be 7 more.
+    assert!(free < 26 << 30, "no matrix was kept");
+
+    let long: Vec<i32> = (0..LONG).map(|i| token(1, i)).collect();
+    let small = |seed: usize| -> Vec<i32> { (0..40).map(|i| token(seed, i)).collect() };
+    place(&mut engine, 1, &long, OUTPUT);
+    place(&mut engine, 2, &small(2), OUTPUT);
+    place(&mut engine, 3, &small(3), OUTPUT);
+    let beside = run(&engine, &[2, 3]);
+    println!(
+        "beside one of {LONG}: {beside:?}, {:.2} GiB free",
+        gib(memory().0)
+    );
+    assert!(
+        beside
+            .values()
+            .all(|tokens| tokens.len() == OUTPUT as usize)
+    );
+
+    // The long one ends early, and is kept with what it has read.
+    assert!(engine.cancel(RequestId(1)));
+    let again: Vec<i32> = long[..1500].to_vec();
+    let other: Vec<i32> = (0..LONG).map(|i| token(5, i)).collect();
+    place(&mut engine, 4, &again, OUTPUT);
+    place(&mut engine, 5, &other, OUTPUT);
+    let beside = run(&engine, &[4]);
+    println!(
+        "resumed beside another: {beside:?}, {:.2} GiB free",
+        gib(memory().0)
+    );
+    assert_eq!(beside[&4].len(), OUTPUT as usize);
+    assert!(engine.cancel(RequestId(5)));
 }

@@ -205,6 +205,27 @@ impl MuseModel {
         Ok(0)
     }
 
+    /// Bytes of what is kept: none.
+    pub fn kept_bytes(&self) -> usize {
+        0
+    }
+
+    /// Nothing is kept that would have to make way for a sequence.
+    pub(crate) fn make_way(
+        &mut self,
+        _stream: &Arc<HipStream>,
+        _max_seq: usize,
+        _growth: usize,
+        _drafter: Option<&MuseDflash2>,
+    ) -> Res<()> {
+        Ok(())
+    }
+
+    /// Nor for the rows of images, which are in host memory here.
+    pub(crate) fn make_way_for_rows(&mut self, _stream: &Arc<HipStream>, _rows: usize) -> Res<()> {
+        Ok(())
+    }
+
     /// The CUDA forward's bench and tests ask for it by room. Nothing is kept
     /// here, whatever there is.
     pub fn keep_halves(&mut self, _stream: &Arc<HipStream>, _room: usize) -> Res<usize> {

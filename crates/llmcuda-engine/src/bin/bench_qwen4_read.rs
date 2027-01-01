@@ -5,7 +5,8 @@
 //!
 //! `bench_qwen4_read <prompt.ids>`, the model's first shard from
 //! `LLMCUDA_QWEN4_MODEL`. The prompt is a file of token ids between spaces;
-//! every sequence starts at its own place in it.
+//! every sequence starts at its own place in it, is run to the same depth by the
+//! pieces the server would cut it into, and goes on with its own next token.
 //!
 //! * `LLMCUDA_BENCH_SEQS` (default `1,3`): sequences stepped together, by
 //!   commas.
@@ -26,15 +27,16 @@ use std::time::Instant;
 
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
-use llmcuda_engine::models::qwen4exp::cuda::{
-    EngramPlacement, MIN_PARTIAL_ROWS, Qwen4Model, Qwen4Pass, Qwen4State,
-};
+use llmcuda_engine::models::qwen4exp::cuda::{EngramPlacement, Qwen4Model, Qwen4Pass, Qwen4State};
 use llmcuda_engine::sampling::{HostRow, SamplingParams, TokenPicker};
 use llmcuda_gguf::GgufFile;
 use tracing::{error, info};
 
+#[path = "common/qwen4_prompt.rs"]
+mod qwen4_prompt;
 #[path = "common/tool_call.rs"]
 mod tool_call;
+use qwen4_prompt::PromptPasses;
 use tool_call::Call;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -65,50 +67,54 @@ fn run(args: &[String]) -> Result<()> {
     let ids = std::fs::read_to_string(args.first().ok_or("no prompt")?)?;
     let ids = ids.split_whitespace().map(str::parse);
     let source: Vec<u32> = ids.collect::<std::result::Result<_, _>>()?;
+    if source.is_empty() {
+        return Err("the prompt holds no token ids".into());
+    }
     let counts = std::env::var("LLMCUDA_BENCH_SEQS").unwrap_or("1,3".into());
     let counts = counts.split(',').map(str::parse);
     let counts: Vec<usize> = counts.collect::<std::result::Result<_, _>>()?;
-    let depth = number("LLMCUDA_BENCH_DEPTH", 2048)?.max(MIN_PARTIAL_ROWS);
+    let depth = number("LLMCUDA_BENCH_DEPTH", 2048)?;
     let steps = number("LLMCUDA_BENCH_TOKENS", 300)?;
+    if depth == 0 || steps == 0 || counts.contains(&0) {
+        return Err("a depth, a count of steps or one of sequences is zero".into());
+    }
 
     let file = Arc::new(GgufFile::open(std::env::var("LLMCUDA_QWEN4_MODEL")?)?);
     let call = Call::new(&file)?;
     let ctx = Cuda::open(0)?;
     let stream = Cuda::default_stream(&ctx);
     let model = Qwen4Model::load(&ctx, &stream, &file, EngramPlacement::Mapped)?;
-    let max_seq = depth + counts.len() * steps + 1;
-    let mut wide = Qwen4Pass::new(&ctx, &stream, &model, depth.min(2048))?;
-    wide.reserve(&stream, &model, max_seq)?;
+    let max_seq = depth + steps + 1;
+    let mut prompt = PromptPasses::new(&ctx, &stream, &model, depth.min(2048), max_seq)?;
     for count in counts {
         let mut pass = Qwen4Pass::new(&ctx, &stream, &model, count)?;
         pass.enable_batch(&ctx, &stream, &model)?;
         pass.reserve(&stream, &model, max_seq)?;
-        let mut states = Vec::new();
+        // Each from nothing, whatever the count before it ran.
+        let (mut states, mut next) = (Vec::new(), Vec::new());
         for s in 0..count {
-            let from = s * 7919;
-            let prompt: Vec<u32> = (0..depth)
-                .map(|i| source[(from + i) % source.len()])
-                .collect();
-            let mut state = wide.new_state(&stream, &model, max_seq)?;
-            for piece in prompt.chunks(wide.tokens()) {
-                wide.run(&stream, &model, &mut state, piece)?;
-            }
+            let tokens = |at: usize, n: usize| -> Vec<u32> {
+                let from = s * 7919 + at;
+                (from..from + n).map(|i| source[i % source.len()]).collect()
+            };
+            let mut state = prompt.widest().new_state(&stream, &model, max_seq)?;
+            prompt.reach(&stream, &model, &mut state, depth, false, tokens)?;
+            next.push(prompt.greedy(&stream)? as u32);
             states.push(state);
         }
-        let first = wide.greedy(&stream)? as u32;
-        bench(&stream, &model, &mut pass, &mut states, first, &call, steps)?;
+        bench(&stream, &model, &mut pass, &mut states, next, &call, steps)?;
     }
     Ok(())
 }
 
-/// Milliseconds of a step of `states` together until its tokens are there,
-/// picked each of the [`WAYS`].
+/// Milliseconds of a step of `states` together, each fed its own of `next`
+/// first, until its tokens are there, picked each of the [`WAYS`].
 fn bench(
     stream: &Stream,
     model: &Qwen4Model,
     pass: &mut Qwen4Pass,
     states: &mut [Qwen4State],
-    first: u32,
+    mut next: Vec<u32>,
     call: &Call,
     steps: usize,
 ) -> Result<()> {
@@ -125,7 +131,6 @@ fn bench(
     let mut ordinary = vec![0.0f32; vocab];
     let mut scratch = Vec::with_capacity(vocab);
     let mut times = [const { Vec::new() }; WAYS.len()];
-    let mut next = vec![first; count];
     let mut chosen = vec![0i32; count];
     for i in 0..steps {
         // There and back, so that no way always follows the same one.

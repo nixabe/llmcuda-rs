@@ -406,6 +406,24 @@ fn a_pass_whose_rows_are_divided_is_the_same_pass() {
     }
 }
 
+/// Nothing is kept for passes that are too narrow for the library, which alone
+/// reads it.
+#[test]
+fn matrices_are_kept_for_passes_that_read_them() {
+    let _cards = nemochonk_common::alone();
+    let Some((file, streams)) = there() else {
+        return;
+    };
+    let one = core::slice::from_ref(&(0..LAYERS));
+    for (width, reads) in [(WIDTH / 2, false), (WIDTH - 1, false), (WIDTH, true)] {
+        let cards = NemoCards::load(&streams[..1], &file, one, width, CAPACITY, false);
+        let cards = cards.expect("the layers load");
+        let kept = cards.keep_halves(&[usize::MAX]).unwrap();
+        println!("{kept:?} bytes kept for passes of {width} rows");
+        assert_eq!(kept[0] > 0, reads, "{width} rows");
+    }
+}
+
 /// What the rows after a piece of a prompt read of it is all there when the
 /// piece ends with the last layer's caches: where that layer attends and where
 /// it is recurrent, on one card and behind another.

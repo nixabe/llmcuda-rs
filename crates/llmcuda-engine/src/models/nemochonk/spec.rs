@@ -10,6 +10,7 @@ use super::cuda::vision::{NemoVision, Share};
 use super::cuda::{Joints, NemoMtp, NemoPass, UNREAD_ROWS};
 use super::input::PixtralImages;
 use super::layers::{self, Lay};
+use crate::device::cuda::library::MIN_ROWS;
 use crate::models::images::ImageInput;
 use crate::models::spec::{gib, open};
 use crate::models::{FileSampling, ModelSpec, ServingOptions, SnapshotLayout, VramPlan};
@@ -165,11 +166,13 @@ impl ModelSpec for NemoChonk {
                     false => format!("drafter          {:.2} GiB to take drafts back", gib(kept)),
                 });
             }
-            plan.notes.push(
-                "left over        for the dense weights in binary16 too, which prompts read faster, \
-                 all but 2 GiB"
-                    .to_owned(),
-            );
+            if options.prefill_chunk >= MIN_ROWS {
+                plan.notes.push(
+                    "left over        for the dense weights in binary16 too, which prompts read \
+                     faster, all but 2 GiB"
+                        .to_owned(),
+                );
+            }
             let keys = positions * attend * 2 * u64::from(nemo.indexer_head_dim);
             plan.notes.push(format!(
                 "pass scratch     {:.2} GiB, indexer keys {:.2} GiB",

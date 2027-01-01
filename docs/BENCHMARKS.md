@@ -4273,7 +4273,8 @@ what is left goes to the matrices in binary16, one after another
 (`kept.rs`); decoding reads the blocks as before. `MXFP4_MOE` over two cards
 takes 3.4 GiB on each for all of them. A pass of 2,048 rows, 32,768 tokens in,
 two loads of each in mirrored order: 289.3 and 290.5 → **280.2 and 280.5 ms**,
-to the bit the same logits.
+to the bit the same logits. A server whose pieces are under 512 rows keeps none,
+for they never reach the library.
 
 A decode step has the opposite trouble. It was 1,078 launches, most of them
 a layer's projections: matrices that read the same row, each too small to

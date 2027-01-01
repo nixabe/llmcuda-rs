@@ -357,8 +357,9 @@ impl Qwen4SelectKernels {
     /// `out[r] = argmax(logits[r])` for the first `rows` rows of
     /// `[rows][vocab]`, ties to the lower id, in two launches however many
     /// rows: what [`LmHeadKernels::argmax`](super::super::lm_head::LmHeadKernels::argmax)
-    /// gives a row at a time in two launches each. `values` and `indices`
-    /// are scratch of [`ARGMAX_BLOCKS`] a row.
+    /// gives a row at a time in two launches each. A NaN is never chosen
+    /// over a number, as on the host; a row of nothing above `-inf` gives 0.
+    /// `values` and `indices` are scratch of [`ARGMAX_BLOCKS`] a row.
     #[allow(clippy::too_many_arguments)]
     pub fn argmax_rows(
         &self,

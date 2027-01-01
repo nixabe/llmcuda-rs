@@ -2200,24 +2200,27 @@ fn the_gated_norm_in_binary16_is_the_fp32_one_rounded() {
     }
 }
 
-/// The greedy choice of every row in two launches is the scalar reference's:
-/// the lowest index among equals, a NaN never, and the first index of a row
-/// that has nothing else — at the vocabulary's size, where a block takes
-/// several strides, and at one of a few blocks.
+/// The greedy choice of every row in two launches is the one the host makes
+/// of the row ([`TokenPicker`]): the lowest index among equals, a NaN never,
+/// wherever in the row it is, and the first index of a row that has nothing
+/// above `-inf` — at the vocabulary's size, where a block takes several
+/// strides, and at one of a few blocks.
 #[test]
-fn every_rows_greedy_choice_is_the_references() {
+fn every_rows_greedy_choice_is_the_hosts() {
     use llmcuda_cuda::kernels::lm_head::ARGMAX_BLOCKS;
     use llmcuda_cuda::kernels::qwen4_step::Qwen4SelectKernels;
+    use llmcuda_engine::sampling::{SamplingParams, TokenPicker};
 
     let Some(ctx) = setup() else { return };
     let stream = Cuda::default_stream(&ctx);
     let kernels = Qwen4SelectKernels::new(&ctx).expect("kernels compile");
-    const ROWS: usize = 9;
-    for vocab in [248_320usize, 1000, 1] {
+    let mut host = TokenPicker::new(SamplingParams::GREEDY, None);
+    const ROWS: usize = 12;
+    for vocab in [248_320usize, 1000, 2, 1] {
         let mut rng = Xorshift64Star::new(0xA26);
         let mut logits = rng.vec_f32(ROWS * vocab, -8.0, 8.0);
         let row = |r: usize| r * vocab..(r + 1) * vocab;
-        if vocab > 1 {
+        if vocab > 2 {
             // Equal maxima: in neighbours, blocks apart, and the last entry.
             for (r, at) in [(1, [5, 6]), (2, [300, vocab - 1]), (3, [vocab - 1, 999])] {
                 at.iter().for_each(|&i| logits[r * vocab + i] = 9.0);
@@ -2226,15 +2229,26 @@ fn every_rows_greedy_choice_is_the_references() {
                 .iter_mut()
                 .step_by(2)
                 .for_each(|x| *x = f32::NAN);
-            logits[5 * vocab] = f32::NAN;
+            // A whole block's seeds, and its slot's.
+            logits[5 * vocab..][..256].fill(f32::NAN);
         }
+        // `[NaN, 5]` at a vocabulary of two.
+        logits[9 * vocab] = f32::NAN;
+        logits[10 * vocab] = f32::NAN;
+        logits[row(10)][1..].fill(f32::NEG_INFINITY);
+        logits[(11 * vocab + 1).min(12 * vocab - 1)] = f32::INFINITY;
         logits[row(6)].fill(f32::NAN);
         logits[row(7)].fill(f32::NEG_INFINITY);
         logits[row(8)].fill(0.0);
         let want: Vec<i32> = logits
             .chunks(vocab)
-            .map(|row| llmcuda_kernels::gemv::argmax(row) as i32)
+            .map(|row| host.pick(&mut row.to_vec(), &mut Vec::new()))
             .collect();
+        // All NaN, all `-inf`, and a NaN before nothing else.
+        assert_eq!([want[6], want[7], want[10]], [0; 3]);
+        if vocab > 1 {
+            assert!(want[9] > 0, "a NaN at the front is not the choice");
+        }
 
         let d_logits = Cuda::upload(&stream, &logits).expect("upload");
         let scratch = ROWS * ARGMAX_BLOCKS;

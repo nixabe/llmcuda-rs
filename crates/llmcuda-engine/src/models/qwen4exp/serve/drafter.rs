@@ -3,11 +3,11 @@
 
 use std::sync::Arc;
 
-use llmcuda_backend::Backend;
-
 use super::super::device::{Device, Stream};
-use super::super::{Dflash2, Dflash2Context, Qwen4Model, Qwen4Pass, Qwen4State};
+use super::super::{Dflash2, Dflash2Context, Qwen4Model, Qwen4Pass, Qwen4State, err};
+use super::sequence::read_row;
 use crate::drafting::{Drafter, Kept, Wanted};
+use crate::sampling::HostRow;
 use crate::sampling::picker::argmax;
 use crate::serving::runtime::RuntimeError;
 
@@ -67,7 +67,7 @@ pub(super) struct MtpBlock<'a> {
     /// The trunk's passes, the narrowest one row.
     pub(super) passes: &'a mut [(usize, Qwen4Pass)],
     /// A row of logits on the host, for a link asked how sure it is.
-    pub(super) host_logits: &'a mut [f32],
+    pub(super) host_logits: &'a mut HostRow<Device>,
 }
 
 impl Drafter for MtpBlock<'_> {
@@ -97,13 +97,16 @@ impl Drafter for MtpBlock<'_> {
                 let draft = if Qwen4Pass::CHOOSES_GREEDY && p_min <= 0.0 {
                     step.greedy(stream)?
                 } else {
-                    Device::copy_to_host(stream, step.logits(), 0, self.host_logits)?;
-                    let draft = argmax(self.host_logits);
+                    let logits = step
+                        .logits()
+                        .ok_or_else(|| err("the link left no logits"))?;
+                    let logits = read_row(self.host_logits, stream, logits, 0)?;
+                    let draft = argmax(logits);
                     // A link the block is unsure of ends the chain: what
                     // follows it would be drafted from a guess.
                     if p_min > 0.0 {
-                        let top = self.host_logits[draft as usize];
-                        let mass: f32 = self.host_logits.iter().map(|&l| (l - top).exp()).sum();
+                        let top = logits[draft as usize];
+                        let mass: f32 = logits.iter().map(|&l| (l - top).exp()).sum();
                         if mass.recip() < p_min {
                             break;
                         }

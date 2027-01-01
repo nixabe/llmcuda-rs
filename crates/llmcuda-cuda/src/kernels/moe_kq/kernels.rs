@@ -103,6 +103,8 @@ pub(crate) struct MoeKqKernels {
     /// and `down16` over `[Q4_K, Q5_K, IQ4_XS]`. Q6_K's down projection has
     /// none.
     pub(super) quant16: CudaFunction,
+    /// The quantizer of the dispatch slots' rows.
+    pub(super) quant16_slots: CudaFunction,
     /// The quantizer that also lays the dispatch table flat.
     pub(super) quant16_flat: CudaFunction,
     pub(super) ffn16: Vec<CudaFunction>,
@@ -189,6 +191,7 @@ impl MoeKqKernels {
                 .map(|f| Cuda::kernel(&module, &format!("kq_down_gemv_{}", f.name())))
                 .collect::<Result<_, _>>()?,
             quant16: Cuda::kernel(&module, "kq_quant16")?,
+            quant16_slots: Cuda::kernel(&module, "kq_quant16_slots")?,
             ffn16,
             down16: GEMV_FORMATS
                 .iter()

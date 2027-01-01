@@ -11,7 +11,7 @@ use super::super::device::Device;
 use super::super::share::Shared;
 use super::super::{GROUP_MIN_ROWS, Qwen4Pass, Qwen4State, SERVING_GROUP_PASSES, next_piece};
 use super::load::{PIECE_ROWS, Qwen4ExpRuntime};
-use super::sequence::{Retained, Sequence};
+use super::sequence::{Retained, Sequence, read_row};
 use crate::cache::residents::{NoRoom, log_resume};
 use crate::cache::snapshots::{SequenceSnapshot, SnapshotSlots};
 use crate::cache::trail::Trail;
@@ -375,22 +375,20 @@ impl ModelRuntime for Qwen4ExpRuntime {
                     .map_err(RuntimeError::from);
             }
             if outcome.is_ok() {
-                let logits = pass.batch_logits().expect("a batch pass has a head");
-                let vocab = self.host_logits.len();
+                let logits = pass
+                    .batch_logits()
+                    .expect("the step just run left its rows");
                 for (row, ((id, seq), &(_, token))) in taken.iter_mut().zip(group).enumerate() {
                     let chosen = if seq.greedy() {
                         greedy[row]
                     } else {
-                        if let Err(e) = Device::copy_to_host(
-                            &self.stream,
-                            logits,
-                            row * vocab,
-                            &mut self.host_logits,
-                        ) {
-                            outcome = Err(e.into());
-                            break;
+                        match read_row(&mut self.host_logits, &self.stream, logits, row) {
+                            Ok(logits) => seq.picker.pick(logits, &mut self.scratch),
+                            Err(e) => {
+                                outcome = Err(e);
+                                break;
+                            }
                         }
-                        seq.picker.pick(&mut self.host_logits, &mut self.scratch)
                     };
                     seq.tokens.push(token);
                     seq.output

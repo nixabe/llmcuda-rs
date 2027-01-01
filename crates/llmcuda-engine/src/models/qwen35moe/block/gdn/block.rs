@@ -9,6 +9,7 @@ use llmcuda_cuda::kernels::gdn::{GdnKernels, GdnScratch};
 use llmcuda_cuda::kernels::gdn_chunked::{GdnChunkedKernels, GdnChunkedScratch};
 use llmcuda_cuda::kernels::layer_ops::LayerOpsKernels;
 use llmcuda_cuda::kernels::mma::MmaKernels;
+use llmcuda_cuda::kernels::qwen4_wide::Qwen4WideKernels;
 
 use super::error::GdnBlockError;
 use super::scratch::Scratch;
@@ -113,10 +114,19 @@ pub struct GdnBlock {
     pub(super) geometry: GdnGeometry,
     /// The sigmoid output gate's kernel, when the geometry asks for it.
     pub(super) sigmoid_tail: Option<llmcuda_cuda::kernels::qwen4::Qwen4Kernels>,
+    /// Its tail as the output projection's fp16 operand, in one launch, where
+    /// the fp16 path serves that projection ([`Self::enable_half_gemm`]).
+    pub(super) sigmoid_half: Option<Qwen4WideKernels>,
+    /// Whether a forward writes `out`. See [`Self::set_residual_sum`].
+    pub(super) residual_sum: bool,
+    /// Whether the next forward finds its input staged. See
+    /// [`Self::set_input_staged`].
+    pub(super) input_staged: bool,
 }
 
 impl GdnBlock {
-    /// Normalize the input, returning whether its gate consumer also ran.
+    /// Normalize the input into `s.normed`, for a layer that has a norm,
+    /// returning whether its gate consumer also ran.
     pub(super) fn normalize_input(
         &self,
         stream: &Arc<CudaStream>,
@@ -127,8 +137,8 @@ impl GdnBlock {
     ) -> Result<bool, GdnBlockError> {
         let g = self.geometry;
         let Some(input_norm) = &w.input_norm else {
-            // `qwen4exp`: the stream mixer already normalized this input.
-            Cuda::copy(stream, hidden, 0, &mut s.normed, 0, tokens * g.hidden)?;
+            // `qwen4exp`: the stream mixer already normalized this input,
+            // and what follows reads it where it is (`GdnLayerWeights::normed`).
             return Ok(false);
         };
         let fused = g.hidden == 2048
@@ -339,6 +349,9 @@ impl GdnBlock {
             } else {
                 None
             },
+            sigmoid_half: None,
+            residual_sum: true,
+            input_staged: false,
             mma: MmaKernels::new(ctx).map_err(GdnBlockError::Mma)?,
             xq: None,
             half: None,
@@ -359,6 +372,20 @@ impl GdnBlock {
     /// that width.
     pub fn set_fused_tail(&mut self, fused: bool) {
         self.fused_tail = fused;
+    }
+
+    /// Choose whether a forward leaves its input plus its output in `out`
+    /// (the default). Off, `out` is not written, for a caller whose residual
+    /// is another sum of [`Self::projected`].
+    pub fn set_residual_sum(&mut self, sum: bool) {
+        self.residual_sum = sum;
+    }
+
+    /// Say whether the fp16 staging buffer ([`Self::half_stage_buf_mut`])
+    /// already holds the next forward's input, rounded, so that it is not
+    /// staged again. For a layer without an input norm.
+    pub fn set_input_staged(&mut self, staged: bool) {
+        self.input_staged = staged;
     }
 
     /// Choose between the folded scan kernel (the default) and the unfolded

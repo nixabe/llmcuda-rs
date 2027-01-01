@@ -8,7 +8,9 @@ use cudarc::driver::{
     DevicePtrMut, DriverError, result, sys,
 };
 use cudarc::nvrtc::Ptx;
-use llmcuda_backend::{Backend, DeviceAddress, DeviceDescription, Element, EventKind, MemoryInfo};
+use llmcuda_backend::{
+    Backend, DeviceAddress, DeviceDescription, Element, EventKind, HostContents, MemoryInfo,
+};
 
 use super::launch::CudaLaunch;
 use crate::device::DeviceInfo;
@@ -257,6 +259,7 @@ impl Backend for Cuda {
             ptr: ptr.cast(),
             bytes,
             len,
+            contents: HostContents::unwritten(),
             event,
             untracked: AtomicBool::new(false),
             marker: core::marker::PhantomData,
@@ -272,6 +275,7 @@ impl Backend for Cuda {
         // SAFETY: the allocation is `bytes` long and this buffer's alone. By
         // its address, for there is no slice of what is not initialized.
         unsafe { buffer.ptr.write_bytes(0, buffer.bytes) };
+        buffer.contents.written();
         Ok(buffer)
     }
 
@@ -285,9 +289,11 @@ impl Backend for Cuda {
             return Err(DriverError(sys::cudaError_enum::CUDA_ERROR_UNKNOWN));
         }
         buffer.event.synchronize()?;
+        buffer.clear_if_unwritten();
         // SAFETY: the allocation is `len * size_of::<T>()` bytes, page
-        // aligned, live as long as `buffer`, and every bit pattern is a
-        // valid `Element`. Every copy recorded against the buffer has run.
+        // aligned, live as long as `buffer`, all of them written, and every
+        // bit pattern is a valid `Element`. Every copy recorded against the
+        // buffer has run.
         Ok(unsafe { core::slice::from_raw_parts(buffer.ptr.cast::<T>(), buffer.len) })
     }
 
@@ -296,8 +302,25 @@ impl Backend for Cuda {
             return Err(DriverError(sys::cudaError_enum::CUDA_ERROR_UNKNOWN));
         }
         buffer.event.synchronize()?;
+        buffer.clear_if_unwritten();
         // SAFETY: as `host_slice`, through the exclusive borrow.
         Ok(unsafe { core::slice::from_raw_parts_mut(buffer.ptr.cast::<T>(), buffer.len) })
+    }
+
+    fn host_fill<T: Element>(
+        buffer: &mut CudaHostBuffer<T>,
+        values: &[T],
+    ) -> Result<(), DriverError> {
+        assert_eq!(values.len(), buffer.len, "host_fill: the whole buffer");
+        if buffer.untracked.load(Ordering::Acquire) {
+            return Err(DriverError(sys::cudaError_enum::CUDA_ERROR_UNKNOWN));
+        }
+        buffer.event.synchronize()?;
+        // SAFETY: both are `len` elements, and the buffer's are its own:
+        // every copy recorded against it has run.
+        unsafe { (buffer.ptr.cast::<T>()).copy_from_nonoverlapping(values.as_ptr(), values.len()) };
+        buffer.contents.written();
+        Ok(())
     }
 
     #[inline(always)]
@@ -371,13 +394,17 @@ impl Backend for Cuda {
         }
         stream.context().bind_to_thread()?;
         src.order_before(stream)?;
+        src.clear_if_unwritten();
+        // The driver's own call, which takes a pointer: the wrapper's takes
+        // a slice, and this memory may still be being written.
         // SAFETY: the source range was checked above and stays allocated
         // until the buffer drops, which waits for this copy; the
         // destination is the caller's contract.
         unsafe {
-            let host = core::slice::from_raw_parts(src.ptr.add(src_byte_offset), bytes);
-            result::memcpy_htod_async(dst.raw(), host, stream.cu_stream())?;
+            let host = src.ptr.add(src_byte_offset).cast_const().cast();
+            sys::cuMemcpyHtoDAsync_v2(dst.raw(), host, bytes, stream.cu_stream())
         }
+        .result()?;
         src.order_after(stream)
     }
 
@@ -400,14 +427,25 @@ impl Backend for Cuda {
         }
         stream.context().bind_to_thread()?;
         dst.order_before(stream)?;
+        let whole = bytes == dst.bytes;
+        if !whole {
+            dst.clear_if_unwritten();
+        }
+        // By pointer, as there: a slice of memory nobody has written yet, or
+        // that this copy writes after the slice is gone, may not be made.
         // SAFETY: as `copy_from_pinned_raw`, with the roles exchanged; the
         // buffer is borrowed exclusively, so nothing reads the range
         // through it until `host_slice` has waited for this copy.
         unsafe {
-            let host = core::slice::from_raw_parts_mut(dst.ptr.add(dst_byte_offset), bytes);
-            result::memcpy_dtoh_async(host, src.raw(), stream.cu_stream())?;
+            let host = dst.ptr.add(dst_byte_offset).cast();
+            sys::cuMemcpyDtoHAsync_v2(host, src.raw(), bytes, stream.cu_stream())
         }
-        dst.order_after(stream)
+        .result()?;
+        dst.order_after(stream)?;
+        if whole {
+            dst.contents.written();
+        }
+        Ok(())
     }
 
     fn compile(_device: &Self::Device, source: &str, name: &str) -> Result<Ptx, String> {
@@ -485,6 +523,7 @@ pub struct CudaHostBuffer<T> {
     ptr: *mut u8,
     bytes: usize,
     len: usize,
+    contents: HostContents,
     event: CudaEvent,
     /// Set if an async copy was queued and neither recording `event` nor
     /// synchronizing that stream succeeded: we cannot prove the copy finished,
@@ -502,6 +541,16 @@ unsafe impl<T: Send> Send for CudaHostBuffer<T> {}
 unsafe impl<T: Sync> Sync for CudaHostBuffer<T> {}
 
 impl<T> CudaHostBuffer<T> {
+    /// Zero the memory, if nothing was ever written to it.
+    #[inline(always)]
+    fn clear_if_unwritten(&self) {
+        // SAFETY: the buffer's own allocation, whole. A copy into it calls
+        // this before it is submitted, or covers it all and says so once the
+        // buffer waits for it; one that could do neither was waited for, or
+        // left the buffer `untracked`, which no one gets past to here.
+        unsafe { self.contents.clear_if_unwritten(self.ptr, self.bytes) };
+    }
+
     /// Make `stream` wait for whatever last touched the buffer. An event
     /// may be waited on from any device's stream.
     #[inline(always)]

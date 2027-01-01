@@ -7,14 +7,16 @@ use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::kernels::lm_head::{ARGMAX_BLOCKS, HeadTensor, LmHeadGeometry, LmHeadKernels};
 use llmcuda_cuda::kernels::qwen4_attn;
-use llmcuda_cuda::kernels::qwen4_step::BATCH_SLOTS;
+use llmcuda_cuda::kernels::qwen4_step::{BATCH_SLOTS, Qwen4SelectKernels};
 use llmcuda_model::config::LayerKind;
 use smallvec::SmallVec;
 
-use super::super::{Qwen4Error, err};
+use super::super::left::Left;
+use super::super::{Qwen4Error, err, recent};
 use super::model::{EngramWeights, Qwen4Model};
-use super::pass::{BlockOut, NO_LAYER, Qwen4Pass, Waypoint};
+use super::pass::{BlockOut, HostRows, NO_LAYER, Qwen4Pass, Waypoint};
 use super::state::Qwen4State;
+use super::streams::Reader;
 use crate::models::qwen35moe::block::attention::{BatchRead, KvCache, SparseBatch};
 use crate::models::qwen35moe::block::gdn::GdnState;
 
@@ -45,44 +47,27 @@ impl Greedy {
     }
 
     /// `host[i] = argmax(logits[i])` for the first `host.len()` rows of
-    /// `[rows][vocab]`, ties to the lower id.
+    /// `[rows][vocab]`, ties to the lower id: two launches and one copy
+    /// back however many rows.
     pub(super) fn choose(
         &mut self,
         stream: &Arc<CudaStream>,
-        kernels: &LmHeadKernels,
+        kernels: &Qwen4SelectKernels,
         logits: &CudaSlice<f32>,
         vocab: usize,
         host: &mut [i32],
     ) -> Result<(), Qwen4Error> {
-        for i in 0..host.len() {
-            // SAFETY: row `i` of `logits`, of the two `[rows][ARGMAX_BLOCKS]`
-            // scratch arrays and of `out`, all owned by the pass and none
-            // used whole while the views are.
-            let row = unsafe {
-                crate::device::cuda::viewslice::subslice(stream, logits, i * vocab, vocab)
-            };
-            let mut values = unsafe {
-                crate::device::cuda::viewslice::subslice(
-                    stream,
-                    &self.values,
-                    i * ARGMAX_BLOCKS,
-                    ARGMAX_BLOCKS,
-                )
-            };
-            let mut indices = unsafe {
-                crate::device::cuda::viewslice::subslice(
-                    stream,
-                    &self.indices,
-                    i * ARGMAX_BLOCKS,
-                    ARGMAX_BLOCKS,
-                )
-            };
-            let mut out =
-                unsafe { crate::device::cuda::viewslice::subslice(stream, &self.out, i, 1) };
-            kernels
-                .argmax(stream, &row, vocab, &mut values, &mut indices, &mut out)
-                .map_err(err)?;
-        }
+        kernels
+            .argmax_rows(
+                stream,
+                logits,
+                host.len(),
+                vocab,
+                &mut self.values,
+                &mut self.indices,
+                &mut self.out,
+            )
+            .map_err(err)?;
         Cuda::copy_to_host(stream, &self.out, 0, host).map_err(err)
     }
 }
@@ -121,17 +106,20 @@ impl Qwen4Pass {
 
     /// The most likely token of [`Self::logits`], ties to the lower id,
     /// chosen on the device: the token the host's argmax over the row
-    /// chooses, for four bytes read back in place of the row.
+    /// chooses, for four bytes read back in place of the row. Refused where
+    /// the last run left no such row.
     pub fn greedy(&mut self, stream: &Arc<CudaStream>) -> Result<i32, Qwen4Error> {
+        self.left.last()?;
         let mut token = [0i32];
         let vocab = self.logits.len();
         self.greedy
-            .choose(stream, &self.lm_head, &self.logits, vocab, &mut token)?;
+            .choose(stream, &self.select, &self.logits, vocab, &mut token)?;
         Ok(token[0])
     }
 
     /// [`Self::greedy`] for every row of [`Self::batch_logits`]: `out[i]`
-    /// is the choice for the sequence [`Self::run_batch`] was given `i`-th.
+    /// is the choice for the sequence [`Self::run_batch`] was given `i`-th,
+    /// or for the `i`-th row of a window ([`Self::run_rows`]).
     pub fn greedy_batch(
         &mut self,
         stream: &Arc<CudaStream>,
@@ -148,14 +136,17 @@ impl Qwen4Pass {
                 out.len()
             )));
         }
+        self.left.rows(t)?;
         let vocab = head.logits.len() / t;
         head.greedy
-            .choose(stream, &head.lm_head, &head.logits, vocab, out)
+            .choose(stream, &self.select, &head.logits, vocab, out)
     }
 
-    /// The logits of the last batched step, `[tokens][vocab]`, row `i` the
-    /// sequence [`Self::run_batch`] was given `i`-th.
+    /// The logits of the last run, `[tokens][vocab]`, if it was a batched
+    /// step, row `i` the sequence [`Self::run_batch`] was given `i`-th, or a
+    /// window.
     pub fn batch_logits(&self) -> Option<&CudaSlice<f32>> {
+        self.left.rows(self.tokens).ok()?;
         self.batch.as_ref().map(|b| &b.logits)
     }
 
@@ -181,6 +172,7 @@ impl Qwen4Pass {
         states: &mut [&mut Qwen4State],
         tokens: &[u32],
     ) -> Result<(), Qwen4Error> {
+        self.left = Left::Nothing;
         let t = self.tokens;
         self.rows = t;
         if tokens.len() != t || states.len() != t {
@@ -244,7 +236,15 @@ impl Qwen4Pass {
                 self.engram_batch(stream, model, e, states, tokens)?;
             }
 
-            self.mix(stream, model, &model.mixers[l][0], l, quiet, true)?;
+            self.mix(
+                stream,
+                model,
+                &model.mixers[l][0],
+                l,
+                quiet,
+                true,
+                Reader::Head,
+            )?;
             match config.layer_kind(layer) {
                 LayerKind::GatedDeltaNet => {
                     let mut gdn: SmallVec<[&mut GdnState; 8]> =
@@ -315,7 +315,15 @@ impl Qwen4Pass {
                 }
             }
 
-            self.mix(stream, model, &model.mixers[l][1], l, quiet, true)?;
+            self.mix(
+                stream,
+                model,
+                &model.mixers[l][1],
+                l,
+                quiet,
+                true,
+                Reader::Head,
+            )?;
             self.moe
                 .forward(
                     stream,
@@ -330,7 +338,8 @@ impl Qwen4Pass {
         }
 
         // --- the head, over every row --------------------------------------
-        self.mix(stream, model, &model.head_mixer, NO_LAYER, quiet, true)?;
+        let mixer = &model.head_mixer;
+        self.mix(stream, model, mixer, NO_LAYER, quiet, true, Reader::Head)?;
         let head = self.batch.as_mut().expect("checked above");
         head.lm_head
             .forward(
@@ -346,15 +355,11 @@ impl Qwen4Pass {
             .map_err(err)?;
 
         // --- commit -------------------------------------------------------
-        for (state, &token) in states.iter_mut().zip(tokens) {
+        for (state, token) in states.iter_mut().zip(tokens.chunks(1)) {
             state.position += 1;
-            if let Some(e) = &model.engram {
-                let keep = e.config.ngram as usize - 1;
-                state.recent.push(token);
-                let drop = state.recent.len().saturating_sub(keep);
-                state.recent.drain(..drop);
-            }
+            recent::advance(&mut state.recent, token, model.window());
         }
+        self.left = Left::Rows(t);
         Ok(())
     }
 
@@ -372,9 +377,10 @@ impl Qwen4Pass {
         let (t, g) = (self.rows, model.streams);
         let (heads, wide) = (e.shape.heads, g.wide());
         let ngram = e.config.ngram as usize;
-        let mut rows = vec![0u32; t * heads];
-        let mut window = vec![None; ngram];
-        for ((out, state), &token) in rows.chunks_mut(heads).zip(states.iter()).zip(tokens) {
+        let HostRows { table, window, .. } = &mut self.host;
+        table.resize(t * heads, 0);
+        window.resize(ngram, None);
+        for ((out, state), &token) in table.chunks_mut(heads).zip(states.iter()).zip(tokens) {
             for (s, w) in window.iter_mut().enumerate() {
                 *w = if s == 0 {
                     Some(token)
@@ -382,9 +388,9 @@ impl Qwen4Pass {
                     state.recent.len().checked_sub(s).map(|at| state.recent[at])
                 };
             }
-            e.config.rows(&window, out);
+            e.config.rows(window, out);
         }
-        self.engram_gated_values(stream, model, e, &rows)?;
+        self.engram_gated_values(stream, model, e)?;
         for (i, state) in states.iter_mut().enumerate() {
             let history = state
                 .engram_history

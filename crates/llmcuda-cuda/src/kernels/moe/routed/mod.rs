@@ -29,6 +29,8 @@ impl MoeKernels {
         hidden_states: &CudaSlice<f32>,
     ) -> Result<(), MoeError> {
         buffers.require_routed("grouped_forward_partial")?;
+        // This pass's or nobody's: a path that does not read it drops it.
+        let staged = std::mem::take(&mut buffers.input_staged);
         let g = self.geometry;
         check_stack("gate", gate, g.stack_elements())?;
         check_stack("up", up, g.stack_elements())?;
@@ -46,10 +48,11 @@ impl MoeKernels {
                 (gate, up, down),
                 (formats, format),
                 hidden_states,
+                staged,
             );
         }
 
-        // Whether the table is one pair a block, laid by the quantizer.
+        // Whether the table is in pair order, laid by the quantizer.
         let flat = matches!(ffn, FfnPath::KqGemv(_))
             && self.lays_flat_table(buffers, [gate.quant, up.quant, down.quant]);
         self.routed_ffn(stream, buffers, ffn, flat, gate, up, hidden_states)?;
@@ -60,7 +63,7 @@ impl MoeKernels {
         // and clearing it first is redundant. Bucketed and tiled paths keep
         // the defensive clear: a dispatch bug there could drop a slot and
         // otherwise surface a plausible contribution from the previous step.
-        // A table laid flat names every live pair by its block as well, and
+        // A table laid in pair order names every live pair once as well, and
         // the narrow kernels that read it write that pair's whole row.
         let overwrites = match last {
             DownPath::Flat => true,
@@ -83,16 +86,19 @@ impl MoeKernels {
         (gate, up, down): (QuantTensor<'_>, QuantTensor<'_>, QuantTensor<'_>),
         ((gate_format, up_format), down_format): ((KqFormat, KqFormat), KqFormat),
         hidden_states: &CudaSlice<f32>,
+        staged: bool,
     ) -> Result<(), MoeError> {
         let g = self.geometry;
         let kq = self.kq.as_ref().expect("the path was chosen for it");
         let kq_shape = self.kq_shape();
-        kq.f32_to_f16(
-            stream,
-            hidden_states,
-            &mut buffers.xh,
-            g.max_tokens * g.hidden,
-        )?;
+        if !staged {
+            kq.f32_to_f16(
+                stream,
+                hidden_states,
+                &mut buffers.xh,
+                g.max_tokens * g.hidden,
+            )?;
+        }
         let dispatch = KqDispatch {
             sorted_token_ids: &buffers.sorted_token_ids,
             expert_ids: &buffers.expert_ids,
@@ -109,7 +115,10 @@ impl MoeKernels {
             &dispatch,
             &mut buffers.ih,
         )?;
-        Cuda::zero(stream, &mut buffers.partial)?;
+        // No clear of `partial` first: every live pair has one slot, for the
+        // router's ids are experts there are whatever its logits, and the
+        // kernel writes that pair's whole row; what reads the rows stops at
+        // the live ones. At 2,048 tokens it was 128 MiB a layer of writes.
         kq.down_fp16(
             stream,
             down_format,
@@ -144,6 +153,7 @@ impl MoeKernels {
             hidden,
             intermediate,
             expert_blocks: self.geometry.expert_block_capacity() as u32,
+            experts: self.geometry.num_experts as i32,
         }
     }
 }

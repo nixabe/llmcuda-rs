@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use llmcuda_backend::{
     Backend, CaptureScope, DeviceAddress, DeviceDescription, Element, EventKind, GraphCapture,
-    KernelLaunch, LaunchDims, MemoryInfo, PushArg, Scalar, ScalarRef,
+    HostContents, KernelLaunch, LaunchDims, MemoryInfo, PushArg, Scalar, ScalarRef,
 };
 use smallvec::SmallVec;
 
@@ -29,6 +29,8 @@ use crate::slab::Slabs;
 use crate::sys::{self, HipStatus};
 
 mod graph;
+#[cfg(all(test, unix))]
+mod host_tests;
 mod launch;
 mod ops;
 mod upload;
@@ -63,6 +65,9 @@ pub enum HipError {
         /// The `hipError_t` it returned.
         status: i32,
     },
+    /// A page-locked buffer whose last copy could be neither recorded nor
+    /// waited for, and so may still be under way.
+    HostBufferInFlight,
 }
 
 impl HipError {
@@ -96,6 +101,11 @@ impl core::fmt::Display for HipError {
                 Some(name) => write!(f, "{call}: {name} ({status})"),
                 None => write!(f, "{call}: status {status}"),
             },
+            Self::HostBufferInFlight => write!(
+                f,
+                "a page-locked buffer may still be being copied: its last copy could be \
+                 neither recorded nor waited for"
+            ),
         }
     }
 }
@@ -404,7 +414,12 @@ pub struct HipHostBuffer<T> {
     ptr: *mut u8,
     bytes: usize,
     len: usize,
+    contents: HostContents,
     event: HipEvent,
+    /// Set if a copy was submitted and neither recording `event` nor waiting
+    /// for its stream succeeded: nothing says the copy is over, so the memory
+    /// is neither given to anyone nor freed.
+    untracked: AtomicBool,
     marker: PhantomData<T>,
 }
 
@@ -426,9 +441,35 @@ impl<T> HipHostBuffer<T> {
         }
     }
 
+    /// Zero the memory, if nothing was ever written to it.
+    #[inline(always)]
+    fn clear_if_unwritten(&self) {
+        // SAFETY: the buffer's own allocation, whole. A copy into it calls
+        // this before it is submitted, or covers it all and says so once the
+        // buffer waits for it; one that could do neither was waited for, or
+        // left the buffer `untracked`, which no one gets past to here.
+        unsafe { self.contents.clear_if_unwritten(self.ptr, self.bytes) };
+    }
+
+    /// That every copy of the buffer can be waited for.
+    #[inline(always)]
+    fn tracked(&self) -> Result<(), HipError> {
+        match self.untracked.load(Ordering::Acquire) {
+            true => Err(HipError::HostBufferInFlight),
+            false => Ok(()),
+        }
+    }
+
+    /// Wait on the host for whatever last touched the buffer.
+    fn settle(&self) -> Result<(), HipError> {
+        self.tracked()?;
+        Hip::synchronize_event(&self.event)
+    }
+
     /// Make `stream` wait for whatever last touched the buffer.
     #[inline(always)]
     fn order_before(&self, stream: &HipStream, raw: sys::RawStream) -> Result<(), HipError> {
+        self.tracked()?;
         // SAFETY: both handles are live. Waiting on an event that was never
         // recorded returns at once.
         check("hipStreamWaitEvent", unsafe {
@@ -445,26 +486,41 @@ impl<T> HipHostBuffer<T> {
     /// next touched.
     #[inline(always)]
     fn order_after(&self, stream: &HipStream, raw: sys::RawStream) -> Result<(), HipError> {
-        if stream.device == self.event.device {
-            // SAFETY: both handles are live and on one device.
-            check("hipEventRecord", unsafe {
-                (stream.api().hipEventRecord)(self.event.raw, raw)
-            })?;
+        if stream.device != self.event.device {
+            return Ok(());
         }
-        Ok(())
+        // SAFETY: both handles are live and on one device.
+        let recorded = check("hipEventRecord", unsafe {
+            (stream.api().hipEventRecord)(self.event.raw, raw)
+        });
+        if recorded.is_err() {
+            // The copy is on its way all the same, and the event is still an
+            // earlier one's: wait for the stream here instead. The device is
+            // made current for the default stream's sake, as in `submit`.
+            let waited = stream.submit().and_then(|raw| {
+                // SAFETY: the handle is live, or null for the default stream.
+                check("hipStreamSynchronize", unsafe {
+                    (stream.api().hipStreamSynchronize)(raw)
+                })
+            });
+            if waited.is_err() {
+                self.untracked.store(true, Ordering::Release);
+            }
+        }
+        recorded
     }
 }
 
 impl<T> Drop for HipHostBuffer<T> {
     fn drop(&mut self) {
-        let api = self.event.device.api;
-        // The allocation must outlive every copy recorded against it.
-        // SAFETY: the event is live until this struct's fields drop.
-        unsafe { (api.hipEventSynchronize)(self.event.raw) };
-        if !self.ptr.is_null() {
-            // SAFETY: allocated by `hipHostMalloc`, freed once.
-            unsafe { (api.hipHostFree)(self.ptr.cast::<c_void>()) };
+        // The allocation must outlive every copy into or out of it. Where
+        // nothing says they are over it is left to leak, not freed under one.
+        if self.ptr.is_null() || self.settle().is_err() {
+            return;
         }
+        // SAFETY: allocated by `hipHostMalloc`, freed once, after its last
+        // copy.
+        unsafe { (self.event.device.api.hipHostFree)(self.ptr.cast::<c_void>()) };
     }
 }
 

@@ -46,6 +46,13 @@ export LIBCLANG_PATH=/path/to/python/clang/native
 export BINDGEN_EXTRA_CLANG_ARGS='-isystem /usr/lib/gcc/x86_64-linux-gnu/13/include'
 ```
 
+The device library is part of what is compiled: the PTX carries the bodies of
+`pow` and of the range reduction of `sin` and `cos` as `libdevice.10.bc` has
+them. The committed file is of CUDA 13.5's (`nvidia-nvvm` 13.5.37, in
+`nvvm/libdevice`); with 13.3's or 13.0's, `vision_rope_qk` and
+`__internal_accurate_pow` come out otherwise. Regenerate from unchanged sources
+first: an empty diff is what says the toolchain is the same one.
+
 `cargo oxide doctor` still warns about the clang resource directory with this
 layout; the build succeeds. A cached build does not re-emit the PTX, so touch
 a source file if `llmcuda_rust_device.ptx` is missing.

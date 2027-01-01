@@ -313,11 +313,18 @@ unsafe fn count_equal(ids: *const i32, n: i32, e: i32) -> i32 {
 /// sixteen experts (`lane + 32 i`), keeps their probabilities in
 /// registers, and the warp picks a winner `top_k` times by xor shuffle.
 ///
+/// The experts picked are distinct and below `num_experts` whatever the
+/// logits are, as the kernels that read their weights rely on. A row with a
+/// NaN, a `+inf` or nothing but `-inf` in it has no softmax: its
+/// probabilities count as zero, which picks the first `top_k` experts at
+/// equal weights, the reference's answer too.
+///
 /// # Safety
 /// logits covers (token + 1) * num_experts floats; probs covers
 /// num_experts and rval blockDim.x floats of shared memory; topk_ids and
 /// topk_weights cover (token + 1) * top_k. num_experts <= 512, top_k <=
-/// blockDim.x, and blockDim.x is a power of two of at least 32.
+/// num_experts and blockDim.x, and blockDim.x is a power of two of at least
+/// 32.
 #[device]
 unsafe fn route_token(
     logits: *const f32,
@@ -386,6 +393,8 @@ unsafe fn route_token(
         }
         thread::sync_threads();
         let sum_exp = *rval;
+        // The largest logit's own term is one, so only a NaN fails this.
+        let softmax = sum_exp > 0.0;
 
         let mut sel_sum = 0.0f32;
         if tid < 32 {
@@ -413,10 +422,12 @@ unsafe fn route_token(
             }
             macro_rules! load {
                 ($i:literal) => {
-                    p[$i] = if lane + 32 * $i < num_experts {
+                    p[$i] = if lane + 32 * $i >= num_experts {
+                        -1.0
+                    } else if softmax {
                         *probs.add((lane + 32 * $i) as usize) / sum_exp
                     } else {
-                        -1.0
+                        0.0
                     };
                 };
             }
@@ -424,11 +435,13 @@ unsafe fn route_token(
             let mut j = 0;
             while j < top_k {
                 let (mut bv, mut bi) = (-1.0f32, -1i32);
-                // A lane's experts ascend, so a tie only ever replaces the
-                // empty pick: the lower index is the one already held.
+                // A lane's experts ascend, so a tie leaves the lower index,
+                // the one already held. A slot past the last expert, or of
+                // one picked before, holds -1 and never replaces the empty
+                // pick.
                 macro_rules! scan {
                     ($i:literal) => {
-                        if p[$i] > bv || (p[$i] == bv && bi < 0) {
+                        if p[$i] > bv {
                             bv = p[$i];
                             bi = lane + 32 * $i;
                         }

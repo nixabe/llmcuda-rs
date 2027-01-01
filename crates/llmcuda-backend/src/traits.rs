@@ -227,7 +227,11 @@ pub trait Backend: Sized + 'static {
     /// often as over memory of its own.
     ///
     /// # Safety
-    /// As [`Self::alloc_uninit`]: the contents are arbitrary until written.
+    /// As [`Self::alloc_uninit`]: nothing is to be made of the contents until
+    /// they are written. Nor is anyone given a slice of memory that was not:
+    /// a buffer that anything but a copy over all of it, or
+    /// [`Self::host_fill`], touches first is cleared then
+    /// ([`HostContents`](crate::HostContents)).
     unsafe fn alloc_host<T: Element>(
         device: &Self::Device,
         len: usize,
@@ -252,6 +256,17 @@ pub trait Backend: Sized + 'static {
     fn host_slice_mut<T: Element>(
         buffer: &mut Self::HostBuffer<T>,
     ) -> Result<&mut [T], Self::Error>;
+
+    /// Write `values` over all of the buffer. Blocks as [`Self::host_slice`]
+    /// does. What a slice of an unwritten buffer would clear first, this
+    /// writes once.
+    ///
+    /// # Panics
+    /// If `values` is not as long as the buffer.
+    fn host_fill<T: Element>(
+        buffer: &mut Self::HostBuffer<T>,
+        values: &[T],
+    ) -> Result<(), Self::Error>;
 
     /// Submit a copy of `len` elements from page-locked host memory to a
     /// device buffer, ordered on `stream`. Returns without waiting: the
@@ -349,11 +364,12 @@ pub trait Backend: Sized + 'static {
     ) -> Result<Vec<T>, Self::Error> {
         let len = Self::buffer_len(src);
         let mut out = Vec::<T>::with_capacity(len);
-        // SAFETY: the capacity was just reserved, and an `Element` is valid
-        // for any bit pattern, so the uninitialized tail is a valid `[T]`
-        // for the copy to overwrite.
-        #[allow(clippy::uninit_vec)]
+        // SAFETY: the capacity was just reserved, and zero is a value of any
+        // `Element`. Written before the copy is given a slice of it: one of
+        // memory nothing was written to is undefined behaviour, whatever the
+        // type and however soon it is overwritten.
         unsafe {
+            out.as_mut_ptr().write_bytes(0, len);
             out.set_len(len);
         }
         Self::copy_to_host(stream, src, 0, &mut out)?;

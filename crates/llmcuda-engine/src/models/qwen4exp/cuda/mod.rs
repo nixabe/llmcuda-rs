@@ -45,6 +45,8 @@
 //! experts: those are the HIP forward's.
 
 mod batch;
+#[cfg(test)]
+mod catch_up_tests;
 #[path = "../checkpoint.rs"]
 mod checkpoint;
 mod dflash2;

@@ -135,6 +135,22 @@ pub(super) struct MixerWeights {
     pub(super) up_split: Option<Split>,
 }
 
+impl MixerWeights {
+    /// Whether everything that contracts the normalized streams contracts
+    /// them in fp16 where a pass is wide enough for the tensor cores: what
+    /// decides if the norm's launch writes them in fp16 alone, and with it
+    /// how the residual it adds to is rounded.
+    pub(super) fn reads_half(&self) -> bool {
+        [Some(&self.down), self.inject.as_ref()]
+            .into_iter()
+            .flatten()
+            .all(|m| match m {
+                Matrix::Split(_) => true,
+                Matrix::Stored(m) => m.half().is_some(),
+            })
+    }
+}
+
 pub(super) struct EngramWeights {
     pub(super) config: EngramConfig,
     pub(super) shape: EngramShape,
@@ -353,7 +369,7 @@ impl Qwen4Model {
         };
         for &r in rows {
             let bytes = &table[r as usize * row_bytes..][..row_bytes];
-            out.extend(quant::dequantize_row_iq4_nl(bytes).expect("whole blocks"));
+            quant::append_row_iq4_nl(bytes, out).expect("whole blocks");
         }
     }
 }

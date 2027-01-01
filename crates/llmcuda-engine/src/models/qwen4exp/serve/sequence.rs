@@ -2,19 +2,19 @@
 
 use std::sync::Arc;
 
-use llmcuda_backend::Backend;
 use llmcuda_sched::request::RequestId;
 use smallvec::SmallVec;
 
-use super::super::device::{Device, Stream};
+use super::super::device::{Buffer, Device, Stream};
 use super::super::share::Shared;
-use super::super::{Dflash2Context, Qwen4Checkpoint, Qwen4Model, Qwen4Pass, Qwen4State};
+use super::super::{Dflash2Context, Qwen4Checkpoint, Qwen4Model, Qwen4Pass, Qwen4State, err};
 use super::load::Qwen4ExpRuntime;
 use crate::cache::residents::Residents;
 use crate::cache::snapshots::{SequenceSnapshot, SnapshotArena};
 use crate::cache::trail::Trail;
 use crate::drafting::DraftTally;
 use crate::image::ImagePlacement;
+use crate::sampling::HostRow;
 use crate::sampling::picker::{Output, TokenPicker};
 use crate::serving::runtime::RuntimeError;
 
@@ -49,6 +49,17 @@ impl Sequence {
     pub(super) fn greedy(&self) -> bool {
         Qwen4Pass::CHOOSES_GREEDY && self.picker.greedy()
     }
+}
+
+/// Row `row` of `logits` on the host, in `room`.
+pub(super) fn read_row<'a>(
+    room: &'a mut HostRow<Device>,
+    stream: &Arc<Stream>,
+    logits: &Buffer<f32>,
+    row: usize,
+) -> Result<&'a mut [f32], RuntimeError> {
+    room.read(stream, logits, row)
+        .map_err(|e| RuntimeError::Driver(Box::new(e)))
 }
 
 impl Qwen4ExpRuntime {
@@ -100,7 +111,7 @@ impl Qwen4ExpRuntime {
         model: &Qwen4Model,
         pass: &mut Qwen4Pass,
         pass_tokens: &mut Vec<u32>,
-        host_logits: &mut [f32],
+        host_logits: &mut HostRow<Device>,
         scratch: &mut Vec<(f32, u32)>,
         seq: &mut Sequence,
         tokens: &[i32],
@@ -115,7 +126,10 @@ impl Qwen4ExpRuntime {
         if seq.greedy() {
             return Ok(Some(pass.greedy(stream)?));
         }
-        Device::copy_to_host(stream, pass.logits(), 0, host_logits)?;
-        Ok(Some(seq.picker.pick(host_logits, scratch)))
+        let logits = pass
+            .logits()
+            .ok_or_else(|| err("the piece left no logits"))?;
+        let logits = read_row(host_logits, stream, logits, 0)?;
+        Ok(Some(seq.picker.pick(logits, scratch)))
     }
 }

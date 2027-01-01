@@ -220,6 +220,40 @@ pub fn buffers<B: Backend>(stream: &B::Stream) -> Result<(), B::Error> {
     assert_eq!(&host[60..], &[9, -1, -2, -3], "{}: copy_to_pinned", B::NAME);
     assert_eq!(host[59], 1059, "{}: copy_to_pinned wrote early", B::NAME);
 
+    // What a copy did not write of a new buffer reads as zeros, whichever
+    // touched it first.
+    // SAFETY: what is not written is not relied on but to be cleared.
+    let fresh = || unsafe { B::alloc_host::<i32>(&device, 64) };
+    let mut part = fresh()?;
+    B::copy_to_pinned(stream, &a, 9, &mut part, 60, 4)?;
+    B::copy_to_pinned(stream, &a, 9, &mut part, 2, 2)?;
+    let mut want = [0; 64];
+    want[60..].copy_from_slice(&[9, -1, -2, -3]);
+    want[2..4].copy_from_slice(&[9, -1]);
+    assert_eq!(B::host_slice(&part)?, want, "{}: a part copied", B::NAME);
+    assert_eq!(B::host_slice(&fresh()?)?, [0; 64], "{}: unwritten", B::NAME);
+    assert_eq!(
+        B::host_slice_mut(&mut fresh()?)?,
+        [0; 64],
+        "{}: unwritten, to write",
+        B::NAME
+    );
+    B::copy_from_pinned(stream, &fresh()?, 0, &mut from_pinned, 0, 64)?;
+    assert_eq!(
+        B::download(stream, &from_pinned)?,
+        [0; 64],
+        "{}: unwritten, to the device",
+        B::NAME
+    );
+    // A copy over all of it is not cleared away, nor is what was filled.
+    let mut all = fresh()?;
+    B::copy_to_pinned(stream, &a, 0, &mut all, 0, 64)?;
+    let whole = B::download(stream, &a)?;
+    assert_eq!(B::host_slice(&all)?, &whole[..64], "{}: all", B::NAME);
+    let mut filled = fresh()?;
+    B::host_fill(&mut filled, &want)?;
+    assert_eq!(B::host_slice(&filled)?, want, "{}: host_fill", B::NAME);
+
     // An address is where the buffer starts, and is stable.
     assert_eq!(
         B::address(&h, stream),

@@ -368,4 +368,69 @@ __global__ void q4s_decode_rows_seqs(
     }
 }
 
+// The greedy choice of every row of `[rows][n]` logits, in two launches: a
+// plane of blocks a row, each leaving its best value and that value's index
+// in its slot of `[rows][Q4S_ARGMAX_BLOCKS]`, then a block a row over the
+// slots. The lower index wins a tie at every level. Every thread starts from
+// index 0 at -inf, as the host's argmax does (`TokenPicker`), and not from
+// the row's first value, as the one-row pair of `device-kernels/src/
+// sampling.rs` does: a NaN there would compare false with every number and
+// be chosen over them. A row of nothing above -inf answers 0.
+#define Q4S_ARGMAX_THREADS 256
+
+__device__ __forceinline__ void q4s_argmax_keep(float& bv, int& bi, float v, int i) {
+    if (v > bv || (v == bv && i < bi)) { bv = v; bi = i; }
+}
+
+#define Q4S_ARGMAX_NONE __int_as_float(0xff800000)
+
+// A block's best of its threads', in thread 0.
+__device__ __forceinline__ void q4s_argmax_block(float& bv, int& bi) {
+    __shared__ float sv[Q4S_ARGMAX_THREADS / 32];
+    __shared__ int si[Q4S_ARGMAX_THREADS / 32];
+    const int lane = threadIdx.x & 31;
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_down_sync(0xffffffff, bv, off);
+        const int oi = __shfl_down_sync(0xffffffff, bi, off);
+        q4s_argmax_keep(bv, bi, ov, oi);
+    }
+    if (lane == 0) { sv[threadIdx.x >> 5] = bv; si[threadIdx.x >> 5] = bi; }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        for (int w = 1; w < Q4S_ARGMAX_THREADS / 32; ++w) q4s_argmax_keep(bv, bi, sv[w], si[w]);
+    }
+}
+
+__global__ void __launch_bounds__(Q4S_ARGMAX_THREADS)
+q4s_argmax_parts(const float* __restrict__ logits, int n, int slots,
+                 float* __restrict__ values, int* __restrict__ indices) {
+    const float* x = logits + (long long)blockIdx.y * n;
+    float bv = Q4S_ARGMAX_NONE;
+    int bi = 0;
+    // `n` is any int, and the last step goes past it.
+    for (long long i = blockIdx.x * Q4S_ARGMAX_THREADS + threadIdx.x; i < n;
+         i += gridDim.x * Q4S_ARGMAX_THREADS) {
+        q4s_argmax_keep(bv, bi, x[i], (int)i);
+    }
+    q4s_argmax_block(bv, bi);
+    if (threadIdx.x == 0) {
+        values[blockIdx.y * slots + blockIdx.x] = bv;
+        indices[blockIdx.y * slots + blockIdx.x] = bi;
+    }
+}
+
+__global__ void __launch_bounds__(Q4S_ARGMAX_THREADS)
+q4s_argmax_rows(const float* __restrict__ values, const int* __restrict__ indices,
+                int parts, int slots, int* __restrict__ out) {
+    const float* pv = values + blockIdx.x * slots;
+    const int* pi = indices + blockIdx.x * slots;
+    float bv = Q4S_ARGMAX_NONE;
+    int bi = 0;
+    for (int i = threadIdx.x; i < parts; i += Q4S_ARGMAX_THREADS) {
+        q4s_argmax_keep(bv, bi, pv[i], pi[i]);
+    }
+    q4s_argmax_block(bv, bi);
+    if (threadIdx.x == 0) out[blockIdx.x] = bi;
+}
+
 }  // extern "C"

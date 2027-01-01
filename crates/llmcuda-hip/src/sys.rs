@@ -186,6 +186,20 @@ macro_rules! library {
                 )*
                 Ok(Self { _library: library, $($f,)* })
             }
+
+            /// A table of a library that is not there, whose every entry
+            /// aborts: for a test to put in the ones it answers itself.
+            #[cfg(all(test, unix))]
+            #[allow(non_snake_case, dead_code)]
+            pub fn absent() -> Self {
+                $(
+                    unsafe extern "C" fn $f($(_: $a),*) -> $r {
+                        unimplemented!(stringify!($f))
+                    }
+                )*
+                let library = libloading::os::unix::Library::this();
+                Self { _library: library.into(), $($f,)* }
+            }
         }
     };
 }

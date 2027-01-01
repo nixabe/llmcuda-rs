@@ -8,27 +8,33 @@ use llmcuda_cuda::Cuda;
 
 use super::super::{Qwen4Error, err};
 use super::model::{EngramTable, EngramWeights, Qwen4Model};
-use super::pass::{NO_LAYER, Qwen4Pass, Waypoint};
+use super::pass::{HostRows, NO_LAYER, Qwen4Pass, Waypoint};
 use super::state::Qwen4State;
 
 impl Qwen4Pass {
-    /// The stateless half of the n-gram embedding: gather the hashed table
-    /// `rows` (`heads` a position), project them to a key and a value, and
-    /// gate the value by each stream's agreement with the key. Leaves
-    /// `engram_gate`, `engram_gated` and `engram_normalized`, the
-    /// convolution's input.
+    /// The stateless half of the n-gram embedding: gather the table rows
+    /// the positions hash to (`self.host.table`, `heads` a position),
+    /// project them to a key and a value, and gate the value by each
+    /// stream's agreement with the key. Leaves `engram_gate`, `engram_gated`
+    /// and `engram_normalized`, the convolution's input.
     pub(super) fn engram_gated_values(
         &mut self,
         stream: &Arc<CudaStream>,
         model: &Qwen4Model,
         e: &EngramWeights,
-        rows: &[u32],
     ) -> Result<(), Qwen4Error> {
         let (t, g) = (self.rows, model.streams);
+        let HostRows {
+            ids,
+            table: rows,
+            embedding,
+            ..
+        } = &mut self.host;
         match &e.table {
             EngramTable::Device(table) => {
-                let ids: Vec<i32> = rows.iter().map(|&r| r as i32).collect();
-                Cuda::copy_from_host(stream, &ids, &mut self.engram_rows, 0).map_err(err)?;
+                ids.clear();
+                ids.extend(rows.iter().map(|&r| r as i32));
+                Cuda::copy_from_host(stream, ids, &mut self.engram_rows, 0).map_err(err)?;
                 self.q4
                     .engram_gather(
                         stream,
@@ -41,9 +47,9 @@ impl Qwen4Pass {
                     .map_err(err)?;
             }
             EngramTable::Host(_) | EngramTable::Mapped(_) => {
-                let mut emb = Vec::with_capacity(t * e.shape.embedding());
-                model.host_rows(e, rows, &mut emb);
-                Cuda::copy_from_host(stream, &emb, &mut self.engram_emb, 0).map_err(err)?;
+                embedding.clear();
+                model.host_rows(e, rows, embedding);
+                Cuda::copy_from_host(stream, embedding, &mut self.engram_emb, 0).map_err(err)?;
             }
         }
         let emb = e.shape.embedding();
@@ -127,9 +133,10 @@ impl Qwen4Pass {
 
         // Hash each position's window: its own token, then its predecessors
         // from this pass or from the sequence's last tokens.
-        let mut rows = vec![0u32; t * heads];
-        let mut window = vec![None; ngram];
-        for (i, out) in rows.chunks_mut(heads).enumerate() {
+        let HostRows { table, window, .. } = &mut self.host;
+        table.resize(t * heads, 0);
+        window.resize(ngram, None);
+        for (i, out) in table.chunks_mut(heads).enumerate() {
             for (s, w) in window.iter_mut().enumerate() {
                 *w = if s <= i {
                     Some(tokens[i - s])
@@ -142,10 +149,10 @@ impl Qwen4Pass {
                         .map(|at| state.recent[at])
                 };
             }
-            e.config.rows(&window, out);
+            e.config.rows(window, out);
         }
 
-        self.engram_gated_values(stream, model, e, &rows)?;
+        self.engram_gated_values(stream, model, e)?;
         on("ple_embd", NO_LAYER, &self.engram_emb);
         on("ple_gate", layer, &self.engram_gate);
         on("ple_gated_value", layer, &self.engram_gated);

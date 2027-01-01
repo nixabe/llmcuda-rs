@@ -71,6 +71,7 @@ mod tests;
 
 pub use format::KqFormat;
 pub(crate) use format::{KqActivations, KqDispatch, KqShape};
+pub(crate) use gemv::FLAT_BLOCKS;
 #[cfg(test)]
 pub(crate) use gemv::SLOT_TILES;
 pub(crate) use kernels::{FP16_PRIMS_SRC, INT_PRIMS_SRC, MIN_TOKENS, MoeKqKernels};

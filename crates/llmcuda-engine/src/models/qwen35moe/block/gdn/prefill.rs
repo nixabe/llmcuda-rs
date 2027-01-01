@@ -173,7 +173,7 @@ impl GdnBlock {
         let wide = self.takes_tensor_cores(tokens);
 
         let gates_ready = self.normalize_input(stream, hidden, w, s, tokens)?;
-        self.project_qkv_gate(stream, w, tc, s, tokens)?;
+        self.project_qkv_gate(stream, w, tc, hidden, s, tokens)?;
 
         // At prefill width the convolution, the SiLU with its split, the q/k
         // normalization and the scan's decay are one launch
@@ -190,7 +190,7 @@ impl GdnBlock {
                     stream,
                     &w.alpha,
                     &w.beta,
-                    &s.normed,
+                    w.normed(hidden, &s.normed),
                     &w.dt_bias,
                     &w.a,
                     &mut s.alpha,
@@ -305,7 +305,7 @@ impl GdnBlock {
                     stream,
                     &w.alpha,
                     &w.beta,
-                    &s.normed,
+                    w.normed(hidden, &s.normed),
                     &w.dt_bias,
                     &w.a,
                     &mut s.alpha,
@@ -419,12 +419,10 @@ impl GdnBlock {
             }
         }
 
-        // At tensor-core width the norm writes the output projection's int8
+        // At tensor-core width the norm writes the output projection's
         // operand itself and `core_norm` and `final_output` are not written:
-        // see `rms_norm_swiglu_q8_rows`.
-        let staged = wide
-            && tc.and_then(|t| t.out_opt()).is_some()
-            && self.norm_swiglu_staged(stream, w, s, tokens)?;
+        // see `norm_gate_staged`.
+        let staged = wide && self.norm_gate_staged(stream, w, tc, s, tokens)?;
         if !staged {
             self.output_gate(stream, w, s, tokens)?;
         }
@@ -451,7 +449,7 @@ impl GdnBlock {
         let gates_ready = self.normalize_input(stream, hidden, w, s, tokens)?;
 
         // 2. linear_attn_qkv_mixed-N, and the output gate z-N alongside it.
-        self.project_qkv_gate(stream, w, tc, s, tokens)?;
+        self.project_qkv_gate(stream, w, tc, hidden, s, tokens)?;
 
         // 3-7 in two launches at more than one token: `gdn_scan_prelude`
         // convolves, activates, splits and normalizes, and the scan follows.
@@ -465,7 +463,7 @@ impl GdnBlock {
                     stream,
                     &w.alpha,
                     &w.beta,
-                    &s.normed,
+                    w.normed(hidden, &s.normed),
                     &w.dt_bias,
                     &w.a,
                     &mut s.alpha,
@@ -553,7 +551,7 @@ impl GdnBlock {
                     stream,
                     &w.alpha,
                     &w.beta,
-                    &s.normed,
+                    w.normed(hidden, &s.normed),
                     &w.dt_bias,
                     &w.a,
                     &mut s.alpha,
@@ -582,12 +580,10 @@ impl GdnBlock {
         // 8. final_output-N = ssm_norm(core) * silu(z). One launch: the norm's
         //    grid is one block per head-row and the multiply is elementwise
         //    over the same rows, so it rides along in the norm's second pass.
-        // At tensor-core width the norm writes the output projection's int8
+        // At tensor-core width the norm writes the output projection's
         // operand itself and `core_norm` and `final_output` are not written:
-        // see `rms_norm_swiglu_q8_rows`.
-        let staged = wide
-            && tc.and_then(|t| t.out_opt()).is_some()
-            && self.norm_swiglu_staged(stream, w, s, tokens)?;
+        // see `norm_gate_staged`.
+        let staged = wide && self.norm_gate_staged(stream, w, tc, s, tokens)?;
         if !staged {
             self.output_gate(stream, w, s, tokens)?;
         }

@@ -9,6 +9,30 @@ use llmcuda_gguf::GgmlType;
 use super::super::{Qwen4Error, err};
 use super::model::{Matrix, MixerWeights, Qwen4Model};
 use super::pass::{BlockOut, Qwen4Pass, Waypoint};
+use crate::models::qwen35moe::block::half::HalfStage;
+
+/// What contracts a mixer's output next, in fp16 at a wide pass's width.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Reader {
+    /// A Gated DeltaNet's input projections.
+    Gdn,
+    /// An attention layer's indexer.
+    Attention,
+    /// The routed experts.
+    Experts,
+    /// A head, which reads fp32.
+    Head,
+}
+
+/// Where [`Qwen4Pass::normalize_streams`] left the normalized rows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Normed {
+    /// In `self.normalized`.
+    Rows,
+    /// In fp16, where a wide pass's projections read them; in fp32 as the
+    /// residual, the norm's weight and `self.inv_rms`.
+    InResidual,
+}
 
 impl Qwen4Pass {
     /// Add a block's output to every stream of `self.residual`
@@ -62,11 +86,107 @@ impl Qwen4Pass {
             .map_err(err)
     }
 
+    /// The first launch of [`Self::mix`] by `w`: every stream's row of the
+    /// residual under its RMS norm and the mixer's gains, into
+    /// `self.normalized`, with the combine left to it ([`Self::settle`]'s,
+    /// in the same launch) applied to the residual first. Where everything
+    /// that contracts them contracts fp16 ([`MixerWeights::reads_half`]), a
+    /// wide pass writes them in fp16 alone, where its projections read them
+    /// ([`Normed::InResidual`]).
+    ///
+    /// The residual it leaves is not [`Self::settle`]'s to the last bit: a
+    /// wide pass's kernel adds with a fused multiply-add, and that one's
+    /// rounds twice.
+    pub(super) fn normalize_streams(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        model: &Qwen4Model,
+        w: &MixerWeights,
+    ) -> Result<Normed, Qwen4Error> {
+        let (t, g) = (self.rows, model.streams);
+        let (weight, reads_half) = (&w.norm, w.reads_half());
+        let wide = g.wide();
+        let half_tc = self.gdn.takes_tensor_cores(t) && self.gdn.half_gemm_enabled();
+        match self.pending.take() {
+            // The block output a combine left to this launch.
+            Some(which) => {
+                let inject = match which {
+                    BlockOut::Embedding => &self.zero_inject,
+                    _ => &self.inject,
+                };
+                let room = self.gdn.half_stage_buf_len() >= t * wide;
+                if let (true, true, Some(kernels)) = (half_tc && reads_half, room, &self.wide) {
+                    let (output, out_half) = match which {
+                        BlockOut::Gdn => self.gdn.projected_and_half_stage_buf_mut(),
+                        BlockOut::Embedding => {
+                            self.gdn.half_stage_buf_mut().map(|h| (&self.embedding, h))
+                        }
+                        BlockOut::Attention => self
+                            .gdn
+                            .half_stage_buf_mut()
+                            .map(|h| (self.attn_scratch.projected(), h)),
+                        BlockOut::Ffn => self.gdn.half_stage_buf_mut().map(|h| (&self.ffn_out, h)),
+                    }
+                    .expect("the forward ran and the stage has room");
+                    kernels
+                        .combine_norm(
+                            stream,
+                            Streams { rank: 0, ..g },
+                            &mut self.residual,
+                            output,
+                            inject,
+                            weight,
+                            &mut self.inv_rms,
+                            out_half,
+                            t,
+                            model.eps,
+                        )
+                        .map_err(err)?;
+                    return Ok(Normed::InResidual);
+                }
+                let output: &CudaSlice<f32> = match which {
+                    BlockOut::Embedding => &self.embedding,
+                    BlockOut::Gdn => self.gdn.projected().expect("the forward ran"),
+                    BlockOut::Attention => self.attn_scratch.projected(),
+                    BlockOut::Ffn => &self.ffn_out,
+                };
+                self.q4
+                    .combine_norm(
+                        stream,
+                        Streams { rank: 0, ..g },
+                        &mut self.residual,
+                        output,
+                        inject,
+                        weight,
+                        &mut self.normalized,
+                        t,
+                        model.eps,
+                    )
+                    .map_err(err)?;
+            }
+            None => self
+                .q4
+                .stream_norm(
+                    stream,
+                    g,
+                    &self.residual,
+                    weight,
+                    &mut self.normalized,
+                    t,
+                    model.eps,
+                )
+                .map_err(err)?,
+        }
+        Ok(Normed::Rows)
+    }
+
     /// One stream mixer: `self.residual` into `self.mixed`, and for a layer's
     /// mixer the injection weights into `self.inject`.
     ///
     /// `fused` lets a narrow pass take the two-launch form, which hands `on`
-    /// the norm and nothing after it.
+    /// the norm and nothing after it. `reader` is what contracts the output,
+    /// which a wide pass writes in fp16 for it as well.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn mix(
         &mut self,
         stream: &Arc<CudaStream>,
@@ -75,90 +195,17 @@ impl Qwen4Pass {
         layer: usize,
         on: Waypoint<'_>,
         fused: bool,
+        reader: Reader,
     ) -> Result<(), Qwen4Error> {
         let (t, g) = (self.rows, model.streams);
         let wide = g.wide();
         let half_tc = self.gdn.takes_tensor_cores(t) && self.gdn.half_gemm_enabled();
-        let mut prestaged_half = false;
-        match self.pending.take() {
-            // The block output a combine left to this launch.
-            Some(which) => {
-                let inject = match which {
-                    BlockOut::Embedding => &self.zero_inject,
-                    _ => &self.inject,
-                };
-                // When wide prefill will immediately stage `self.normalized` to
-                // fp16 for `gdn`'s `HalfStage`, write both fp32 and fp16 in one
-                // fused launch.
-                if half_tc && self.gdn.half_stage_buf_len() >= t * wide {
-                    let (output, out_half): (&CudaSlice<f32>, &mut CudaSlice<u16>) = match which {
-                        BlockOut::Gdn => self
-                            .gdn
-                            .projected_and_half_stage_buf_mut()
-                            .expect("the forward ran and half stage is reserved"),
-                        BlockOut::Embedding => (
-                            &self.embedding,
-                            self.gdn.half_stage_buf_mut().expect("checked above"),
-                        ),
-                        BlockOut::Attention => (
-                            self.attn_scratch.projected(),
-                            self.gdn.half_stage_buf_mut().expect("checked above"),
-                        ),
-                        BlockOut::Ffn => (
-                            &self.ffn_out,
-                            self.gdn.half_stage_buf_mut().expect("checked above"),
-                        ),
-                    };
-                    self.select
-                        .combine_norm_f16(
-                            stream,
-                            Streams { rank: 0, ..g },
-                            &mut self.residual,
-                            output,
-                            inject,
-                            &w.norm,
-                            &mut self.normalized,
-                            out_half,
-                            t,
-                            model.eps,
-                        )
-                        .map_err(err)?;
-                    prestaged_half = true;
-                } else {
-                    let output: &CudaSlice<f32> = match which {
-                        BlockOut::Embedding => &self.embedding,
-                        BlockOut::Gdn => self.gdn.projected().expect("the forward ran"),
-                        BlockOut::Attention => self.attn_scratch.projected(),
-                        BlockOut::Ffn => &self.ffn_out,
-                    };
-                    self.q4
-                        .combine_norm(
-                            stream,
-                            Streams { rank: 0, ..g },
-                            &mut self.residual,
-                            output,
-                            inject,
-                            &w.norm,
-                            &mut self.normalized,
-                            t,
-                            model.eps,
-                        )
-                        .map_err(err)?;
-                }
-            }
-            None => self
-                .q4
-                .stream_norm(
-                    stream,
-                    g,
-                    &self.residual,
-                    &w.norm,
-                    &mut self.normalized,
-                    t,
-                    model.eps,
-                )
-                .map_err(err)?,
-        }
+        // What an earlier mixer staged and nothing read, had its pass failed.
+        self.gdn.set_input_staged(false);
+        self.index_staged = false;
+        self.moe.unstage_input();
+        let normed = self.normalize_streams(stream, model, w)?;
+        let prestaged_half = normed == Normed::InResidual;
         on("hc_norm", layer, &self.normalized);
         let inject = match &w.inject {
             None => Some(None),
@@ -393,9 +440,38 @@ impl Qwen4Pass {
                 .map_err(err)?,
         }
         on("hc_gate", layer, &self.gate);
-        self.q4
-            .mix_gate(stream, g, &self.normalized, &self.gate, &mut self.mixed, t)
-            .map_err(err)?;
+        match &self.wide {
+            Some(kernels) if normed == Normed::InResidual => {
+                let half = match reader {
+                    Reader::Gdn => {
+                        self.gdn.set_input_staged(true);
+                        self.gdn.half_stage_buf_mut()
+                    }
+                    Reader::Attention => {
+                        let half = self.half.as_mut().and_then(HalfStage::staged_mut);
+                        self.index_staged = half.is_some();
+                        half
+                    }
+                    Reader::Experts => self.moe.stage_input(),
+                    Reader::Head => None,
+                };
+                kernels.mix_gate(
+                    stream,
+                    g,
+                    &self.residual,
+                    &w.norm,
+                    &self.inv_rms,
+                    &self.gate,
+                    &mut self.mixed,
+                    half,
+                    t,
+                )
+            }
+            _ => self
+                .q4
+                .mix_gate(stream, g, &self.normalized, &self.gate, &mut self.mixed, t),
+        }
+        .map_err(err)?;
         on("hc_mixed", layer, &self.mixed);
         Ok(())
     }

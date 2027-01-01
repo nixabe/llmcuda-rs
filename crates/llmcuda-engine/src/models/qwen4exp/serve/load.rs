@@ -20,6 +20,7 @@ use super::sequence::Sequence;
 use crate::cache::buffer::Home;
 use crate::cache::residents::{Residents, Retention};
 use crate::cache::snapshots::{SnapshotArena, SnapshotArenaSize};
+use crate::sampling::HostRow;
 use crate::sampling::picker::end_tokens;
 use crate::serving::runtime::{RuntimeConfig, RuntimeError};
 
@@ -54,7 +55,8 @@ pub(crate) struct Qwen4ExpRuntime {
     /// one-row prefill pass.
     pub(super) batches: Vec<Qwen4Pass>,
     pub(super) sequences: HashMap<RequestId, Sequence>,
-    pub(super) host_logits: Vec<f32>,
+    /// A row of logits for a sampled or constrained sequence's choice.
+    pub(super) host_logits: HostRow<Device>,
     pub(super) scratch: Vec<(f32, u32)>,
     /// One pass's tokens, widened for the forward.
     pub(super) pass_tokens: Vec<u32>,
@@ -336,6 +338,7 @@ impl Qwen4ExpRuntime {
             None => None,
         };
         let vocab = config.vocab_size;
+        let host_logits = HostRow::new(Device::stream_device(&stream), vocab as usize)?;
         Ok(Self {
             ctx,
             stream,
@@ -344,7 +347,7 @@ impl Qwen4ExpRuntime {
             passes,
             batches,
             sequences: HashMap::with_capacity(runtime.max_batch * 4),
-            host_logits: vec![0.0; vocab as usize],
+            host_logits,
             scratch: Vec::with_capacity(vocab as usize),
             pass_tokens: Vec::with_capacity(
                 (widest * SERVING_GROUP_PASSES).max(MAX_BATCHED_DECODES),

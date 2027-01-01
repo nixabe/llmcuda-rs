@@ -8,7 +8,7 @@ use llmcuda_backend::{Backend, DeviceAddress};
 use llmcuda_cuda::Cuda;
 use llmcuda_model::config::LayerKind;
 
-use super::super::{Qwen4Error, err};
+use super::super::{Qwen4Error, err, recent};
 use super::model::Qwen4Model;
 use super::pass::Qwen4Pass;
 use super::{images, mtp_state};
@@ -185,14 +185,14 @@ impl Qwen4Pass {
             position: 0,
             max_seq,
             engram_history,
-            recent: Vec::new(),
+            recent: recent::room(model.window()),
             index,
             images: None,
             mtp: match model.has_mtp() {
                 true => Some(mtp_state::MtpState::new(stream, model)?),
                 false => None,
             },
-            held: Default::default(),
+            held: mtp_state::Held::new(model),
         };
         if model.has_mtp() {
             state.make_held(stream)?;

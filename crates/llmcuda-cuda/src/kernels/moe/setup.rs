@@ -105,6 +105,7 @@ impl MoeKernels {
                 stream,
                 if kq_fp16 { g.max_tokens * g.hidden } else { 0 },
             )?,
+            input_staged: false,
             ih: Cuda::alloc_zeros::<u16>(
                 stream,
                 if kq_fp16 {
@@ -239,11 +240,13 @@ impl MoeKernels {
 
     /// Whether a batch of this geometry's width, with routed stacks in
     /// `formats`, runs the narrow integer community kernels on a dispatch
-    /// table their quantizer lays flat
+    /// table their quantizer lays in pair order
     /// ([`MoeKqKernels::quantize_flat`]), so that
-    /// [`Self::route_and_dispatch`] builds none. The rule that and the
-    /// expert stage share: both stages on those kernels, and the scratch
-    /// their gate and up quantize into allocated.
+    /// [`Self::route_and_dispatch`] builds none past one token. (At one its
+    /// launch routes and builds in one, and what it built is laid over.) The
+    /// rule that and the expert stage share: both stages on those kernels,
+    /// the scratch their gate and up quantize into allocated, and a table of
+    /// a block a pair and a slot a token.
     pub(super) fn lays_flat_table(&self, buffers: &MoeBuffers, formats: [ExpertQuant; 3]) -> bool {
         let [gate, up, down] = formats;
         let g = self.geometry;
@@ -251,13 +254,14 @@ impl MoeKernels {
             return false;
         };
         !self.force_community
-            && g.max_tokens > 1
             && g.max_tokens < super::super::moe_kq::MIN_TOKENS
             && (gate.is_community() || up.is_community())
             && KqFormat::of(gate).is_some_and(|f| kq.lays_flat(f))
             && KqFormat::of(up).is_some_and(|f| kq.lays_flat(f))
             && KqFormat::of(down).is_some_and(KqFormat::has_down_gemv)
             && buffers.kq_x.as_ref().is_some_and(|x| x.width() == g.hidden)
-            && g.expert_block_capacity() >= g.max_flat_pairs()
+            && (g.max_flat_pairs()..=super::super::moe_kq::FLAT_BLOCKS)
+                .contains(&g.expert_block_capacity())
+            && g.max_tokens <= g.block_size
     }
 }

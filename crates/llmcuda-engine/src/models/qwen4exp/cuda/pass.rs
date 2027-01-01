@@ -11,11 +11,14 @@ use llmcuda_cuda::kernels::qwen4::Qwen4Kernels;
 use llmcuda_cuda::kernels::qwen4_attn;
 use llmcuda_cuda::kernels::qwen4_attn::MaskedAttention;
 use llmcuda_cuda::kernels::qwen4_step::{BATCH_SLOTS, Qwen4SelectKernels, Qwen4StepKernels};
+use llmcuda_cuda::kernels::qwen4_wide::Qwen4WideKernels;
 use llmcuda_model::config::LayerKind;
 
+use super::super::left::Left;
 use super::super::{Qwen4Error, err};
 use super::batch::{BatchHead, Greedy};
-use super::model::Qwen4Model;
+use super::layers::Logits;
+use super::model::{EngramTable, Qwen4Model};
 use super::state::Qwen4State;
 use super::widths::MIN_PARTIAL_ROWS;
 use crate::models::qwen35moe::block::attention::{
@@ -78,6 +81,14 @@ pub struct Qwen4Pass {
     pub(super) embedding: CudaSlice<f32>,
     pub(super) residual: CudaSlice<f32>,
     pub(super) normalized: CudaSlice<f32>,
+    /// What a wide pass keeps of the norm in place of `normalized`: a factor
+    /// a (position, stream) row ([`Qwen4WideKernels::combine_norm`]).
+    pub(super) inv_rms: CudaSlice<f32>,
+    /// Whether `half` holds the mixer's output for the next
+    /// [`Self::index`], which stages it otherwise.
+    pub(super) index_staged: bool,
+    /// The fused launches of a pass at tensor-core width.
+    pub(super) wide: Option<Qwen4WideKernels>,
     pub(super) bottleneck: CudaSlice<f32>,
     pub(super) inject: CudaSlice<f32>,
     pub(super) gate: CudaSlice<f32>,
@@ -138,6 +149,7 @@ pub struct Qwen4Pass {
     /// (`qwen4_cuda_kernels_differential.rs`).
     pub(super) mask_walk: qwen4_attn::Walk,
 
+    pub(super) host: HostRows,
     pub(super) engram_rows: CudaSlice<i32>,
     pub(super) engram_emb: CudaSlice<f32>,
     pub(super) engram_key: CudaSlice<f32>,
@@ -147,6 +159,8 @@ pub struct Qwen4Pass {
     pub(super) engram_normalized: CudaSlice<f32>,
     pub(super) engram_conv: CudaSlice<f32>,
     pub(super) greedy: Greedy,
+    /// What of [`Self::logits`] and [`Self::batch_logits`] the last run made.
+    pub(super) left: Left,
     /// A block output not yet added to the streams ([`Self::combine`]).
     pub(super) pending: Option<BlockOut>,
 
@@ -155,6 +169,33 @@ pub struct Qwen4Pass {
     /// `[tokens][wide]`. One float each without the block.
     pub(super) mtp_cols: CudaSlice<f32>,
     pub(super) mtp_h: CudaSlice<f32>,
+}
+
+/// What a pass uploads, on the host: with room for its widest run from the
+/// start, so that no run allocates.
+pub(super) struct HostRows {
+    /// Token ids, and the table rows a kernel gathers.
+    pub(super) ids: Vec<i32>,
+    /// The n-gram table rows the positions hash to, `heads` a position.
+    pub(super) table: Vec<u32>,
+    /// One position's window: its token and the ones before it.
+    pub(super) window: Vec<Option<u32>>,
+    /// Those table rows' floats, for a table the host reads.
+    pub(super) embedding: Vec<f32>,
+}
+
+impl HostRows {
+    fn new(tokens: usize, model: &Qwen4Model) -> Self {
+        let e = model.engram.as_ref();
+        let heads = e.map_or(0, |e| e.shape.heads);
+        let read_here = e.filter(|e| !matches!(e.table, EngramTable::Device(_)));
+        Self {
+            ids: Vec::with_capacity(tokens * heads.max(1)),
+            table: Vec::with_capacity(tokens * heads),
+            window: Vec::with_capacity(e.map_or(0, |e| e.config.ngram as usize)),
+            embedding: Vec::with_capacity(read_here.map_or(0, |e| tokens * e.shape.embedding())),
+        }
+    }
 }
 
 impl Qwen4Pass {
@@ -174,6 +215,9 @@ impl Qwen4Pass {
 
         let mut gdn =
             GdnBlock::new(ctx, GdnGeometry::from_config(config, tokens, model.eps)).map_err(err)?;
+        // The residual is the streams', and the combine adds the block's
+        // output to it.
+        gdn.set_residual_sum(false);
         // A wide pass's Q8_0 projections outside the attention block take
         // the fp16 tensor cores, not the integer ones: the Gated DeltaNet's
         // and, more to the point, the mixers', whose 8,192-wide input by a
@@ -319,6 +363,7 @@ impl Qwen4Pass {
             attention,
             attn_scratch: {
                 let mut sc = AttnScratch::new(stream, config, tokens).map_err(err)?;
+                sc.set_residual_sum(false);
                 if crate::models::qwen35moe::block::half::enabled_for(true)
                     && GdnBlock::uses_tensor_cores(tokens)
                     && model
@@ -338,6 +383,13 @@ impl Qwen4Pass {
             embedding: zeros(tokens * n)?,
             residual: zeros(tokens * wide)?,
             normalized: zeros(tokens * wide)?,
+            inv_rms: zeros(tokens * g.streams)?,
+            index_staged: false,
+            wide: if GdnBlock::uses_tensor_cores(tokens) && Qwen4WideKernels::serves(g) {
+                Some(Qwen4WideKernels::new(ctx).map_err(err)?)
+            } else {
+                None
+            },
             bottleneck: zeros(tokens * g.rank)?,
             inject: zeros(tokens * g.streams)?,
             gate: zeros(tokens * wide)?,
@@ -387,6 +439,7 @@ impl Qwen4Pass {
                 _ if MaskedAttention::lists(model.indexer) => qwen4_attn::Walk::Rows,
                 _ => qwen4_attn::Walk::Skip,
             },
+            host: HostRows::new(tokens, model),
             engram_rows: Cuda::alloc_zeros::<i32>(stream, (tokens * heads).max(1)).map_err(err)?,
             engram_emb: zeros((tokens * emb).max(1))?,
             engram_key: zeros(engram_wide.max(1))?,
@@ -396,6 +449,7 @@ impl Qwen4Pass {
             engram_normalized: zeros(engram_wide.max(1))?,
             engram_conv: zeros(engram_wide.max(1))?,
             greedy: Greedy::new(stream, 1)?,
+            left: Left::Nothing,
             pending: None,
             mtp_cols: zeros(if model.has_mtp() {
                 tokens * 2 * wide
@@ -516,9 +570,11 @@ impl Qwen4Pass {
         passes.map(of).sum()
     }
 
-    /// The logits of the last position of the last pass.
-    pub fn logits(&self) -> &CudaSlice<f32> {
-        &self.logits
+    /// The logits of the last position of the last run, if it made them: not
+    /// a piece that was not asked for any, a window or batched step, whose
+    /// rows are [`Self::row_logits`], or a run that failed.
+    pub fn logits(&self) -> Option<&CudaSlice<f32>> {
+        self.left.last().is_ok().then_some(&self.logits)
     }
 
     /// The hidden states the LM head reads, every position of the last pass:
@@ -537,7 +593,8 @@ impl Qwen4Pass {
         state: &mut Qwen4State,
         tokens: &[u32],
     ) -> Result<(), Qwen4Error> {
-        self.run_inner(stream, model, state, tokens, &mut |_, _, _| {}, true, true)
+        let quiet: Waypoint<'_> = &mut |_, _, _| {};
+        self.run_inner(stream, model, state, tokens, quiet, true, Logits::Last)
     }
 
     /// `tokens` — a whole number of [`Self::tokens`] — as that many
@@ -551,35 +608,44 @@ impl Qwen4Pass {
         state: &mut Qwen4State,
         tokens: &[u32],
     ) -> Result<(), Qwen4Error> {
-        let width = self.tokens;
-        if width == 0 || !tokens.len().is_multiple_of(width) {
-            return Err(err(format!(
-                "a group of {width}-position passes, got {} positions",
-                tokens.len()
-            )));
-        }
-        for pass in tokens.chunks(width) {
-            self.run(stream, model, state, pass)?;
-        }
-        Ok(())
+        self.run_piece(stream, model, state, tokens, true)
     }
 
-    /// A piece of a prompt, by [`Self::run`] or, of several passes,
-    /// [`Self::run_group`]. `_logits` says whether its last position's
-    /// logits are read, and is ignored: the HIP forward leaves out what only
-    /// they read, and this one runs every piece whole.
+    /// A piece of a prompt, as [`Self::run`] takes it or, of several
+    /// passes, [`Self::run_group`]. With `logits`, those of its last
+    /// position are left in [`Self::logits`]. Without, as for every piece
+    /// but a prompt's last, there are none, and what only they read is not
+    /// run: the head, and all of the last layer that neither the sequence
+    /// nor its MTP block keeps. The state is the same bits either way.
     pub fn run_piece(
         &mut self,
         stream: &Arc<CudaStream>,
         model: &Qwen4Model,
         state: &mut Qwen4State,
         tokens: &[u32],
-        _logits: bool,
+        logits: bool,
     ) -> Result<(), Qwen4Error> {
-        if tokens.len() > self.tokens {
-            self.run_group(stream, model, state, tokens)
-        } else {
-            self.run(stream, model, state, tokens)
+        self.left = Left::Nothing;
+        let width = self.tokens;
+        if tokens.len() > width && !tokens.len().is_multiple_of(width) {
+            return Err(err(format!(
+                "a group of {width}-position passes, got {} positions",
+                tokens.len()
+            )));
+        }
+        let mut left = tokens;
+        loop {
+            let (piece, after) = left.split_at(left.len().min(width));
+            let wanted = match logits && after.is_empty() {
+                true => Logits::Last,
+                false => Logits::Nothing,
+            };
+            let quiet: Waypoint<'_> = &mut |_, _, _| {};
+            self.run_inner(stream, model, state, piece, quiet, true, wanted)?;
+            if after.is_empty() {
+                return Ok(());
+            }
+            left = after;
         }
     }
 
@@ -610,6 +676,6 @@ impl Qwen4Pass {
         tokens: &[u32],
         on: Waypoint<'_>,
     ) -> Result<(), Qwen4Error> {
-        self.run_inner(stream, model, state, tokens, on, false, true)
+        self.run_inner(stream, model, state, tokens, on, false, Logits::Last)
     }
 }

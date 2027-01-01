@@ -19,10 +19,12 @@ impl GdnBlock {
         stream: &Arc<CudaStream>,
         w: &GdnLayerWeights,
         tc: Option<&GdnLayerInt8>,
+        hidden: &CudaSlice<f32>,
         s: &mut Scratch,
         tokens: usize,
     ) -> Result<(), GdnBlockError> {
         let g = self.geometry;
+        let staged = std::mem::take(&mut self.input_staged) && w.input_norm.is_none();
         let wide = self.takes_tensor_cores(tokens);
         let qkv_i8 = tc.and_then(|t| t.qkv_opt());
         let gate_i8 = tc.and_then(|t| t.gate_opt());
@@ -30,10 +32,11 @@ impl GdnBlock {
         if wide && self.half.is_some() {
             let qkv_hw = gdn_half_weight(qkv_i8, w.qkv.as_ref(), w.qkv_fmt);
             let gate_hw = gdn_half_weight(gate_i8, w.gate.as_ref(), w.gate_fmt);
-            if (qkv_hw.is_some() || gate_hw.is_some())
+            if !staged
+                && (qkv_hw.is_some() || gate_hw.is_some())
                 && let Some(h) = self.half.as_mut()
             {
-                h.stage(stream, &s.normed, tokens * g.hidden)
+                h.stage(stream, w.normed(hidden, &s.normed), tokens * g.hidden)
                     .map_err(GdnBlockError::Half)?;
             }
             match (qkv_hw, self.half.as_mut()) {
@@ -43,7 +46,7 @@ impl GdnBlock {
                 _ => self.project(
                     stream,
                     w.qkv_projection()?,
-                    &s.normed,
+                    w.normed(hidden, &s.normed),
                     &mut s.qkv,
                     g.hidden,
                     g.conv_dim(),
@@ -57,7 +60,7 @@ impl GdnBlock {
                 _ => self.project(
                     stream,
                     w.gate_projection()?,
-                    &s.normed,
+                    w.normed(hidden, &s.normed),
                     &mut s.z,
                     g.hidden,
                     g.value_dim(),
@@ -69,7 +72,7 @@ impl GdnBlock {
 
         if wide {
             if qkv_i8.is_some() || gate_i8.is_some() {
-                self.quantize_activations(stream, &s.normed, tokens, g.hidden)?;
+                self.quantize_activations(stream, w.normed(hidden, &s.normed), tokens, g.hidden)?;
             }
             if let Some((wq, ws)) = qkv_i8 {
                 self.project_staged(stream, wq, ws, &mut s.qkv, g.hidden, g.conv_dim(), tokens)?;
@@ -77,7 +80,7 @@ impl GdnBlock {
                 self.project(
                     stream,
                     w.qkv_projection()?,
-                    &s.normed,
+                    w.normed(hidden, &s.normed),
                     &mut s.qkv,
                     g.hidden,
                     g.conv_dim(),
@@ -90,7 +93,7 @@ impl GdnBlock {
                 self.project(
                     stream,
                     w.gate_projection()?,
-                    &s.normed,
+                    w.normed(hidden, &s.normed),
                     &mut s.z,
                     g.hidden,
                     g.value_dim(),
@@ -105,7 +108,7 @@ impl GdnBlock {
                 stream,
                 (qkv_q, qkv_s, &mut s.qkv, g.conv_dim()),
                 (gate_q, gate_s, &mut s.z, g.value_dim()),
-                &s.normed,
+                w.normed(hidden, &s.normed),
                 g.hidden,
                 tokens,
             )?;
@@ -116,7 +119,7 @@ impl GdnBlock {
                 stream,
                 wq,
                 ws,
-                &s.normed,
+                w.normed(hidden, &s.normed),
                 None,
                 &mut s.qkv,
                 g.hidden,
@@ -127,7 +130,7 @@ impl GdnBlock {
             self.project(
                 stream,
                 w.qkv_projection()?,
-                &s.normed,
+                w.normed(hidden, &s.normed),
                 &mut s.qkv,
                 g.hidden,
                 g.conv_dim(),
@@ -139,7 +142,7 @@ impl GdnBlock {
                 stream,
                 wq,
                 ws,
-                &s.normed,
+                w.normed(hidden, &s.normed),
                 None,
                 &mut s.z,
                 g.hidden,
@@ -150,7 +153,7 @@ impl GdnBlock {
             self.project(
                 stream,
                 w.gate_projection()?,
-                &s.normed,
+                w.normed(hidden, &s.normed),
                 &mut s.z,
                 g.hidden,
                 g.value_dim(),
@@ -183,8 +186,10 @@ impl GdnBlock {
                 self.half.as_mut(),
             ) {
                 (Some(hw), Some(h)) => {
-                    h.stage(stream, &s.final_output, tokens * g.value_dim())
-                        .map_err(GdnBlockError::Half)?;
+                    if !staged {
+                        h.stage(stream, &s.final_output, tokens * g.value_dim())
+                            .map_err(GdnBlockError::Half)?;
+                    }
                     h.project(
                         stream,
                         hw,
@@ -205,9 +210,7 @@ impl GdnBlock {
                     tokens,
                 )?,
             }
-            self.layer_ops
-                .add(stream, &s.projected, hidden, out, tokens * g.hidden)?;
-            return Ok(());
+            return self.add_residual(stream, s, hidden, out, tokens);
         }
 
         if wide {
@@ -235,13 +238,11 @@ impl GdnBlock {
                     tokens,
                 )?;
             }
-            self.layer_ops
-                .add(stream, &s.projected, hidden, out, tokens * g.hidden)?;
-            return Ok(());
+            return self.add_residual(stream, s, hidden, out, tokens);
         }
 
         if let Some((wq, ws)) = out_i8 {
-            if fuse_residual_narrow {
+            if fuse_residual_narrow && self.residual_sum {
                 self.project_split_add(
                     stream,
                     wq,
@@ -278,33 +279,73 @@ impl GdnBlock {
                 tokens,
             )?;
         }
-        self.layer_ops
-            .add(stream, &s.projected, hidden, out, tokens * g.hidden)?;
+        self.add_residual(stream, s, hidden, out, tokens)
+    }
+
+    /// `out = hidden + projected`, where the caller reads it
+    /// ([`Self::set_residual_sum`]).
+    fn add_residual(
+        &self,
+        stream: &Arc<CudaStream>,
+        s: &Scratch,
+        hidden: &CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        tokens: usize,
+    ) -> Result<(), GdnBlockError> {
+        if self.residual_sum {
+            let n = tokens * self.geometry.hidden;
+            self.layer_ops.add(stream, &s.projected, hidden, out, n)?;
+        }
         Ok(())
     }
 
-    /// The output norm, its SwiGLU and the output projection's activation
-    /// quantization in one launch, when this block is set up for it.
+    /// The output norm, its gate and the output projection's operand in one
+    /// launch, when this block is set up for it: int8 for `silu(z)` on the
+    /// integer tensor cores, fp16 for `sigmoid(z)` on the fp16 ones.
     ///
-    /// `Ok(true)` means the int8 operand [`Self::project_staged`] reads is
+    /// `Ok(true)` means the operand [`Self::project_out_residual`] reads is
     /// staged and `core_norm` and `final_output` were **not** written;
     /// `Ok(false)` means nothing was launched and the caller runs the norm
-    /// and the staging itself. It stands down for the fp16 projection path,
-    /// whose operand is not int8, and when turned off
-    /// ([`Self::set_fused_tail`]).
-    pub(super) fn norm_swiglu_staged(
+    /// and the staging itself. It stands down for the other two pairings,
+    /// for an output projection with no weight on that path, and when turned
+    /// off ([`Self::set_fused_tail`]).
+    pub(super) fn norm_gate_staged(
         &mut self,
         stream: &Arc<CudaStream>,
         w: &GdnLayerWeights,
+        tc: Option<&GdnLayerInt8>,
         s: &Scratch,
         tokens: usize,
     ) -> Result<bool, GdnBlockError> {
-        // The fused form quantizes `silu(z) * norm`; the sigmoid gate takes
-        // the two-launch path.
-        if !self.fused_tail || self.half.is_some() || self.geometry.sigmoid_gate {
+        let g = self.geometry;
+        let out_i8 = tc.and_then(|t| t.out_opt());
+        if !self.fused_tail {
             return Ok(false);
         }
-        let g = self.geometry;
+        if let Some(h) = self.half.as_mut() {
+            let (Some(kernels), Some(_), Some(staged)) = (
+                &self.sigmoid_half,
+                gdn_half_weight(out_i8, w.out.as_ref(), w.out_fmt),
+                h.staged_mut(),
+            ) else {
+                return Ok(false);
+            };
+            kernels
+                .norm_sigmoid_half(
+                    stream,
+                    &s.core,
+                    &w.ssm_norm,
+                    &s.z,
+                    staged,
+                    tokens * g.value_heads,
+                    g.rms_eps,
+                )
+                .map_err(GdnBlockError::Qwen4)?;
+            return Ok(true);
+        }
+        if g.sigmoid_gate || out_i8.is_none() {
+            return Ok(false);
+        }
         self.ensure_xq(stream, tokens, g.value_dim())?;
         let (q, sc) = self.xq.as_mut().expect("just allocated");
         Ok(self.layer_ops.rms_norm_swiglu_quantize(

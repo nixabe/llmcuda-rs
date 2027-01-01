@@ -12,7 +12,8 @@
 // `dp4a` where it has one and an activation is rounded at 2^-21 of its
 // block's largest where its is rounded at 2^-7. Twenty-two is the most at
 // which the eight weights a thread sums at once stay inside an int for
-// every format (8 * 127 * 2^21 < 2^31). At sixteen bits the kernels were a
+// every format (8 * 127 * 2^21 < 2^31; IQ4_XS sums sixteen, whose planes are
+// combined in fp32, `kq_value_wide`). At sixteen bits the kernels were a
 // tenth faster and their error fifty times the fp32 kernels', enough to
 // fail the gate's relative bound on an output near zero. The integer sums
 // are exact; a row's value is their combination in fp32.
@@ -58,6 +59,12 @@ __device__ __forceinline__ KqSum kq_dot4(
 // unsigned because the high one alone need not.
 __device__ __forceinline__ float kq_value(KqSum s) {
     return (float)(int)(((unsigned int)s.h << 16) + ((unsigned int)s.m << 8) + (unsigned int)s.l);
+}
+
+// The same of twice the weights, whose value can pass 2^31: its high plane's
+// part and its lower two's, each exact as an int, combined in fp32.
+__device__ __forceinline__ float kq_value_wide(KqSum s) {
+    return __fmaf_rn((float)s.h, 65536.0f, (float)(s.m * 256 + s.l));
 }
 
 // A small non-negative integer as a float without an int-to-float

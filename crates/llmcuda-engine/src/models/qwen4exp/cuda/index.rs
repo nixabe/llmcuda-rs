@@ -40,11 +40,14 @@ impl Qwen4Pass {
             Some(_) => Indexer { rope_dim: 0, ..ix },
             None => ix,
         };
+        let index_staged = std::mem::take(&mut self.index_staged);
         // One rounding of the mixed residual to fp16 serves the keys here
         // and the queries below.
         let staged = match (&mut self.half, w.k_proj.half(), w.q_proj.half()) {
             (Some(half), Some(k), Some(_)) => {
-                half.stage(stream, &self.mixed, t * n).map_err(err)?;
+                if !index_staged {
+                    half.stage(stream, &self.mixed, t * n).map_err(err)?;
+                }
                 half.project(stream, k, &mut self.index_keys, n, ix.dim, t)
                     .map_err(err)?;
                 true

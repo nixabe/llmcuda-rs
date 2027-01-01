@@ -109,11 +109,23 @@ fn prefill_then_steps_match_the_reference() {
             prefill_pass
                 .run(&stream, &model, &mut state, &tokens[..prefill])
                 .expect("the prefill runs");
-            Hip::copy_to_host(&stream, prefill_pass.logits(), 0, &mut got).expect("read back");
+            Hip::copy_to_host(
+                &stream,
+                prefill_pass.logits().expect("the run's logits"),
+                0,
+                &mut got,
+            )
+            .expect("read back");
         } else {
             step.run(&stream, &model, &mut state, &tokens[end - 1..end])
                 .expect("the step runs");
-            Hip::copy_to_host(&stream, step.logits(), 0, &mut got).expect("read back");
+            Hip::copy_to_host(
+                &stream,
+                step.logits().expect("the run's logits"),
+                0,
+                &mut got,
+            )
+            .expect("read back");
         }
         Hip::synchronize(&stream).expect("the device finishes");
 
@@ -125,7 +137,13 @@ fn prefill_then_steps_match_the_reference() {
             .run(&stream, &model, &mut fresh, &tokens[..end])
             .expect("the pass runs");
         let mut one = vec![0.0f32; vocab];
-        Hip::copy_to_host(&stream, whole.logits(), 0, &mut one).expect("read back");
+        Hip::copy_to_host(
+            &stream,
+            whole.logits().expect("the run's logits"),
+            0,
+            &mut one,
+        )
+        .expect("read back");
         Hip::synchronize(&stream).expect("the device finishes");
         let carried = compare(&got, &one);
 
@@ -281,7 +299,13 @@ fn an_alternate_table_is_the_one_read() {
         pass.run(&stream, &model, &mut state, &tokens)
             .expect("the pass runs");
         let mut out = vec![0.0f32; model.config().vocab_size as usize];
-        Hip::copy_to_host(&stream, pass.logits(), 0, &mut out).expect("read back");
+        Hip::copy_to_host(
+            &stream,
+            pass.logits().expect("the run's logits"),
+            0,
+            &mut out,
+        )
+        .expect("read back");
         out
     };
     let own = logits(None);
@@ -334,11 +358,23 @@ fn a_q8_0_cache_tracks_the_reference() {
             if end == prefill {
                 pass.run(&stream, &model, &mut state, &tokens[..prefill])
                     .expect("the prefill runs");
-                Hip::copy_to_host(&stream, pass.logits(), 0, &mut got).expect("read back");
+                Hip::copy_to_host(
+                    &stream,
+                    pass.logits().expect("the run's logits"),
+                    0,
+                    &mut got,
+                )
+                .expect("read back");
             } else {
                 step.run(&stream, &model, &mut state, &tokens[end - 1..end])
                     .expect("the step runs");
-                Hip::copy_to_host(&stream, step.logits(), 0, &mut got).expect("read back");
+                Hip::copy_to_host(
+                    &stream,
+                    step.logits().expect("the run's logits"),
+                    0,
+                    &mut got,
+                )
+                .expect("read back");
             }
             Hip::synchronize(&stream).expect("the device finishes");
             out.push(got);
@@ -426,11 +462,11 @@ fn host_resident_experts_change_nothing() {
         };
         pass.run(&stream, &model, &mut state, &tokens[..wide])
             .expect("the pass runs");
-        read(pass.logits());
+        read(pass.logits().expect("the run's logits"));
         for p in wide..tokens.len() {
             step.run(&stream, &model, &mut state, &tokens[p..=p])
                 .expect("the step runs");
-            read(step.logits());
+            read(step.logits().expect("the run's logits"));
         }
         out
     };
@@ -503,12 +539,12 @@ fn a_group_is_its_passes_one_after_another() {
             }
             .expect("the passes run");
             at += passes * wide;
-            out.push((at, read(pass.logits())));
+            out.push((at, read(pass.logits().expect("the run's logits"))));
         }
         for p in at..tokens.len() {
             step.run(&stream, &model, &mut state, &tokens[p..=p])
                 .expect("the step runs");
-            out.push((p + 1, read(step.logits())));
+            out.push((p + 1, read(step.logits().expect("the run's logits"))));
         }
         outputs.push(out);
     }
@@ -559,7 +595,10 @@ fn a_piece_without_logits_leaves_the_same_state() {
         (true, 6, "the device"),
     ];
     for (mtp, host_layers, home) in cases {
-        let loaded = Qwen4Model::load_serving(
+        if mtp && !qwen4_common::has_mtp(&file) {
+            return;
+        }
+        let model = Qwen4Model::load_serving(
             &ctx,
             &stream,
             &file,
@@ -567,15 +606,8 @@ fn a_piece_without_logits_leaves_the_same_state() {
             None,
             host_layers,
             mtp,
-        );
-        let model = match loaded {
-            Ok(model) => model,
-            Err(error) if mtp => {
-                println!("SKIPPED with the MTP block, which does not load: {error}");
-                return;
-            }
-            Err(error) => panic!("the model loads: {error}"),
-        };
+        )
+        .expect("the model loads");
         let vocab = model.config().vocab_size as usize;
         let ix = model.indexer();
         // Rows a pass, and passes a piece: groups past the last position
@@ -626,7 +658,10 @@ fn a_piece_without_logits_leaves_the_same_state() {
                 pass.run_piece(&stream, &model, &mut state, &piece, every_piece || last)
                     .expect("the piece runs");
                 if last {
-                    out.push(("the prompt's last position", read(pass.logits())));
+                    out.push((
+                        "the prompt's last position",
+                        read(pass.logits().expect("the run's logits")),
+                    ));
                 }
             }
             let (_, step) = passes.last_mut().expect("the one-row pass");
@@ -634,15 +669,20 @@ fn a_piece_without_logits_leaves_the_same_state() {
                 for link in 0..2 {
                     step.draft(&stream, &model, &mut state, token(depth + link), link)
                         .expect("the link runs");
-                    out.push(("a draft", read(step.logits())));
+                    out.push(("a draft", read(step.logits().expect("the run's logits"))));
                 }
                 step.end_draft(&stream, &mut state).expect("the chain ends");
             }
             for p in depth..max_seq {
                 step.run(&stream, &model, &mut state, &[token(p)])
                     .expect("the step runs");
-                out.push(("a step", read(step.logits())));
+                out.push(("a step", read(step.logits().expect("the run's logits"))));
             }
+            // This forward has no batched step, and one it refuses is the
+            // last run all the same.
+            step.run_batch(&stream, &model, &mut [&mut state], &[token(depth)])
+                .expect_err("a batched step");
+            assert!(step.logits().is_none(), "an earlier step's logits");
             out
         };
         let whole = run(true);
@@ -729,11 +769,11 @@ fn a_rewound_sequence_continues_as_it_did() {
         for at in 0..6 {
             step.run(&stream, &model, state, &tail[at..=at])
                 .expect("the step runs");
-            out.push(read(step.logits()));
+            out.push(read(step.logits().expect("the run's logits")));
         }
         pass.run(&stream, &model, state, &tail[6..])
             .expect("the pass runs");
-        out.push(read(pass.logits()));
+        out.push(read(pass.logits().expect("the run's logits")));
         out
     };
     let first = follow(&mut state, 101);
@@ -788,26 +828,17 @@ fn a_window_and_a_draft_chain_leave_a_sequence_as_steps_do() {
     let Some(file) = qwen4_common::model() else {
         return;
     };
+    if !qwen4_common::has_mtp(&file) {
+        return;
+    }
     let Ok(ctx) = Hip::open(0) else {
         println!("SKIPPED: no HIP device");
         return;
     };
     let (file, stream) = (Arc::new(file), Hip::default_stream(&ctx));
-    let model = match Qwen4Model::load_serving(
-        &ctx,
-        &stream,
-        &file,
-        EngramPlacement::Mapped,
-        None,
-        4,
-        true,
-    ) {
-        Ok(model) => model,
-        Err(error) => {
-            println!("SKIPPED: the MTP block does not load: {error}");
-            return;
-        }
-    };
+    let placement = EngramPlacement::Mapped;
+    let model = Qwen4Model::load_serving(&ctx, &stream, &file, placement, None, 4, true)
+        .expect("the model and its MTP block load");
     let vocab = model.config().vocab_size as usize;
     let wide = 32;
     let token = |i: u32, salt: u32| (i * 7919 + salt) % 150_000;
@@ -840,7 +871,7 @@ fn a_window_and_a_draft_chain_leave_a_sequence_as_steps_do() {
         for link in 0..3 {
             step.draft(&stream, &model, state, fed, link)
                 .expect("the link runs");
-            out.push(read(step.logits(), 0));
+            out.push(read(step.logits().expect("the run's logits"), 0));
             fed = argmax(&out[link]);
         }
         step.end_draft(&stream, state).expect("the chain ends");
@@ -863,7 +894,7 @@ fn a_window_and_a_draft_chain_leave_a_sequence_as_steps_do() {
     for at in 0..4 {
         step.run(&stream, &model, &mut state, &window[at..=at])
             .expect("the step runs");
-        by_step.push(read(step.logits(), 0));
+        by_step.push(read(step.logits().expect("the run's logits"), 0));
     }
     let after_steps = chain(&mut step, &mut state, next);
     let again = chain(&mut step, &mut state, next);
@@ -877,7 +908,7 @@ fn a_window_and_a_draft_chain_leave_a_sequence_as_steps_do() {
     state.hold(&stream).expect("held");
     four.run(&stream, &model, &mut state, &window)
         .expect("the plain pass runs");
-    let plain = read(four.logits(), 0);
+    let plain = read(four.logits().expect("the run's logits"), 0);
     state.take_back(&stream).expect("taken back");
     state.hold(&stream).expect("held");
     four.run_rows(&stream, &model, &mut state, &window)

@@ -208,7 +208,7 @@ One machine: Radeon RX 9070 (`gfx1201`, 16 GiB), Windows 11, driver
 
 | | |
 | --- | --- |
-| Conformance | Every `conformance` check but the library GEMM's — device, buffers, kernel launch, events, graph capture — and ten tests of the backend's own pass (twelve consecutive runs without a failure when there were eight; the two since are a small upload and carved buffers) |
+| Conformance | Every `conformance` check but the library GEMM's — device, buffers, kernel launch, events, graph capture — and ten tests of the backend's own pass (twelve consecutive runs without a failure when there were eight; the two since are a small upload and carved buffers). What a page-locked buffer does when the runtime will not say that a copy is over was not seen here: a runtime of the tests' own stands in for it, on any Unix machine (`backend/host_tests.rs`) |
 | Dialect | Every coordinate axis, a shared-memory reduction across `__syncthreads`, and each wave shuffle match a host computation |
 | Wavefront | 32 lanes — the width the CUDA kernels' reductions are written for |
 | Compile | About 0.1 s for the conformance kernels |

@@ -392,9 +392,11 @@ impl GatedAttentionBlock {
             t,
         )?;
 
-        // 12. Residual.
-        k.ops
-            .add(stream, hidden_state, &sc.projected, out, t * self.hidden)?;
+        // 12. Residual, where the caller reads it.
+        if sc.residual_sum {
+            k.ops
+                .add(stream, hidden_state, &sc.projected, out, t * self.hidden)?;
+        }
         Ok(())
     }
 }

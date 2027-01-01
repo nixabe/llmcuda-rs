@@ -40,14 +40,21 @@ pub fn iq4_codes(qs: &[u8; QK4_NL / 2]) -> [i8; QK4_NL] {
 /// `ggml/src/ggml-quants.c`: every element is the block's fp16 scale times
 /// its table value, in fp32.
 pub fn dequantize_row_iq4_nl(bytes: &[u8]) -> Result<Vec<f32>, BlockSizeError> {
-    whole_blocks(bytes, BLOCK_IQ4_NL_BYTES, "iq4_nl row")?;
     let mut out = Vec::with_capacity(bytes.len() / BLOCK_IQ4_NL_BYTES * QK4_NL);
+    append_row_iq4_nl(bytes, &mut out)?;
+    Ok(out)
+}
+
+/// [`dequantize_row_iq4_nl`] onto the end of `out`, which allocates nothing
+/// while `out` has room.
+pub fn append_row_iq4_nl(bytes: &[u8], out: &mut Vec<f32>) -> Result<(), BlockSizeError> {
+    whole_blocks(bytes, BLOCK_IQ4_NL_BYTES, "iq4_nl row")?;
     for block in bytes.as_chunks::<BLOCK_IQ4_NL_BYTES>().0 {
         let d = f16::from_bits(u16::from_le_bytes([block[0], block[1]])).to_f32();
         let codes = iq4_codes(block[2..].try_into().expect("16 index bytes"));
         out.extend(codes.iter().map(|&c| d * f32::from(c)));
     }
-    Ok(out)
+    Ok(())
 }
 
 /// The eight sub-block scales of one IQ4_XS superblock, `d * (ls - 32)` with

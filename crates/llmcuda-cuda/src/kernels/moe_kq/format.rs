@@ -96,6 +96,8 @@ pub(crate) struct KqShape {
     pub intermediate: i32,
     /// Dispatch blocks the tables hold: the grid's second axis.
     pub expert_blocks: u32,
+    /// Experts a stack holds.
+    pub experts: i32,
 }
 
 /// The dispatch tables a launch reads.

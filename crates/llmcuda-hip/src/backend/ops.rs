@@ -388,7 +388,9 @@ impl Backend for Hip {
             ptr: ptr.cast::<u8>(),
             bytes,
             len,
+            contents: HostContents::unwritten(),
             event,
+            untracked: AtomicBool::new(false),
             marker: PhantomData,
         })
     }
@@ -406,6 +408,7 @@ impl Backend for Hip {
             // initialized.
             unsafe { buffer.ptr.write_bytes(0, buffer.bytes) };
         }
+        buffer.contents.written();
         Ok(buffer)
     }
 
@@ -415,17 +418,30 @@ impl Backend for Hip {
     }
 
     fn host_slice<T: Element>(buffer: &HipHostBuffer<T>) -> Result<&[T], HipError> {
-        Self::synchronize_event(&buffer.event)?;
+        buffer.settle()?;
+        buffer.clear_if_unwritten();
         // SAFETY: the allocation is `len * size_of::<T>()` bytes, page
-        // aligned, live as long as `buffer`, and every bit pattern is a
-        // valid `Element`. Every copy recorded against the buffer has run.
+        // aligned, live as long as `buffer`, all of them written, and every
+        // bit pattern is a valid `Element`. Every copy recorded against the
+        // buffer has run.
         Ok(unsafe { core::slice::from_raw_parts(buffer.base(), buffer.len) })
     }
 
     fn host_slice_mut<T: Element>(buffer: &mut HipHostBuffer<T>) -> Result<&mut [T], HipError> {
-        Self::synchronize_event(&buffer.event)?;
+        buffer.settle()?;
+        buffer.clear_if_unwritten();
         // SAFETY: as `host_slice`, through the exclusive borrow.
         Ok(unsafe { core::slice::from_raw_parts_mut(buffer.base(), buffer.len) })
+    }
+
+    fn host_fill<T: Element>(buffer: &mut HipHostBuffer<T>, values: &[T]) -> Result<(), HipError> {
+        assert_eq!(values.len(), buffer.len, "host_fill: the whole buffer");
+        buffer.settle()?;
+        // SAFETY: both are `len` elements, and the buffer's are its own:
+        // every copy recorded against it has run.
+        unsafe { (buffer.base()).copy_from_nonoverlapping(values.as_ptr(), values.len()) };
+        buffer.contents.written();
+        Ok(())
     }
 
     #[inline(always)]
@@ -496,6 +512,7 @@ impl Backend for Hip {
         }
         let raw = stream.submit()?;
         src.order_before(stream, raw)?;
+        src.clear_if_unwritten();
         // SAFETY: the source range was checked above and stays allocated
         // until the buffer drops, which waits for this copy; the
         // destination is the caller's contract.
@@ -530,6 +547,10 @@ impl Backend for Hip {
         }
         let raw = stream.submit()?;
         dst.order_before(stream, raw)?;
+        let whole = bytes == dst.bytes;
+        if !whole {
+            dst.clear_if_unwritten();
+        }
         // SAFETY: as `copy_from_pinned_raw`, with the roles exchanged; the
         // buffer is borrowed exclusively, so nothing reads the range
         // through it until `host_slice` has waited for this copy.
@@ -542,7 +563,11 @@ impl Backend for Hip {
                 raw,
             )
         })?;
-        dst.order_after(stream, raw)
+        dst.order_after(stream, raw)?;
+        if whole {
+            dst.contents.written();
+        }
+        Ok(())
     }
 
     fn compile(device: &Arc<HipDevice>, source: &str, name: &str) -> Result<HipImage, String> {

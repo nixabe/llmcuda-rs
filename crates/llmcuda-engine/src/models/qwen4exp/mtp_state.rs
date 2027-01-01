@@ -14,6 +14,7 @@ use super::device::Device;
 use super::device::{Buffer, Stream};
 use llmcuda_backend::Backend;
 
+use super::super::recent;
 use super::{Qwen4Error, Qwen4Model, Qwen4State, err};
 
 /// A sequence's MTP state besides the block's caches.
@@ -31,11 +32,21 @@ pub(super) struct MtpState {
 
 /// What [`Qwen4State::hold`] kept: the carried buffers, the position and
 /// the n-gram window.
-#[derive(Default)]
 pub(super) struct Held {
     buffers: Vec<Buffer<f32>>,
     position: usize,
     recent: Vec<u32>,
+}
+
+impl Held {
+    /// Nothing held yet, of one of `model`'s sequences.
+    pub(super) fn new(model: &Qwen4Model) -> Self {
+        Self {
+            buffers: Vec::new(),
+            position: 0,
+            recent: recent::room(model.window()),
+        }
+    }
 }
 
 impl MtpState {

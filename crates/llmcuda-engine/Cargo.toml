@@ -161,6 +161,10 @@ name = "bench_qwen4"
 required-features = ["cuda"]
 
 [[bin]]
+name = "bench_qwen4_read"
+required-features = ["cuda"]
+
+[[bin]]
 name = "bench_qwen4_hip"
 required-features = ["hip"]
 
@@ -524,6 +528,10 @@ required-features = ["cuda"]
 
 [[test]]
 name = "qwen4_mtp"
+required-features = ["cuda"]
+
+[[test]]
+name = "qwen4_pieces"
 required-features = ["cuda"]
 
 [[test]]

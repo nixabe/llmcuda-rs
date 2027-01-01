@@ -132,6 +132,16 @@ __device__ __forceinline__ int q4r_window_block_mask(
     return tail_block + (int)(Q4R_BLOCKS * (i - list_steps)) + b;
 }
 
+// `2^x` as the one instruction it is here. `exp2f` halves and squares around
+// it for results below the smallest normal, and this flushes those, a weight
+// under 1e-38 of its row's largest, to zero; over every other float from zero
+// down the two are the same bits.
+__device__ __forceinline__ float q4r_ex2(float x) {
+    float y;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
+}
+
 // One head's sixteen scores of a window into probabilities against the
 // running maximum, in place; the rescale of what the head has summed.
 __device__ __forceinline__ float q4r_softmax(
@@ -144,9 +154,9 @@ __device__ __forceinline__ float q4r_softmax(
     window_max = fmaxf(window_max, __shfl_xor_sync(0xffffffff, window_max, 8));
     window_max = fmaxf(window_max, __shfl_xor_sync(0xffffffff, window_max, 16));
     float next_max = fmaxf(maximum, window_max);
-    float correction = maximum == neg_inf() ? 0.0f : exp2f(maximum - next_max);
-    a = live_a ? exp2f(a - next_max) : 0.0f;
-    b = live_b ? exp2f(b - next_max) : 0.0f;
+    float correction = maximum == neg_inf() ? 0.0f : q4r_ex2(maximum - next_max);
+    a = live_a ? q4r_ex2(a - next_max) : 0.0f;
+    b = live_b ? q4r_ex2(b - next_max) : 0.0f;
     float sum = a + b;
     sum += __shfl_xor_sync(0xffffffff, sum, 4);
     sum += __shfl_xor_sync(0xffffffff, sum, 8);

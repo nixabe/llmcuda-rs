@@ -72,7 +72,7 @@ use llmcuda_model::config::{KvCacheType, KvCacheTypes};
 use llmcuda_model::{EngramConfig, ModelConfig};
 
 pub use super::EngramPlacement;
-use super::left::Left;
+use super::left::{self, Left};
 use super::{Qwen4Error, err, recent};
 use crate::device::hip as device;
 use crate::models::qwen35moe::vision::hip as vision;

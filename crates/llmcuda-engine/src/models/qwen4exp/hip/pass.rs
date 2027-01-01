@@ -10,7 +10,7 @@ use llmcuda_model::config::LayerKind;
 
 use super::{
     Left, Logits, MAX_GROUP, MMA_MIN_EXPERT_POSITIONS, Profile, Qwen4Error, Qwen4Model, Qwen4Pass,
-    Qwen4State, Run, Scratch, Waypoint, err, recent,
+    Qwen4State, Run, Scratch, Waypoint, err, left, recent,
 };
 
 impl Qwen4Pass {
@@ -89,7 +89,8 @@ impl Qwen4Pass {
     }
 
     /// A decode step of several sequences: refused, as
-    /// [`Self::enable_batch`] is.
+    /// [`Self::enable_batch`] is, and leaves no logits, as any run that
+    /// fails.
     pub fn run_batch(
         &mut self,
         _stream: &Arc<HipStream>,
@@ -97,6 +98,7 @@ impl Qwen4Pass {
         _states: &mut [&mut Qwen4State],
         _tokens: &[u32],
     ) -> Result<(), Qwen4Error> {
+        self.left = Left::Nothing;
         Err(err(
             "this build's qwen4exp forward steps one sequence a pass",
         ))
@@ -207,6 +209,16 @@ impl Qwen4Pass {
             state.make_held(stream)?;
         }
         Ok(state)
+    }
+
+    /// That `model` has the vocabulary this pass's logits were made for.
+    pub(super) fn fits(&self, model: &Qwen4Model) -> Result<(), Qwen4Error> {
+        let vocab = model.config.vocab_size;
+        left::made_for(self.logits.len(), 1, vocab)?;
+        match &self.row_logits {
+            Some(rows) => left::made_for(rows.len(), self.tokens, vocab),
+            None => Ok(()),
+        }
     }
 
     /// The logits of the last position of the last run, if it made them: not
@@ -351,6 +363,7 @@ impl Qwen4Pass {
         logits: Logits,
     ) -> Result<(), Qwen4Error> {
         self.left = Left::Nothing;
+        self.fits(model)?;
         let t = self.tokens;
         let group = tokens.len() / t;
         if group == 0 || !tokens.len().is_multiple_of(t) {

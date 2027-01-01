@@ -682,6 +682,11 @@ fn a_piece_without_logits_leaves_the_same_state() {
                     .expect("the step runs");
                 out.push(("a step", read(step.logits().expect("the run's logits"))));
             }
+            // This forward has no batched step, and one it refuses is the
+            // last run all the same.
+            step.run_batch(&stream, &model, &mut [&mut state], &[token(depth)])
+                .expect_err("a batched step");
+            assert!(step.logits().is_none(), "an earlier step's logits");
             out
         };
         let whole = run(true);

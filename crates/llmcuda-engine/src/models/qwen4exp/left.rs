@@ -36,9 +36,33 @@ impl Left {
     }
 }
 
+/// Whether `floats` of logits are `rows` rows of a model of `vocab` tokens,
+/// as a pass's are of the model it was made for. Another model's run would
+/// leave the end of an earlier one's in them, or write past them.
+#[cfg(any(feature = "hip", test))]
+pub(super) fn made_for(floats: usize, rows: usize, vocab: u32) -> Result<(), Qwen4Error> {
+    if rows.checked_mul(vocab as usize) == Some(floats) {
+        return Ok(());
+    }
+    Err(err(format!(
+        "{floats} logits are not {rows} rows of {vocab}: this pass was made for another model"
+    )))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::Left;
+    use super::{Left, made_for};
+
+    #[test]
+    fn only_the_models_own_vocabulary_fills_a_row() {
+        assert!(made_for(248_320, 1, 248_320).is_ok());
+        assert!(made_for(4 * 248_320, 4, 248_320).is_ok());
+        for vocab in [0, 248_319, 248_321, 2 * 248_320, u32::MAX] {
+            assert!(made_for(248_320, 1, vocab).is_err(), "{vocab}");
+            assert!(made_for(4 * 248_320, 4, vocab).is_err(), "{vocab}");
+        }
+        assert!(made_for(0, usize::MAX, 2).is_err());
+    }
 
     #[test]
     fn only_what_the_last_run_left_is_read() {

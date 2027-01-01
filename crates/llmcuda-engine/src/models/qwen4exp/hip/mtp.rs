@@ -223,6 +223,7 @@ impl Qwen4Pass {
         stream: &Arc<HipStream>,
         model: &Qwen4Model,
     ) -> Result<(), Qwen4Error> {
+        self.fits(model)?;
         if self.row_logits.is_none() {
             let len = self.tokens * model.config.vocab_size as usize;
             self.row_logits = Some(Hip::alloc_zeros::<f32>(stream, len).map_err(err)?);
@@ -278,6 +279,7 @@ impl Qwen4Pass {
         if self.tokens != 1 {
             return Err(err("a draft chain runs on the one-row pass"));
         }
+        self.fits(model)?;
         let at = state.position + step;
         if at >= state.max_seq || token >= model.config.vocab_size {
             return Err(err(format!(

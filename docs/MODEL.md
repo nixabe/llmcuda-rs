@@ -1467,7 +1467,9 @@ llama-quantize --allow-requantize --pure --imatrix imatrix_unsloth.gguf_file \
 Prefill contracts the projections on the tensor cores in fp16 with fp32
 sums: a piece of 512 rows or more through cuBLASLt, each weight first
 turned into the binary16 `hgemm` would stage it as, in one 254 MiB scratch
-(`muse::library`); a narrower one through `kernels::hgemm`, shared with
+(`muse::library`), or kept so where the card has memory its slots can never
+ask for (`kept.rs`; all but 2 GiB of that, so a second program on the card
+has to be there first); a narrower one through `kernels::hgemm`, shared with
 the other dense models. Attention is fp16 with fp32 accumulation. A
 decode step contracts the projections on integer dot products against
 activations rounded to 22 bits a block of 32 (`muse/gemv.cuh`, the form
@@ -1495,6 +1497,7 @@ llmcuda -m Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf -c 1572864 -s 3
 plans 37.25 GiB of the 47.27 a Quadro RTX 8000 has free, and pins about
 25 GiB of host memory, sized from what the host has available, for the
 checkpoints prefix reuse restores from.
+Matrices in binary16 take all but 2 GiB of what the plan leaves free.
 What it was run with is in
 [BENCHMARKS.md](BENCHMARKS.md#three-sequences-of-524288-on-the-card).
 
@@ -1670,7 +1673,8 @@ the fp16 GEMM. The two convolution projections and the selector's gate,
 which the file stores in bf16, are the fp16 GEMM at any width. Attention
 is the generic decode kernel at the drafter's geometry, a call a row; the
 candidates are `MuseKernels::top_k`, and the selector's walk is the
-`qwen4exp` drafter's, on the host.
+`qwen4exp` drafter's, on the host. The block's embeddings are rows of the
+trunk's table, raw, gathered on the card (`MuseKernels::gather`).
 
 **The trunk checks a block in the decode step's arithmetic.**
 `MusePass::verify` runs `[token, drafts]` of one sequence as the rows of a

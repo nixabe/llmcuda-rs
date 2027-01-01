@@ -870,7 +870,7 @@ cells have every expert on the card and binary16 caches. The bench's
 asked; the server's row is with and without. The server's two rows are older
 than the bench's: they were not measured again after a prompt's pieces
 stopped at the last layer's caches
-([WHY](#qwen4exp-and-muse-glimmer-on-hip-a-piece-nobody-samples-from-stops-at-the-last-layers-caches)).
+([WHY](#qwen4exp-and-muse-glimmer-a-piece-nobody-samples-from-stops-at-the-last-layers-caches)).
 
 Prefill at 4,096 is 32% routed experts on the wave-matrix product; at
 depth attention's share passes it (22% at 129,024 against 16%). A decode step is
@@ -2904,6 +2904,12 @@ It is faster in each load, by 0.10 to 0.15 ms. What is left over the card's own
 choice is mostly the sampler: alone on a card, a row takes 0.13 ms to copy, 0.30
 into pageable memory, and 0.64 to sample without a top-k, 0.19 with one of 20.
 
+`muse-glimmer`'s 202,048 logits do the same (`HostRow`; `bench_muse`, IQ4_XS on
+one card, 2,000 tokens in, three processes, 120 steps of each way in each, ms):
+27.08–27.14 with the token picked on the card; 27.99–28.08 with top-p 0.95 from
+pageable memory and **27.83–27.90** page-locked; 27.80–27.87 and **27.65–27.71**
+under a tool call's grammar. It is faster in each process, by 0.15 to 0.18 ms.
+
 **Page-locked memory is cached, not write-combined.** The driver's wrapper
 makes it write-combined (`cudarc`, `alloc_pinned`), which a processor may read
 past its caches, and a sampler goes over a row several times. This host does not
@@ -3233,7 +3239,7 @@ a time, each dot summed in element order as the reference sums it (the
 selection is the reference's on every row): the indexer 8.3 s → 2.7 at
 64K and 69 → 16 over 200,704.
 
-## `qwen4exp` and `muse-glimmer` on HIP: a piece nobody samples from stops at the last layer's caches
+## `qwen4exp` and `muse-glimmer`: a piece nobody samples from stops at the last layer's caches
 
 Only a prompt's last piece has its logits read. What an earlier piece's last
 layer leaves behind is its cache rows (and `qwen4exp`'s indexer keys); its
@@ -3250,6 +3256,19 @@ last step's logits the same bits in each: `qwen4exp` 2.1–3.5% more prefill at
 `muse-glimmer` 1.1–1.8% at 8,192 and 1.3–5.3% over 4,096 positions at a
 claimed 131,072 in q8_0 (three each), all in pieces of 512. A prompt of one
 piece gains nothing.
+
+`muse-glimmer` on CUDA stops there too: an RTX 8000, IQ4_XS in pieces of
+2,048, both ways in turns on one loaded model, four rounds, CUDA events.
+6,144 tokens 4,632 → **4,574 ms** (1.013×), and 4,096 at a claimed 131,072
+4,797 → **4,704** (1.020×), the same logits to the bit. Its DFlash2 drafter
+never taps the last layer, but a tap is a closure the pass cannot ask, so a
+tapped piece still runs whole.
+
+What is left of the layer is the whole fused projection, queries and gate
+with the keys and values. Contracting the 512 rows of keys and values alone
+would save some 2.6 ms more of a piece, by its operations, and gave other
+bits: the library sums another shape in another order, and after 4,796 tokens
+in three pieces 201,726 of the 202,048 logits differed.
 
 ## `qwen4exp`: a QUASAR quant chooses a format a tensor, so every reader names it
 
@@ -3390,6 +3409,42 @@ The same file is less accurate than a requantized Q4_K (KL from Q8_0
 0.0272 against 0.0232) and more accurate than the published one (0.0511).
 The table is in [Quantizations](#quantizations-of-the-weights).
 
+## `muse-glimmer`: how many blocks a processor holds is part of a decode product
+
+A matrix is a grid of blocks, and what a processor holds of them is set by
+the registers the compiler took. The one-row IQ4_XS GEMV takes 79: six
+blocks a processor, 432 on the card. The fused attention projection is 544,
+so 112 of them were a second wave. With its registers bounded to eight blocks
+(63) the matrix is on the card at once, 63.3 → 57.1 us, and the format with
+fewer bytes is no longer the slower one there (Q4_K takes 58.6). Gate and up,
+at 2,496 blocks, lose 3% to the same bound, so a matrix gets the bounded form
+only if it fits with it and did not without (`GEMV_ONE_IQ4`).
+
+Past one row a bound (`MUSE_RESIDENT`) hardly moves the registers, and what it
+changes is the order the compiler puts the same operations in. That is not a
+thing to reason about, and the narrow bench is no judge of it either: it had
+three rows of IQ4_XS gain 2.9%, which the model lost (WHY NOT). So each width
+has one only where whole steps were faster: IQ4_XS at two, four, seven and
+eight rows, Q4_K at two and three. Both kernel sets in one process and taken in
+turns, every round of four or five won, the logits the same bits:
+
+| A step, ms | before | with |
+| --- | ---: | ---: |
+| IQ4_XS, one sequence at 2,048 | 27.36 | **27.10** |
+| at 262,144 | 33.61 | **33.35** |
+| four sequences at 2,048 | 36.98 | **35.08** |
+| eight | 60.57 | **55.88** |
+| a verify pass of two rows | 28.59 | **28.44** |
+| of four | 36.60 | **34.89** |
+| 16 layers in Q4_K, two sequences | 10.59 | **10.16** |
+| three | 12.68 | **12.45** |
+
+`nemochonk` contracts its dense matrices of Q4_K and IQ4_XS on the same
+entries, so they were held to its steps too. Its IQ3_S file on one card, 1,000
+tokens in, six rounds in turns, the same bits: 7.678 → 7.673 ms at one
+sequence, 9.334 → **9.245** at two (6 of 6), 11.588 → 11.560 at three and
+13.422 → 13.442 at four. That is level but for two sequences.
+
 ## `muse-glimmer`: a wide prefill is the library's, once the weight is binary16
 
 A 2,048-row prefill pass was 89% one kernel, `hg_q4k_256`: the Q4_K
@@ -3409,6 +3464,35 @@ conversion counted: 0.78× at 256 rows, 1.05× at 512, 1.35× at 1,024, 1.41×
 at 2,048. In the model (`bench_muse`, three interleaved pairs): prefill
 1.33–1.35× at one sequence and 1.40–1.42× at three from empty, 1.35× at
 32K, 1.22× at 128K, where attention is a larger part of the pass.
+
+**A card with memory to spare keeps what comes of it**, as `nemochonk` does
+([below](#nemochonk-wide-dense-products-are-the-librarys-narrow-ones-go-together)).
+The conversion is 2.5 ms a layer whatever the piece's width, and 46.9 GiB
+would hold every layer's. So once a
+server has all it loads, it sets aside what its slots can ever ask for — each
+one's caches at their longest, its drafter's context, its images' rows — and
+2 GiB more, and what is left goes to matrices in binary16, one after another
+(`kept.rs`). Decoding reads the blocks as before. An RTX 8000, IQ4_XS,
+27.3 GiB kept (made in 0.12 s), four rounds in turns on one loaded model with
+the copies used or not, CUDA events, the same logits to the bit:
+
+| Prefill, ms | made each time | kept |
+| --- | ---: | ---: |
+| 512 tokens | 501.0 | **435.4** (1.15×) |
+| 1,024 | 803.5 | **743.4** (1.08×) |
+| 6,144 in pieces of 2,048 | 4,582 | **4,407** (1.04×) |
+| 4,096 at 16,384 | 3,278 | **3,157** (1.04×) |
+
+A step after them is level (27.22–27.84 ms, within 0.1% either way). What a
+server has to spare is its context's to say. With the DFlash2 drafter loaded,
+one slot of 32,768 keeps 27.7 GiB and three of 524,288 keep 8.1, by the
+server's own log.
+
+Served so, `-c 32768 -s 1` with the drafter, against the server from before
+this and before an unread piece stopped early: three alternating pairs of
+processes, six prompts of each length it had not seen, the medians' range to
+the first token. 684 tokens 677–683 → **605–607 ms**, 1,288 tokens
+1,146–1,157 → **1,085–1,087**, 7,463 tokens 5.98–6.01 → **5.69–5.70 s**.
 
 Every plan is made with the pass, for every width a piece is padded to, a
 multiple of 64 rows, so nothing is planned or allocated while it runs. The
@@ -3539,6 +3623,15 @@ and a top-k of one block a row (0.9). A block is a row's
 2,048 positions of tapped rows, so its cost does not grow with the
 sequence; a request that resumes a kept sequence starts it where it
 resumes, since a prefix snapshot does not hold it.
+
+Of the host a block asks one upload, its positions and its tokens, and one
+wait, for its candidates and the selector's gates in page-locked memory. The
+trunk's table is on the card, and the rows' embeddings are gathered there
+(`muse_gather`). Dequantizing the committed token's row on the host, a copy a
+mask row, and three copies to ordinary memory made a block 0.01 to 0.03 ms
+slower: 6.484–6.501 ms against **6.474–6.475** at two drafts and 7.019–7.035
+against **6.996–7.006** at three (three pairs of processes in turns, medians,
+the same drafts).
 
 ## `hy_v4_flash`: choosing what a long context reads
 
@@ -4165,7 +4258,7 @@ order, the ranges, ms:
 
 ## `nemochonk`: a prompt's piece ends where nothing more of it is read
 
-As on HIP ([above](#qwen4exp-and-muse-glimmer-on-hip-a-piece-nobody-samples-from-stops-at-the-last-layers-caches)),
+As on HIP ([above](#qwen4exp-and-muse-glimmer-a-piece-nobody-samples-from-stops-at-the-last-layers-caches)),
 only a prompt's last piece is sampled from. The last layer here is a recurrent
 one, so an earlier piece has to go through its convolution and its scan, whose
 history and state the next piece begins with. What it reads out, the gate on
@@ -5578,6 +5671,11 @@ Each row gives the decisive measurement and why it lost.
 | `muse-glimmer` DFlash2 with each drafted sequence verifying alone, in turn, three at once | `spec_decode.py --parallel 3`, three alternating rounds, five groups: **53.5–54.0 tok/s** aggregate against plain decoding's 81.4–81.5, **0.61–0.71** by group; one sequence's rates unchanged. Each sequence's window is a three-row GEMV pass, about what the plain step of all three costs (1.20 of one row's products), for about 2.3 tokens: three windows in turn are three such passes for seven tokens, where the plain step is one for three. Replaced by drafting only while one sequence decodes (WHY): 0.96–0.99. |
 | `muse-glimmer` batched DFlash2 at four drafts a sequence at N=3 (`--spec-draft-n-max 6`, which three sequences' even share of sixteen rows caps at four) | Same session, three alternating rounds: **97.6–98.2 tok/s** aggregate against three drafts' **104.8–105.6**, every group slower (84.2–116.8 against 93.1–121.9); one sequence at six drafts 1.24–2.29× plain against three's 1.46–2.16, ahead on summary, level on arithmetic, behind on code, list and prose. A fifteen-row pass's products are 74.6 ms against twelve's 63.1 (`bench_muse_mma`, before the wide block); the fourth draft is kept too seldom for that. One round each of fewer: two drafts 78.8–106.3, one 96.8–112.9 (a mean of 103.4 against three's 105.5 in its round, and at one sequence 41.0–49.7 against 51.4–74.9). |
 | `muse-glimmer` tensor-core product in blocks of eight warps for o and down (6,656 outputs), and at four rows or fewer | `bench_muse_mma`, one run each form: o and down **1.02–1.05×** four warps' time at nine to twelve rows and 0.96 at sixteen; at one row o **1.13×**, gate and up 1.05×; at four, 0.94–1.06×. Few outputs in big blocks leave the card short of blocks, and a narrow stage costs little. Those keep four warps (WHY). |
+| `muse-glimmer` decode GEMV at one row asking for a trip's weights a trip ahead (`nemochonk`'s `npl_one`), the same bits | CUDA events, both forms in one process, IQ4_XS: the products of a step **25.17 → 26.25 ms**, and with eight blocks a processor asked for 24.00 against 23.93 (without the head); o and down 1.15–1.17× the time, qkvg 0.94, gate and up and the head level. Whole steps, 0 of 4 rounds won: 27.54 → **28.50** at 2,048 and 29.19 → 30.22 at 65,536, bounded 27.73 and 29.42. Q4_K: products 26.06 → 27.56, a step of 16 layers 9.72 → 10.24. Q8_0 needs no unpacking and has registers to hold a trip; here they are what puts blocks on a processor, and 6,656 outputs are 416 blocks, which then take a second wave. What qkvg gained was that wave, and is had without the prefetch (WHY, "how many blocks a processor holds"). |
+| `muse-glimmer` IQ4_XS GEMV bounded to four blocks a processor at three rows, as at two and four (WHY) | The narrow bench had it win every shape, a step's products **27.52 → 26.73 ms**; in the model it lost, two sessions: three sequences at 2,048 **30.50 → 30.57 ms** (0 of 5 rounds), a verify pass of three rows **30.44 → 30.59** (0 of 5), and won 0.25% at 65,536. The registers are 127 either way: the bound changes how the same operations are scheduled, and what is in the caches decides which order is better. |
+| The same bound, of three blocks, on the Q4_K GEMV at four rows | `muse-glimmer` gained 0.6% by it, 16 layers requantized and four sequences: 17.16 → 17.06 ms (5 of 5 rounds). `nemochonk` contracts on the same entry, and each of the eight Q4_K shapes in its IQ3_S file was slower alone, by 1.5% (the head) to 10% (9,216 by 3,072); none won more than 1 of 6 rounds. |
+| `muse-glimmer` activations without the scaled sums of their blocks, which IQ4_XS, having no minimum, does not read | The most it could be worth, every sum out of every producer and out of the IQ4_XS products' stages, six rounds: one sequence at 2,048 **27.12 → 27.26 ms** (0 of 6; out of the producers alone 27.12 → 27.15, 0 of 6), three 30.72 → 30.69, a verify pass of three rows 30.46 → 30.42; the tensor-core products of a step 34.39 → 34.20 ms at four rows, and level at twelve. A sum is five exchanges in launches of a few microseconds. The Q4_K head of the same file and the drafter's matrices do read them, so leaving them out would take a flag a producer and a check a product, to guard against sums of the pass before. |
+| `muse-glimmer` prefill attention's softmax in the decode attention: no mask where a tile is seen whole, no rescale where no maximum moved, `ex2.approx.ftz` and one `fma` for `exp2f` and the scale | Alone, a full layer at one row: 14.1 us at 2,048 and 487.6 at 262,144 in every form, but for the skipped rescale, **14.6** at 2,048. Whole steps, four rounds: level within 0.1% at 65,536, 262,144 and 524,288 (39.24 ms against 39.24–39.26). At 262,144 the kernel reads its keys and values at 550 GB/s, 91% of what the card streams, so there is nothing for fewer instructions to save; prefill's tiles are on the tensor cores and had them to save (WHY). Of a verify pass's three rows, which share their keys in L2, the exponent and the `fma` are worth 38.05 → 37.98 ms at 262,144, and would change every decoded bit. |
 
 ## Rejected on arithmetic, before building
 

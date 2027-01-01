@@ -46,6 +46,15 @@
 //! stack than any before. Each was found to last until the waiting kernel
 //! gave up. Such ranks load and look up what they run, and run it once,
 //! before they meet, and nobody beside them loads anything meanwhile.
+//!
+//! Cards of their own are no help where another thread of the process works on
+//! one of them too: a card has one context in a process, and its default stream
+//! is one queue for all who ask for it. Another thread's copy to ordinary host
+//! memory was found in that queue behind a kernel that waited for the other
+//! card, and held the context's lock; the thread that was to launch what the
+//! kernel waited for stood at that lock, to free a buffer. So a card whose
+//! kernels wait for another's is one thread's, as a worker's are, and tests that
+//! have such cards take turns.
 
 mod crew;
 mod kernels;

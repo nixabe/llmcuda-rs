@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use llmcuda_backend::Backend;
 use llmcuda_sched::request::RequestId;
 use smallvec::SmallVec;
 
@@ -10,8 +9,9 @@ use super::super::device::{Device, Stream};
 use super::super::{Dflash2, Qwen4Model, Qwen4Pass};
 use super::drafter::MtpBlock;
 use super::load::{Qwen4ExpRuntime, window_rows};
-use super::sequence::{Retained, Sequence};
+use super::sequence::{Retained, Sequence, read_row};
 use crate::drafting::{Drafter, Kept, Wanted, rows_kept};
+use crate::sampling::HostRow;
 use crate::sampling::picker::{Generated, Stopped};
 use crate::serving::runtime::RuntimeError;
 
@@ -135,7 +135,7 @@ impl Qwen4ExpRuntime {
         model: &Qwen4Model,
         passes: &mut [(usize, Qwen4Pass)],
         pass_tokens: &mut Vec<u32>,
-        host_logits: &mut [f32],
+        host_logits: &mut HostRow<Device>,
         scratch: &mut Vec<(f32, u32)>,
         eos: &[i32],
         id: RequestId,
@@ -148,7 +148,6 @@ impl Qwen4ExpRuntime {
         generated: &mut Generated,
         stopped: &mut Stopped,
     ) -> Result<(), RuntimeError> {
-        let vocab = host_logits.len();
         let at = seq.state.position();
         // A drafter's block, or the MTP block's chain.
         let drafting = dflash.is_some() && seq.dflash.is_some();
@@ -219,8 +218,8 @@ impl Qwen4ExpRuntime {
             let chosen = if seq.greedy() {
                 greedy[row]
             } else {
-                Device::copy_to_host(stream, rows, row * vocab, host_logits)?;
-                seq.picker.pick(host_logits, scratch)
+                let logits = read_row(host_logits, stream, rows, row)?;
+                seq.picker.pick(logits, scratch)
             };
             seq.output.emit(eos, id, chosen, generated, stopped);
             Ok::<_, RuntimeError>((chosen, seq.output.finished()))

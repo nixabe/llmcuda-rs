@@ -45,6 +45,10 @@
 pub(crate) mod picker;
 #[cfg(feature = "device")]
 pub use picker::TokenPicker;
+#[cfg(feature = "device")]
+mod row;
+#[cfg(feature = "device")]
+pub use row::{HostRow, HostRowError};
 mod whole;
 
 /// What a request asked the sampler to do.

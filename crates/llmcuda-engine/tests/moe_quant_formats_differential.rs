@@ -289,7 +289,7 @@ fn check_triple_case(
     int8: Option<&Tolerance>,
 ) {
     let Some(ctx) = device() else { return };
-    let max_tokens = g.max_tokens;
+    let (max_tokens, intermediate) = (g.max_tokens, g.intermediate);
     let stream = Cuda::default_stream(&ctx);
     let mut kernels = MoeKernels::new(&ctx, g).expect("kernels compile for sm_75");
     // Every format here is compared on the **fp32 path**, which is the one
@@ -315,9 +315,9 @@ fn check_triple_case(
     let mut buffers = kernels.buffers(&stream).expect("buffers allocate");
 
     // --- weights ----------------------------------------------------------
-    let gate_src = stack(0x6A7E_0001, EXPERTS, INTERMEDIATE, HIDDEN);
-    let up_src = stack(0x0BE0_0002, EXPERTS, INTERMEDIATE, HIDDEN);
-    let down_src = stack(0xD0E0_0003, EXPERTS, HIDDEN, INTERMEDIATE);
+    let gate_src = stack(0x6A7E_0001, EXPERTS, intermediate, HIDDEN);
+    let up_src = stack(0x0BE0_0002, EXPERTS, intermediate, HIDDEN);
+    let down_src = stack(0xD0E0_0003, EXPERTS, HIDDEN, intermediate);
 
     let (gate_bytes, gate_ref) = pack(gate_quant, &gate_src);
     let (up_bytes, up_ref) = pack(up_quant, &up_src);
@@ -405,8 +405,8 @@ fn check_triple_case(
     let routing = route_batch(&logits, TOP_K);
     let experts: Vec<ExpertWeights> = (0..EXPERTS)
         .map(|e| {
-            let gu = INTERMEDIATE * HIDDEN;
-            let dn = HIDDEN * INTERMEDIATE;
+            let gu = intermediate * HIDDEN;
+            let dn = HIDDEN * intermediate;
             ExpertWeights {
                 gate: gate_ref[e * gu..(e + 1) * gu].to_vec(),
                 up: up_ref[e * gu..(e + 1) * gu].to_vec(),
@@ -414,7 +414,7 @@ fn check_triple_case(
             }
         })
         .collect();
-    let reference = naive_forward(&hidden_states, &routing, &experts, HIDDEN, INTERMEDIATE);
+    let reference = naive_forward(&hidden_states, &routing, &experts, HIDDEN, intermediate);
 
     for (t, want) in reference.iter().enumerate() {
         let have = &got[t * HIDDEN..(t + 1) * HIDDEN];
@@ -484,6 +484,39 @@ fn the_q5_k_expert_prologue_matches_the_scalar_reference() {
 #[test]
 fn the_iq4_xs_expert_prologue_matches_the_scalar_reference() {
     check_widths(ExpertQuant::Iq4Xs, "iq4_xs", false);
+}
+
+/// The narrow integer kernels at the other row widths of the down
+/// projection's input. They cover two superblocks a trip: 512, a shipped
+/// expert's, is one trip, whose activations a warp keeps across its rows;
+/// 768 is a trip and a half, read again for every group of rows; and 256,
+/// every other test's here, half of one.
+#[test]
+fn the_narrow_kernels_match_the_reference_at_one_trip_and_at_several() {
+    use ExpertQuant::{Iq4Xs, Q4K, Q5K};
+    for (quant, down, label) in [
+        (Iq4Xs, Iq4Xs, "iq4_xs/iq4_xs"),
+        (Iq4Xs, Q4K, "iq4_xs/q4_K"),
+        (Q4K, Q5K, "q4_K/q5_K"),
+        (Q5K, Q4K, "q5_K/q4_K"),
+    ] {
+        for intermediate in [512usize, 768] {
+            for (max_tokens, num_tokens) in [(1usize, 1usize), (3, 3), (8, 6)] {
+                check_case(
+                    quant,
+                    down,
+                    &format!("{label} n={num_tokens}/{max_tokens} rows of {intermediate}"),
+                    false,
+                    MoeGeometry {
+                        intermediate,
+                        ..geometry_at(max_tokens)
+                    },
+                    num_tokens,
+                    None,
+                );
+            }
+        }
+    }
 }
 
 /// The three tests above run a narrow pass's own kernels for these formats

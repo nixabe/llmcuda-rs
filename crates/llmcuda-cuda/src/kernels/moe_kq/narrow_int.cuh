@@ -1,21 +1,15 @@
-// What a thread reads of one row of activations for a trip: two groups'
-// words (two each for the K-quants with a minimum, one otherwise), their
-// blocks' scales, and those blocks' sums where the format has a minimum.
+// What a thread reads of one row of activations for a trip: four words of
+// each plane, their blocks' scales (the K-quants span two blocks, IQ4_XS
+// one), and those blocks' sums where the format has a minimum.
 struct KqAct16 {
     unsigned int uh[4], um[4], ul[4];
     float d8[2], fs[2];
 };
 
-// Superblocks a warp covers a trip, and a thread's place: Q4_K and Q5_K give
-// a thread sixteen weights of a superblock (`vec_dot_q4_K_q8_1`), so a warp
-// covers two; IQ4_XS gives it eight, four index bytes, and a warp covers
-// one.
-template<int F>
-__device__ __forceinline__ int kq16_trip() { return (F == KQ_Q4K || F == KQ_Q5K) ? 2 : 1; }
-template<int F>
-__device__ __forceinline__ int kq16_first(int lane) {
-    return (F == KQ_Q4K || F == KQ_Q5K) ? (lane >> 4) : 0;
-}
+// A thread takes sixteen weights of a superblock in every format
+// (`vec_dot_q4_K_q8_1`), so a warp covers two superblocks a trip, the first
+// half of its lanes one and the second the next.
+#define KQ16_TRIP 2
 
 // `hi`, `lo`, `d` and `fsum` are one row's (`kq_quant16`); `sbi` is the
 // superblock.
@@ -45,17 +39,22 @@ __device__ __forceinline__ KqAct16 kq_act16(
             a.fs[i] = (iq & 3) == 0 ? fsum[s0 + i] : 0.0f;
         }
     } else {
-        // IQ4_XS index bytes `4 lane ..` of sub-block `lane / 4`: elements
-        // `4 (lane % 4) ..` and the four sixteen on.
-        int b0 = sbi * 8 + (lane >> 2);
-        int at = b0 * 32 + 4 * (lane & 3);
-        a.uh[0] = *(const unsigned int*)(hi + at);
-        a.uh[1] = *(const unsigned int*)(hi + at + 16);
-        a.um[0] = *(const unsigned int*)(mid + at);
-        a.um[1] = *(const unsigned int*)(mid + at + 16);
-        a.ul[0] = *(const unsigned int*)(lo + at);
-        a.ul[1] = *(const unsigned int*)(lo + at + 16);
-        a.d8[0] = d[b0];
+        // IQ4_XS index bytes `8 (iq % 2) ..` of sub-block `iq / 2`, two
+        // elements a byte sixteen apart: elements `8 (iq % 2) ..` and the
+        // eight sixteen on.
+        int iq = lane & 15;
+        int s0 = sbi * 8 + (iq >> 1);
+        int at = s0 * 32 + 8 * (iq & 1);
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            uint2 h = *(const uint2*)(hi + at + 16 * i);
+            uint2 m = *(const uint2*)(mid + at + 16 * i);
+            uint2 l = *(const uint2*)(lo + at + 16 * i);
+            a.uh[2 * i] = h.x; a.uh[2 * i + 1] = h.y;
+            a.um[2 * i] = m.x; a.um[2 * i + 1] = m.y;
+            a.ul[2 * i] = l.x; a.ul[2 * i + 1] = l.y;
+        }
+        a.d8[0] = d[s0];
     }
     return a;
 }
@@ -112,18 +111,22 @@ __device__ __forceinline__ float kq_dot16(const unsigned char* __restrict__ p, i
              - kq_half((unsigned short)(hw[0] >> 16)) * summ;
     } else {
         // IQ4_XS: `d`, the scales' high bits, four bytes of their low
-        // nibbles, then sixteen index bytes a sub-block.
-        int ib = lane >> 2;
-        unsigned int q = *(const unsigned int*)(p + 8 + 4 * lane);
-        unsigned long long hv = *(const unsigned long long*)p;
-        unsigned int dd = (unsigned int)hv, sl = (unsigned int)(hv >> 32);
-        unsigned int w0, w1;
-        kq_table16(q, &w0, &w1);
-        KqSum dot = kq_dot4(w1, a.uh[1], a.um[1], a.ul[1],
-                            kq_dot4(w0, a.uh[0], a.um[0], a.ul[0], KqSum{0, 0, 0}));
-        unsigned int ls = ((sl >> (4 * ib)) & 15u) | ((((dd >> 16) >> (2 * ib)) & 3u) << 4);
-        return kq_half((unsigned short)(dd & 0xFFFFu))
-             * (a.d8[0] * (kq_value(dot) * (kq_small(ls) - 32.0f)));
+        // nibbles, then sixteen index bytes a sub-block. One scale serves a
+        // thread's sixteen weights.
+        int iq = lane & 15;
+        int ib = iq >> 1;
+        uint2 q = *(const uint2*)(p + 8 + 16 * ib + 8 * (iq & 1));
+        uint2 hv = *(const uint2*)p;
+        unsigned int w0, w1, w2, w3;
+        kq_table16(q.x, &w0, &w2);
+        kq_table16(q.y, &w1, &w3);
+        KqSum dot = kq_dot4(w3, a.uh[3], a.um[3], a.ul[3],
+                    kq_dot4(w2, a.uh[2], a.um[2], a.ul[2],
+                    kq_dot4(w1, a.uh[1], a.um[1], a.ul[1],
+                    kq_dot4(w0, a.uh[0], a.um[0], a.ul[0], KqSum{0, 0, 0}))));
+        unsigned int ls = ((hv.y >> (4 * ib)) & 15u) | (((hv.x >> (16 + 2 * ib)) & 3u) << 4);
+        return kq_half((unsigned short)(hv.x & 0xFFFFu))
+             * (a.d8[0] * (kq_value_wide(dot) * (kq_small(ls) - 32.0f)));
     }
 }
 
@@ -134,6 +137,9 @@ __device__ __forceinline__ float kq_dot16(const unsigned char* __restrict__ p, i
 #define KQ16_WARPS 4
 #define KQ16_FFN_RPW 2
 #define KQ16_DOWN_RPW 4
+// Groups of `KQ16_DOWN_RPW` rows a warp of the down projection walks one
+// after another on one read of its activations.
+#define KQ16_DOWN_GROUPS 2
 
 // Gate and up of one dispatch block, a slot at a time, into `inter`.
 //
@@ -173,7 +179,7 @@ __device__ __forceinline__ void kq16_ffn_impl(
         #pragma unroll
         for (int q = 0; q < KQ16_FFN_RPW; ++q) { g[q] = 0.0f; u[q] = 0.0f; }
         if constexpr ((FG == KQ_IQ4XS) == (FU == KQ_IQ4XS)) {
-            for (int sbi = kq16_first<FG>(lane); sbi < sbs; sbi += kq16_trip<FG>()) {
+            for (int sbi = lane >> 4; sbi < sbs; sbi += KQ16_TRIP) {
                 KqAct16 a = kq_act16<FG>(th, tm, tl, td, ts, sbi, lane);
                 #pragma unroll
                 for (int q = 0; q < KQ16_FFN_RPW; ++q) {
@@ -185,7 +191,7 @@ __device__ __forceinline__ void kq16_ffn_impl(
                 }
             }
         } else {
-            for (int sbi = kq16_first<FG>(lane); sbi < sbs; sbi += kq16_trip<FG>()) {
+            for (int sbi = lane >> 4; sbi < sbs; sbi += KQ16_TRIP) {
                 KqAct16 a = kq_act16<FG>(th, tm, tl, td, ts, sbi, lane);
                 #pragma unroll
                 for (int q = 0; q < KQ16_FFN_RPW; ++q) {
@@ -195,7 +201,7 @@ __device__ __forceinline__ void kq16_ffn_impl(
                     }
                 }
             }
-            for (int sbi = kq16_first<FU>(lane); sbi < sbs; sbi += kq16_trip<FU>()) {
+            for (int sbi = lane >> 4; sbi < sbs; sbi += KQ16_TRIP) {
                 KqAct16 a = kq_act16<FU>(th, tm, tl, td, ts, sbi, lane);
                 #pragma unroll
                 for (int q = 0; q < KQ16_FFN_RPW; ++q) {
@@ -222,9 +228,16 @@ __device__ __forceinline__ void kq16_ffn_impl(
 // weighted into its row of `partial`. The activations are the slots' rows
 // of `inter`, quantized by slot.
 //
-// grid: (ceil(hidden / (KQ16_WARPS * KQ16_DOWN_RPW)), expert_block_capacity).
-template<int F>
-__device__ __forceinline__ void kq16_down_impl(
+// A slot's 512 activations are one trip, sixteen a thread: they stay in
+// registers while the warp walks its groups of rows, where each group read
+// them again. At one group a warp read 1.1 KB of weights behind the same
+// chain of table, activation and weight loads.
+//
+// grid: (ceil(hidden / (KQ16_WARPS * KQ16_DOWN_RPW * KQ16_DOWN_GROUPS)),
+// expert_block_capacity).
+// `ONE` is whether a slot's row is one trip.
+template<int F, bool ONE>
+__device__ __forceinline__ void kq16_down_slots(
     const unsigned char* __restrict__ down_q,
     const signed char* __restrict__ xh, const unsigned char* __restrict__ xm,
     const unsigned char* __restrict__ xl,
@@ -240,8 +253,8 @@ __device__ __forceinline__ void kq16_down_impl(
     if (e < 0) return;
     int numel = (*valid_tokens) * top_k;
     int lane = threadIdx.x & 31;
-    int r0 = (blockIdx.x * KQ16_WARPS + (threadIdx.x >> 5)) * KQ16_DOWN_RPW;
-    if (r0 >= hidden) return;
+    int first = (blockIdx.x * KQ16_WARPS * KQ16_DOWN_GROUPS + (threadIdx.x >> 5)) * KQ16_DOWN_RPW;
+    if (first >= hidden) return;
     int sbs = intermediate >> 8;
     for (int m = 0; m < block_size; ++m) {
         int flat = sorted_token_ids[(long long)blk * block_size + m];
@@ -252,44 +265,67 @@ __device__ __forceinline__ void kq16_down_impl(
         const unsigned char* tl = xl + slot * intermediate;
         const float* td = xd + slot * (intermediate >> 5);
         const float* ts = xs + slot * (intermediate >> 5);
-        float d[KQ16_DOWN_RPW];
-        #pragma unroll
-        for (int q = 0; q < KQ16_DOWN_RPW; ++q) d[q] = 0.0f;
-        for (int sbi = kq16_first<F>(lane); sbi < sbs; sbi += kq16_trip<F>()) {
-            KqAct16 a = kq_act16<F>(th, tm, tl, td, ts, sbi, lane);
+        float weight = topk_weights[flat];
+        KqAct16 a;
+        if (ONE) a = kq_act16<F>(th, tm, tl, td, ts, lane >> 4, lane);
+        #pragma unroll 1
+        for (int group = 0; group < KQ16_DOWN_GROUPS; ++group) {
+            int r0 = first + group * KQ16_WARPS * KQ16_DOWN_RPW;
+            float d[KQ16_DOWN_RPW];
             #pragma unroll
-            for (int q = 0; q < KQ16_DOWN_RPW; ++q) {
-                if (r0 + q < hidden) {
-                    long long sb = ((long long)e * hidden + r0 + q) * sbs + sbi;
-                    d[q] += kq_dot16<F>(down_q + sb * SB, lane, a);
+            for (int q = 0; q < KQ16_DOWN_RPW; ++q) d[q] = 0.0f;
+            for (int sbi = lane >> 4; sbi < (ONE ? KQ16_TRIP : sbs); sbi += KQ16_TRIP) {
+                if (!ONE) a = kq_act16<F>(th, tm, tl, td, ts, sbi, lane);
+                #pragma unroll
+                for (int q = 0; q < KQ16_DOWN_RPW; ++q) {
+                    if (r0 + q < hidden) {
+                        long long sb = ((long long)e * hidden + r0 + q) * sbs + sbi;
+                        d[q] += kq_dot16<F>(down_q + sb * SB, lane, a);
+                    }
                 }
             }
-        }
-        #pragma unroll
-        for (int q = 0; q < KQ16_DOWN_RPW; ++q) {
-            float ds = kq_warp_sum(d[q]);
-            if (lane == 0 && r0 + q < hidden) {
-                partial[(long long)flat * hidden + r0 + q] = topk_weights[flat] * ds;
+            #pragma unroll
+            for (int q = 0; q < KQ16_DOWN_RPW; ++q) {
+                float ds = kq_warp_sum(d[q]);
+                if (lane == 0 && r0 + q < hidden) {
+                    partial[(long long)flat * hidden + r0 + q] = weight * ds;
+                }
             }
         }
     }
 }
 
-// Rows of `k` floats as 22-bit integers, a scale a block of 32:
+template<int F>
+__device__ __forceinline__ void kq16_down_impl(
+    const unsigned char* __restrict__ down_q,
+    const signed char* __restrict__ xh, const unsigned char* __restrict__ xm,
+    const unsigned char* __restrict__ xl,
+    const float* __restrict__ xd, const float* __restrict__ xs,
+    const float* __restrict__ topk_weights,
+    const int* __restrict__ sorted_token_ids, const int* __restrict__ expert_ids,
+    const int* __restrict__ valid_tokens,
+    int top_k, int block_size, int hidden, int intermediate, float* __restrict__ partial
+) {
+    if (intermediate == KQ16_TRIP * 256) {
+        kq16_down_slots<F, true>(down_q, xh, xm, xl, xd, xs, topk_weights, sorted_token_ids,
+            expert_ids, valid_tokens, top_k, block_size, hidden, KQ16_TRIP * 256, partial);
+    } else {
+        kq16_down_slots<F, false>(down_q, xh, xm, xl, xd, xs, topk_weights, sorted_token_ids,
+            expert_ids, valid_tokens, top_k, block_size, hidden, intermediate, partial);
+    }
+}
+
+// Row `row` of `k` floats as 22-bit integers, a scale a block of 32:
 // `x = d (65536 hi + 256 mid + lo)` with `d` the block's largest magnitude
 // over 2^21 - 1, and `fsum` the block's sum as quantized, which a K-quant's
-// minimum contracts against. A `by_slot` row is a dispatch slot, and a
-// padding slot's is left as it was.
+// minimum contracts against.
 //
-// grid: (rows, k / 256). block: 8 warps, a warp a block of 32.
-__device__ __forceinline__ void kq_quant16_rows(
+// grid: (_, k / 256). block: 8 warps, a warp a block of 32.
+__device__ __forceinline__ void kq_quant16_row(
     const float* __restrict__ x, signed char* __restrict__ hi, unsigned char* __restrict__ mid,
     unsigned char* __restrict__ lo, float* __restrict__ d, float* __restrict__ fsum,
-    const int* __restrict__ sorted_token_ids, const int* __restrict__ valid_tokens,
-    int top_k, int k, int by_slot
+    long long row, int k
 ) {
-    long long row = blockIdx.x;
-    if (by_slot && sorted_token_ids[row] >= (*valid_tokens) * top_k) return;
     int lane = threadIdx.x & 31;
     int b = blockIdx.y * 8 + (threadIdx.x >> 5);
     if (b >= (k >> 5)) return;
@@ -319,13 +355,33 @@ __device__ __forceinline__ void kq_quant16_rows(
 
 extern "C" {
 
+// A row a token. grid: (tokens, k / 256).
 __global__ void kq_quant16(
     const float* __restrict__ x, signed char* __restrict__ hi, unsigned char* __restrict__ mid,
-    unsigned char* __restrict__ lo, float* __restrict__ d, float* __restrict__ fsum,
-    const int* __restrict__ sorted_token_ids, const int* __restrict__ valid_tokens,
-    int top_k, int k, int by_slot
+    unsigned char* __restrict__ lo, float* __restrict__ d, float* __restrict__ fsum, int k
 ) {
-    kq_quant16_rows(x, hi, mid, lo, d, fsum, sorted_token_ids, valid_tokens, top_k, k, by_slot);
+    kq_quant16_row(x, hi, mid, lo, d, fsum, blockIdx.x, k);
+}
+
+// A row a live dispatch slot; a padding slot's is left as it was. A block
+// walks one dispatch block's slots, of which a narrow pass fills one or two
+// of 32: a block a slot launched 768 rows for three sequences' 24.
+// grid: (expert_block_capacity, k / 256).
+__global__ void kq_quant16_slots(
+    const float* __restrict__ x, signed char* __restrict__ hi, unsigned char* __restrict__ mid,
+    unsigned char* __restrict__ lo, float* __restrict__ d, float* __restrict__ fsum,
+    const int* __restrict__ sorted_token_ids, const int* __restrict__ expert_ids,
+    const int* __restrict__ valid_tokens, int top_k, int block_size, int k
+) {
+    int blk = blockIdx.x;
+    if (expert_ids[blk] < 0) return;
+    int numel = (*valid_tokens) * top_k;
+    for (int m = 0; m < block_size; ++m) {
+        long long slot = (long long)blk * block_size + m;
+        // Dispatch pads only the tail of a run.
+        if (sorted_token_ids[slot] >= numel) break;
+        kq_quant16_row(x, hi, mid, lo, d, fsum, slot, k);
+    }
 }
 
 // `kq_quant16` over the token rows, and the dispatch table laid flat: pair
@@ -356,7 +412,7 @@ __global__ void kq_quant16_flat(
             expert_ids[p] = p < numel ? topk_ids[p] : -1;
         }
     }
-    kq_quant16_rows(x, hi, mid, lo, d, fsum, nullptr, valid_tokens, top_k, k, 0);
+    kq_quant16_row(x, hi, mid, lo, d, fsum, blockIdx.x, k);
 }
 
 }  // extern "C"

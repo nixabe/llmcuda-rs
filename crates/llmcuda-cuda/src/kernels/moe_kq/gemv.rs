@@ -38,20 +38,20 @@ const FFN_RPW16: u32 = 2;
 
 const DOWN_RPW16: u32 = 4;
 
+/// Groups of rows a warp of the integer down kernel walks. Mirrors
+/// `KQ16_DOWN_GROUPS`.
+const DOWN_GROUPS16: u32 = 2;
+
 impl MoeKqKernels {
-    /// Quantize every row `act` holds of `x` to 22 bits. `by_slot`
-    /// rows are dispatch slots, and a padding slot's is skipped.
+    /// Quantize every row `act` holds of `x`, a row a token, to 22 bits.
     fn quantize16(
         &self,
         stream: &Arc<CudaStream>,
         x: &CudaSlice<f32>,
         act: &mut KqActivations,
-        dispatch: &KqDispatch<'_>,
-        top_k: i32,
-        by_slot: bool,
     ) -> Result<(), DriverError> {
         let rows = act.rows.min(x.len() / act.k);
-        let (k, by) = (act.k as i32, i32::from(by_slot));
+        let k = act.k as i32;
         let cfg = LaunchDims {
             grid_dim: (rows as u32, (act.k / 256) as u32, 1),
             block_dim: (256, 1, 1),
@@ -65,14 +65,47 @@ impl MoeKqKernels {
             .arg(&mut act.lo)
             .arg(&mut act.d)
             .arg(&mut act.fsum)
-            .arg(dispatch.sorted_token_ids)
-            .arg(dispatch.valid_tokens)
-            .arg(&top_k)
-            .arg(&k)
-            .arg(&by);
+            .arg(&k);
         // SAFETY: a block a superblock of a row, `rows` of them inside both
-        // `x` and `act`; a slot row reads its own entry of the dispatch
-        // table, which holds one a slot.
+        // `x` and `act`.
+        unsafe { builder.launch(cfg) }
+    }
+
+    /// Quantize the live dispatch slots' rows of `x`, a row a slot, to 22
+    /// bits. A padding slot's row of `act` is left as it was.
+    fn quantize16_slots(
+        &self,
+        stream: &Arc<CudaStream>,
+        x: &CudaSlice<f32>,
+        act: &mut KqActivations,
+        dispatch: &KqDispatch<'_>,
+        shape: KqShape,
+    ) -> Result<(), DriverError> {
+        let slots = shape.expert_blocks as usize * shape.block_size as usize;
+        assert!(act.rows >= slots && x.len() >= slots * act.k);
+        let k = act.k as i32;
+        let cfg = LaunchDims {
+            grid_dim: (shape.expert_blocks, (act.k / 256) as u32, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut builder = Cuda::launch(stream, &self.quant16_slots);
+        builder
+            .arg(x)
+            .arg(&mut act.hi)
+            .arg(&mut act.mid)
+            .arg(&mut act.lo)
+            .arg(&mut act.d)
+            .arg(&mut act.fsum)
+            .arg(dispatch.sorted_token_ids)
+            .arg(dispatch.expert_ids)
+            .arg(dispatch.valid_tokens)
+            .arg(&shape.top_k)
+            .arg(&shape.block_size)
+            .arg(&k);
+        // SAFETY: a block walks the `block_size` slots of its dispatch
+        // block, of the `expert_blocks` both tables hold; each slot's row is
+        // inside `x` and `act`, checked above.
         unsafe { builder.launch(cfg) }
     }
 
@@ -124,7 +157,7 @@ impl MoeKqKernels {
             .arg(&blocks)
             .arg(sorted_token_ids)
             .arg(expert_ids);
-        // SAFETY: as `quantize16` over the token rows; the first block
+        // SAFETY: as `quantize16`; the first block
         // writes `expert_blocks` expert ids and `block_size` slots of each,
         // the two tables' lengths, and reads a pair's id only below
         // `valid_tokens * top_k`, inside `topk_ids`.
@@ -156,7 +189,7 @@ impl MoeKqKernels {
         let pair_idx = gate_format.gemv_index() * GEMV_FORMATS.len() + up_format.gemv_index();
         if let Some(act) = act.filter(|a| self.integer && a.k == shape.hidden as usize) {
             if !quantized {
-                self.quantize16(stream, hidden_states, act, dispatch, shape.top_k, false)?;
+                self.quantize16(stream, hidden_states, act)?;
             }
             let cfg = LaunchDims {
                 grid_dim: (
@@ -244,10 +277,10 @@ impl MoeKqKernels {
         if let Some(act) =
             act.filter(|a| self.integer && format.has_gemv() && a.k == shape.intermediate as usize)
         {
-            self.quantize16(stream, inter, act, dispatch, shape.top_k, true)?;
+            self.quantize16_slots(stream, inter, act, dispatch, shape)?;
             let cfg = LaunchDims {
                 grid_dim: (
-                    (shape.hidden as u32).div_ceil(WARPS16 * DOWN_RPW16),
+                    (shape.hidden as u32).div_ceil(WARPS16 * DOWN_RPW16 * DOWN_GROUPS16),
                     shape.expert_blocks,
                     1,
                 ),

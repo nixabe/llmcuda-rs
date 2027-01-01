@@ -173,7 +173,7 @@ impl GdnBlock {
         let wide = self.takes_tensor_cores(tokens);
 
         let gates_ready = self.normalize_input(stream, hidden, w, s, tokens)?;
-        self.project_qkv_gate(stream, w, tc, s, tokens)?;
+        self.project_qkv_gate(stream, w, tc, hidden, s, tokens)?;
 
         // At prefill width the convolution, the SiLU with its split, the q/k
         // normalization and the scan's decay are one launch
@@ -190,7 +190,7 @@ impl GdnBlock {
                     stream,
                     &w.alpha,
                     &w.beta,
-                    &s.normed,
+                    w.normed(hidden, &s.normed),
                     &w.dt_bias,
                     &w.a,
                     &mut s.alpha,
@@ -305,7 +305,7 @@ impl GdnBlock {
                     stream,
                     &w.alpha,
                     &w.beta,
-                    &s.normed,
+                    w.normed(hidden, &s.normed),
                     &w.dt_bias,
                     &w.a,
                     &mut s.alpha,
@@ -451,7 +451,7 @@ impl GdnBlock {
         let gates_ready = self.normalize_input(stream, hidden, w, s, tokens)?;
 
         // 2. linear_attn_qkv_mixed-N, and the output gate z-N alongside it.
-        self.project_qkv_gate(stream, w, tc, s, tokens)?;
+        self.project_qkv_gate(stream, w, tc, hidden, s, tokens)?;
 
         // 3-7 in two launches at more than one token: `gdn_scan_prelude`
         // convolves, activates, splits and normalizes, and the scan follows.
@@ -465,7 +465,7 @@ impl GdnBlock {
                     stream,
                     &w.alpha,
                     &w.beta,
-                    &s.normed,
+                    w.normed(hidden, &s.normed),
                     &w.dt_bias,
                     &w.a,
                     &mut s.alpha,
@@ -553,7 +553,7 @@ impl GdnBlock {
                     stream,
                     &w.alpha,
                     &w.beta,
-                    &s.normed,
+                    w.normed(hidden, &s.normed),
                     &w.dt_bias,
                     &w.a,
                     &mut s.alpha,

@@ -100,6 +100,19 @@ pub struct GdnLayerWeights {
 }
 
 impl GdnLayerWeights {
+    /// What the projections read: the normalized input, or the input itself
+    /// for a layer that has no norm of its own (`qwen4exp`'s).
+    pub(super) fn normed<'a>(
+        &self,
+        hidden: &'a CudaSlice<f32>,
+        normed: &'a CudaSlice<f32>,
+    ) -> &'a CudaSlice<f32> {
+        match self.input_norm {
+            Some(_) => normed,
+            None => hidden,
+        }
+    }
+
     /// `attn_qkv` as a [`Projection`], in whichever form it is stored.
     ///
     /// Errs with [`GdnBlockError::ProjectionNotResident`] when the tensor

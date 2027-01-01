@@ -38,6 +38,8 @@ pub(super) const ROW_DECODE_MAX_QUERY: usize = 16;
 /// same way.
 pub struct AttnScratch {
     pub(super) tokens: usize,
+    /// Whether a pass writes `out`. See [`Self::set_residual_sum`].
+    pub(super) residual_sum: bool,
     pub(crate) normed: CudaSlice<f32>,
     pub(super) packed: CudaSlice<f32>,
     pub(crate) query: CudaSlice<f32>,
@@ -105,6 +107,13 @@ impl Drop for NarrowedScratch<'_> {
 }
 
 impl AttnScratch {
+    /// Choose whether the blocks using this scratch leave their input plus
+    /// their output in `out` (the default). Off, `out` is not written, for a
+    /// caller whose residual is another sum of [`Self::projected`].
+    pub fn set_residual_sum(&mut self, sum: bool) {
+        self.residual_sum = sum;
+    }
+
     /// Run the tensor-core-width projections of every block using this
     /// scratch on the fp16 tensor cores, bf16 tensors included. See
     /// [`crate::models::qwen35moe::block::half`].
@@ -167,6 +176,7 @@ impl AttnScratch {
             projected: Cuda::alloc_zeros::<f32>(stream, tokens * hidden)?,
             xq: None,
             half: None,
+            residual_sum: true,
             // Prefill uses only entry zero; batched decode needs one entry per
             // independent sequence. The engine serves three and the isolated
             // width sweep exercises up to eight.

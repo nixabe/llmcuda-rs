@@ -19,6 +19,7 @@ impl GdnBlock {
         stream: &Arc<CudaStream>,
         w: &GdnLayerWeights,
         tc: Option<&GdnLayerInt8>,
+        hidden: &CudaSlice<f32>,
         s: &mut Scratch,
         tokens: usize,
     ) -> Result<(), GdnBlockError> {
@@ -33,7 +34,7 @@ impl GdnBlock {
             if (qkv_hw.is_some() || gate_hw.is_some())
                 && let Some(h) = self.half.as_mut()
             {
-                h.stage(stream, &s.normed, tokens * g.hidden)
+                h.stage(stream, w.normed(hidden, &s.normed), tokens * g.hidden)
                     .map_err(GdnBlockError::Half)?;
             }
             match (qkv_hw, self.half.as_mut()) {
@@ -43,7 +44,7 @@ impl GdnBlock {
                 _ => self.project(
                     stream,
                     w.qkv_projection()?,
-                    &s.normed,
+                    w.normed(hidden, &s.normed),
                     &mut s.qkv,
                     g.hidden,
                     g.conv_dim(),
@@ -57,7 +58,7 @@ impl GdnBlock {
                 _ => self.project(
                     stream,
                     w.gate_projection()?,
-                    &s.normed,
+                    w.normed(hidden, &s.normed),
                     &mut s.z,
                     g.hidden,
                     g.value_dim(),
@@ -69,7 +70,7 @@ impl GdnBlock {
 
         if wide {
             if qkv_i8.is_some() || gate_i8.is_some() {
-                self.quantize_activations(stream, &s.normed, tokens, g.hidden)?;
+                self.quantize_activations(stream, w.normed(hidden, &s.normed), tokens, g.hidden)?;
             }
             if let Some((wq, ws)) = qkv_i8 {
                 self.project_staged(stream, wq, ws, &mut s.qkv, g.hidden, g.conv_dim(), tokens)?;
@@ -77,7 +78,7 @@ impl GdnBlock {
                 self.project(
                     stream,
                     w.qkv_projection()?,
-                    &s.normed,
+                    w.normed(hidden, &s.normed),
                     &mut s.qkv,
                     g.hidden,
                     g.conv_dim(),
@@ -90,7 +91,7 @@ impl GdnBlock {
                 self.project(
                     stream,
                     w.gate_projection()?,
-                    &s.normed,
+                    w.normed(hidden, &s.normed),
                     &mut s.z,
                     g.hidden,
                     g.value_dim(),
@@ -105,7 +106,7 @@ impl GdnBlock {
                 stream,
                 (qkv_q, qkv_s, &mut s.qkv, g.conv_dim()),
                 (gate_q, gate_s, &mut s.z, g.value_dim()),
-                &s.normed,
+                w.normed(hidden, &s.normed),
                 g.hidden,
                 tokens,
             )?;
@@ -116,7 +117,7 @@ impl GdnBlock {
                 stream,
                 wq,
                 ws,
-                &s.normed,
+                w.normed(hidden, &s.normed),
                 None,
                 &mut s.qkv,
                 g.hidden,
@@ -127,7 +128,7 @@ impl GdnBlock {
             self.project(
                 stream,
                 w.qkv_projection()?,
-                &s.normed,
+                w.normed(hidden, &s.normed),
                 &mut s.qkv,
                 g.hidden,
                 g.conv_dim(),
@@ -139,7 +140,7 @@ impl GdnBlock {
                 stream,
                 wq,
                 ws,
-                &s.normed,
+                w.normed(hidden, &s.normed),
                 None,
                 &mut s.z,
                 g.hidden,
@@ -150,7 +151,7 @@ impl GdnBlock {
             self.project(
                 stream,
                 w.gate_projection()?,
-                &s.normed,
+                w.normed(hidden, &s.normed),
                 &mut s.z,
                 g.hidden,
                 g.value_dim(),
@@ -205,9 +206,7 @@ impl GdnBlock {
                     tokens,
                 )?,
             }
-            self.layer_ops
-                .add(stream, &s.projected, hidden, out, tokens * g.hidden)?;
-            return Ok(());
+            return self.add_residual(stream, s, hidden, out, tokens);
         }
 
         if wide {
@@ -235,13 +234,11 @@ impl GdnBlock {
                     tokens,
                 )?;
             }
-            self.layer_ops
-                .add(stream, &s.projected, hidden, out, tokens * g.hidden)?;
-            return Ok(());
+            return self.add_residual(stream, s, hidden, out, tokens);
         }
 
         if let Some((wq, ws)) = out_i8 {
-            if fuse_residual_narrow {
+            if fuse_residual_narrow && self.residual_sum {
                 self.project_split_add(
                     stream,
                     wq,
@@ -278,8 +275,23 @@ impl GdnBlock {
                 tokens,
             )?;
         }
-        self.layer_ops
-            .add(stream, &s.projected, hidden, out, tokens * g.hidden)?;
+        self.add_residual(stream, s, hidden, out, tokens)
+    }
+
+    /// `out = hidden + projected`, where the caller reads it
+    /// ([`Self::set_residual_sum`]).
+    fn add_residual(
+        &self,
+        stream: &Arc<CudaStream>,
+        s: &Scratch,
+        hidden: &CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        tokens: usize,
+    ) -> Result<(), GdnBlockError> {
+        if self.residual_sum {
+            let n = tokens * self.geometry.hidden;
+            self.layer_ops.add(stream, &s.projected, hidden, out, n)?;
+        }
         Ok(())
     }
 

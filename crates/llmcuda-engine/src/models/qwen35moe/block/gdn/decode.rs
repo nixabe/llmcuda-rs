@@ -113,7 +113,7 @@ impl GdnBlock {
         //    the batched form `run` already has for a multi-token prefill —
         //    the weight is read once for the whole batch regardless of how
         //    many distinct sequences the tokens belong to.
-        self.project_qkv_gate(stream, w, tc, s, tokens)?;
+        self.project_qkv_gate(stream, w, tc, hidden, s, tokens)?;
 
         // 3. conv_output_raw-N. The short causal convolution reads and
         //    advances *each sequence's own* window, so it cannot batch over
@@ -200,7 +200,7 @@ impl GdnBlock {
                 stream,
                 &w.alpha,
                 &w.beta,
-                &s.normed,
+                w.normed(hidden, &s.normed),
                 &w.dt_bias,
                 &w.a,
                 &mut s.alpha,

@@ -113,10 +113,13 @@ pub struct GdnBlock {
     pub(super) geometry: GdnGeometry,
     /// The sigmoid output gate's kernel, when the geometry asks for it.
     pub(super) sigmoid_tail: Option<llmcuda_cuda::kernels::qwen4::Qwen4Kernels>,
+    /// Whether a forward writes `out`. See [`Self::set_residual_sum`].
+    pub(super) residual_sum: bool,
 }
 
 impl GdnBlock {
-    /// Normalize the input, returning whether its gate consumer also ran.
+    /// Normalize the input into `s.normed`, for a layer that has a norm,
+    /// returning whether its gate consumer also ran.
     pub(super) fn normalize_input(
         &self,
         stream: &Arc<CudaStream>,
@@ -127,8 +130,8 @@ impl GdnBlock {
     ) -> Result<bool, GdnBlockError> {
         let g = self.geometry;
         let Some(input_norm) = &w.input_norm else {
-            // `qwen4exp`: the stream mixer already normalized this input.
-            Cuda::copy(stream, hidden, 0, &mut s.normed, 0, tokens * g.hidden)?;
+            // `qwen4exp`: the stream mixer already normalized this input,
+            // and what follows reads it where it is (`GdnLayerWeights::normed`).
             return Ok(false);
         };
         let fused = g.hidden == 2048
@@ -339,6 +342,7 @@ impl GdnBlock {
             } else {
                 None
             },
+            residual_sum: true,
             mma: MmaKernels::new(ctx).map_err(GdnBlockError::Mma)?,
             xq: None,
             half: None,
@@ -359,6 +363,13 @@ impl GdnBlock {
     /// that width.
     pub fn set_fused_tail(&mut self, fused: bool) {
         self.fused_tail = fused;
+    }
+
+    /// Choose whether a forward leaves its input plus its output in `out`
+    /// (the default). Off, `out` is not written, for a caller whose residual
+    /// is another sum of [`Self::projected`].
+    pub fn set_residual_sum(&mut self, sum: bool) {
+        self.residual_sum = sum;
     }
 
     /// Choose between the folded scan kernel (the default) and the unfolded

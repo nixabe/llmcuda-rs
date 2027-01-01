@@ -175,6 +175,9 @@ impl Qwen4Pass {
 
         let mut gdn =
             GdnBlock::new(ctx, GdnGeometry::from_config(config, tokens, model.eps)).map_err(err)?;
+        // The residual is the streams', and the combine adds the block's
+        // output to it.
+        gdn.set_residual_sum(false);
         // A wide pass's Q8_0 projections outside the attention block take
         // the fp16 tensor cores, not the integer ones: the Gated DeltaNet's
         // and, more to the point, the mixers', whose 8,192-wide input by a
@@ -320,6 +323,7 @@ impl Qwen4Pass {
             attention,
             attn_scratch: {
                 let mut sc = AttnScratch::new(stream, config, tokens).map_err(err)?;
+                sc.set_residual_sum(false);
                 if crate::models::qwen35moe::block::half::enabled_for(true)
                     && GdnBlock::uses_tensor_cores(tokens)
                     && model

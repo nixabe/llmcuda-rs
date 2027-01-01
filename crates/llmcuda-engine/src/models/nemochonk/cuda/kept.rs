@@ -211,13 +211,12 @@ impl NemoCards {
             .collect()
     }
 
-    /// Whether every card would give out `bytes` more as it stands, or with
+    /// Whether card `card` would give out `bytes` more as it stands, or with
     /// the matrices gone that it keeps: no sequence goes for one of those.
-    pub(super) fn have_free(&self, bytes: usize) -> bool {
-        self.cards.iter().all(|card| {
-            let bytes = bytes.saturating_sub(card.model.kept_bytes());
-            has_free::<Cuda>(&card.stream, bytes)
-        })
+    pub(super) fn has_free(&self, card: usize, bytes: usize) -> bool {
+        let card = &self.cards[card];
+        let bytes = bytes.saturating_sub(card.model.kept_bytes());
+        has_free::<Cuda>(&card.stream, bytes)
     }
 
     /// Have the matrices that are kept make way for a sequence of up to

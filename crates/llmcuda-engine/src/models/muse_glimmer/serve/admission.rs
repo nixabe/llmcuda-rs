@@ -128,7 +128,7 @@ impl ModelRuntime for MuseGlimmerRuntime {
                 let growth = self.pass.growth(&self.model, max_seq);
                 // Those matrices are room too, and go before a kept sequence.
                 let kept = self.model.kept_bytes();
-                let has = |bytes: usize| {
+                let has = |_, bytes: usize| {
                     has_free::<Device>(&self.stream, (bytes + growth).saturating_sub(kept))
                 };
                 (self.residents.make_room_for(max_seq, live, has))

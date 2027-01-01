@@ -155,7 +155,7 @@ impl Qwen4State {
 }
 
 impl Footprint for Qwen4State {
-    fn per_position(&self) -> usize {
+    fn per_position(&self, _: usize) -> usize {
         (0..self.cache_layers())
             .map(|layer| {
                 let [k, v, _] = self.row_bytes(layer);
@@ -164,7 +164,7 @@ impl Footprint for Qwen4State {
             .sum()
     }
 
-    fn besides(&self) -> usize {
+    fn besides(&self, _: usize) -> usize {
         let mut floats = 0;
         self.each_carried(&mut |buffer| {
             floats += Device::buffer_len(buffer);
@@ -176,11 +176,11 @@ impl Footprint for Qwen4State {
 }
 
 impl Footprint for Dflash2Context {
-    fn per_position(&self) -> usize {
+    fn per_position(&self, _: usize) -> usize {
         0
     }
 
-    fn besides(&self) -> usize {
+    fn besides(&self, _: usize) -> usize {
         self.bytes()
     }
 }

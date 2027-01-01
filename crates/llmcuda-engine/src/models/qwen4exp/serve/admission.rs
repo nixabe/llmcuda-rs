@@ -144,7 +144,7 @@ impl Qwen4ExpRuntime {
                 let live = self.sequences.values().map(|seq| seq.state.max_seq());
                 let passes = self.passes.iter().map(|(_, pass)| pass);
                 let growth = Qwen4Pass::growth(passes.chain(&self.batches), &self.model, max_seq);
-                let has = |bytes| has_free::<Device>(&self.stream, bytes + growth);
+                let has = |_, bytes| has_free::<Device>(&self.stream, bytes + growth);
                 (self.residents.make_room_for(max_seq, live, has))
                     .map_err(|NoRoom| RuntimeError::NoRoom { positions: full })?;
                 // The one device allocation a request can cause, here at

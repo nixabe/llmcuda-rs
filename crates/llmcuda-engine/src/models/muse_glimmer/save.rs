@@ -10,21 +10,21 @@ use crate::cache::residents::Footprint;
 use crate::cache::{Saved, SequenceSave};
 
 impl Footprint for MuseState {
-    fn per_position(&self) -> usize {
+    fn per_position(&self, _: usize) -> usize {
         self.position_bytes()
     }
 
-    fn besides(&self) -> usize {
+    fn besides(&self, _: usize) -> usize {
         self.bytes() - self.position_bytes() * MuseState::max_seq(self)
     }
 }
 
 impl Footprint for MuseDraftContext {
-    fn per_position(&self) -> usize {
+    fn per_position(&self, _: usize) -> usize {
         0
     }
 
-    fn besides(&self) -> usize {
+    fn besides(&self, _: usize) -> usize {
         self.bytes()
     }
 }

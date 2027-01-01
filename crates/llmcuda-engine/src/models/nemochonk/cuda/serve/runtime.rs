@@ -213,7 +213,7 @@ impl ModelRuntime for NemoRuntime {
                 // a later, longer request can take it over.
                 let capacity = self.residents.capacity(full);
                 let live = self.sequences.values().map(|seq| seq.state.capacity());
-                let has = |bytes| self.cards.have_free(bytes);
+                let has = |card, bytes| self.cards.has_free(card, bytes);
                 (self.residents.make_room_for(capacity, live, has))
                     .map_err(|NoRoom| RuntimeError::NoRoom { positions: full })?;
                 let state = self.new_sequence(capacity)?;

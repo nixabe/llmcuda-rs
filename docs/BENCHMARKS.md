@@ -4283,10 +4283,10 @@ and one that resumes a longer sequence has all of that one's caches. So the
 matrices make way. Before the cards are asked for more than was planned, a card
 that is short drops its matrices from the last, 1 GiB at a time, until it has
 what is asked and 1 GiB beside it; where kept conversations are weighed against
-a new one the matrices count as free. Every card comes to the end of its work
-before the first matrix goes, for two that divide the layers read theirs in
-passes that wait for each other. What was dropped is turned into binary16 for
-each product again, to the same bits. A request within its share is not checked:
+a new one, each card for its own layers' part of them, the matrices count as
+free. Every card comes to the end of its work before the first matrix goes, for
+two that divide the layers read theirs in passes that wait for each other. What
+was dropped is turned into binary16 for each product again, to the same bits. A request within its share is not checked:
 its room was set aside, and the check would wait for the passes under way. A
 server whose pieces are under 512 rows keeps none, for they never reach the
 library. An encoder on demand changes nothing here, for it works in a pass's

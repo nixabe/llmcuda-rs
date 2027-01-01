@@ -12,6 +12,7 @@ use smallvec::SmallVec;
 
 use super::super::device::{Device, Stream};
 use super::super::dflash2::{MuseDflash2, MuseDraftContext};
+use super::super::host_row::HostRow;
 use super::super::images::MuseImages;
 use super::super::{
     MAX_BATCHED_DECODES, MAX_VERIFY_ROWS, MuseCheckpoint, MuseModel, MusePass, MuseState,
@@ -29,7 +30,7 @@ pub(crate) struct MuseGlimmerRuntime {
     pub(super) model: MuseModel,
     pub(super) pass: MusePass,
     pub(super) sequences: HashMap<RequestId, Sequence>,
-    pub(super) host_logits: Vec<f32>,
+    pub(super) host_logits: HostRow,
     pub(super) scratch: Vec<(f32, u32)>,
     pub(super) pass_tokens: Vec<u32>,
     pub(super) eos: SmallVec<[i32; 2]>,
@@ -200,12 +201,13 @@ impl MuseGlimmerRuntime {
             SnapshotArenaSize::NONE,
         )?;
         let vocab = config.vocab_size;
+        let host_logits = HostRow::new(&stream, vocab as usize)?;
         Ok(Self {
             stream,
             model,
             pass,
             sequences: HashMap::with_capacity(runtime.max_batch * 4),
-            host_logits: vec![0.0; vocab as usize],
+            host_logits,
             scratch: Vec::with_capacity(vocab as usize),
             pass_tokens: Vec::with_capacity(width.max(MAX_BATCHED_DECODES)),
             eos,

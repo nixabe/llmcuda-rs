@@ -14,8 +14,11 @@
 //! the warm-up's is the one to compare. `LLMCUDA_BENCH_VERIFY=<m>[,...]`
 //! then times, at `N` = 1, verify passes of `m` rows of the one sequence
 //! after its prefill, each taken back before the next: a drafted step's
-//! trunk at that depth. `LLMCUDA_BENCH_CHUNK` caps the prefill pieces
-//! (the pass's width) below 2048, as the server's `--prefill-chunk`;
+//! trunk at that depth. `LLMCUDA_BENCH_PICK=<prompt.ids>`, a file of token
+//! ids between spaces, then times, at `N` = 1, `TG` steps after that prompt
+//! whose tokens are picked on the host (`muse_pick.rs`).
+//! `LLMCUDA_BENCH_CHUNK` caps the prefill pieces (the pass's width) below
+//! 2048, as the server's `--prefill-chunk`;
 //! `LLMCUDA_CACHE_TYPE_K` and `LLMCUDA_CACHE_TYPE_V` set the cache format
 //! as its `--cache-type-k` and `--cache-type-v` do (q8_0 on the HIP forward
 //! only).
@@ -175,6 +178,15 @@ fn run(args: &[String], profile: Option<Profiler>) -> Result<()> {
         }
         if n == 1 {
             verify_steps(&stream, &model, &mut pass, &mut states[0], depth + pp, tg)?;
+            if let Ok(ids) = std::env::var("LLMCUDA_BENCH_PICK") {
+                let ids = std::fs::read_to_string(ids)?;
+                let ids: Vec<u32> = ids
+                    .split_whitespace()
+                    .map(str::parse)
+                    .collect::<std::result::Result<_, _>>()?;
+                pass.reserve(&stream, &model, ids.len() + tg + 1)?;
+                super::muse_pick::steps(&stream, &model, &mut pass, &file, &ids, tg)?;
+            }
         }
     }
     Ok(())

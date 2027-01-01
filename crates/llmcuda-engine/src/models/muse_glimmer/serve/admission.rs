@@ -289,13 +289,8 @@ impl ModelRuntime for MuseGlimmerRuntime {
                     let token = if seq.picker.greedy() {
                         self.pass.greedy(&self.stream, &self.model, 1)?[0]
                     } else {
-                        Device::copy_to_host(
-                            &self.stream,
-                            self.pass.logits(),
-                            0,
-                            &mut self.host_logits,
-                        )?;
-                        seq.picker.pick(&mut self.host_logits, &mut self.scratch)
+                        let logits = self.host_logits.read(&self.stream, &self.pass, 0, 1)?;
+                        seq.picker.pick(logits, &mut self.scratch)
                     };
                     seq.output
                         .emit(&self.eos, item.id, token, &mut generated, &mut stopped);

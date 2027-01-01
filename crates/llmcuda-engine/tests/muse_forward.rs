@@ -22,7 +22,7 @@ use cudarc::driver::{CudaContext, CudaStream};
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::device::driver_available;
-use llmcuda_engine::models::muse_glimmer::cuda::{MuseModel, MusePass, MuseState};
+use llmcuda_engine::models::muse_glimmer::cuda::{HostRow, MuseModel, MusePass, MuseState};
 use llmcuda_gguf::GgufFile;
 use llmcuda_kernels::compare::compare;
 
@@ -273,6 +273,34 @@ fn a_wide_piece_through_the_library_follows_hgemm() {
     );
     assert!(c.cosine_similarity >= LIBRARY_COSINE);
     assert_eq!(argmax(&lib_logits), argmax(&hg_logits));
+}
+
+/// A row of logits comes to page-locked memory as it comes to ordinary, and a
+/// row the pass did not leave is refused.
+#[test]
+fn a_row_of_logits_in_page_locked_memory_is_the_passes() {
+    let Some(s) = setup() else { return };
+    let tokens: Vec<u32> = s.golden.tokens().iter().map(|&t| t as u32).collect();
+    let vocab = s.model.vocab();
+    let mut pass = MusePass::new(&s.stream, &s.model, 64, 4096).unwrap();
+    let mut state = MuseState::new(&s.stream, &s.model, 4096).unwrap();
+    pass.prefill(&s.stream, &s.model, &mut state, &tokens, false, None)
+        .unwrap();
+    pass.verify(&s.stream, &s.model, &mut state, &[40_171, 13, 220], None)
+        .unwrap();
+    let want = logits(&s, &pass, 3);
+    let mut row = HostRow::new(&s.stream, vocab).unwrap();
+    for at in [0, 2, 1] {
+        let got = row.read(&s.stream, &pass, at, 3).unwrap();
+        let same = |(a, b): (&f32, &f32)| a.is_finite() && a.to_bits() == b.to_bits();
+        assert_eq!(got.len(), vocab);
+        assert!(got.iter().zip(&want[at * vocab..]).all(same), "row {at}");
+        // A sampler works in the row; the next is read over it.
+        got.fill(f32::NEG_INFINITY);
+    }
+    for (at, live) in [(3, 3), (0, 0), (usize::MAX, 3), (1 << 20, usize::MAX)] {
+        assert!(row.read(&s.stream, &pass, at, live).is_err(), "row {at}");
+    }
 }
 
 #[test]

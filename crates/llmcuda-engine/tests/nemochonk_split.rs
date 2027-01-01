@@ -24,8 +24,9 @@ use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use llmcuda_engine::cache::buffer::Home;
 use llmcuda_engine::models::nemochonk::cuda::{NemoCards, NemoMtp, NemoSave, NemoSequence};
+use llmcuda_engine::models::nemochonk::{self, Takes};
 use llmcuda_gguf::GgufFile;
-use llmcuda_model::{KvCacheType, ModelConfig, NemoConfig};
+use llmcuda_model::{KvCacheType, ModelConfig, NemoConfig, SplitMode};
 
 /// Attention, a dense block, mixers alone and routed experts.
 const LAYERS: usize = 10;
@@ -488,6 +489,29 @@ fn the_widest_passes_of_1087_rows_are_their_pieces() {
     the_widest_passes(1087, &[1087, 1086]);
 }
 
+/// What a sequence takes of each of `cards` is what a server plans for it and
+/// what the serving test reckons with. One card that had the whole model, which
+/// may not be here, would have the caches of them all and every state.
+fn takes_what_is_planned(cards: &NemoCards, file: &GgufFile, split: SplitMode) {
+    let config = cards.config();
+    let plan =
+        |split, of: &[u64]| nemochonk::sequence_takes(file, config, split, 0, of).expect("a plan");
+    let takes = plan(split, &[48 << 30; 2]);
+    let made = cards.sequence_bytes(CAPACITY, KvCacheType::F16, false);
+    let planned = |t: &Takes| CAPACITY as u64 * t.position + t.states;
+    let planned: Vec<usize> = takes.iter().map(|t| planned(t) as usize).collect();
+    assert_eq!(made, planned, "{split:?}");
+    let alone = plan(SplitMode::None, &[1 << 40]);
+    let states: u64 = takes.iter().map(|t| t.states).sum();
+    let caches = takes.iter().map(|t| t.position);
+    let position = match split {
+        SplitMode::Tensor => caches.max().expect("a card"),
+        _ => caches.sum(),
+    };
+    assert_eq!(alone, [Takes { position, states }]);
+    println!("{split:?}: {takes:?}, and on one card {alone:?}");
+}
+
 /// Matrices that are kept in binary16 make way while the passes that read them
 /// are still under way on both cards, which wait for each other: some of one
 /// card's, some of the other's, and then all. What a prompt goes on with is the
@@ -518,6 +542,12 @@ fn matrices_that_make_way_change_no_bit() {
             }
         };
         let mut cards = cards.expect("the model loads");
+        let split = if halves {
+            SplitMode::Tensor
+        } else {
+            SplitMode::Layer
+        };
+        takes_what_is_planned(&cards, &file, split);
         // The logits of the prompt's last rows, and what went of each card's
         // matrices behind its first two passes, of which nobody waits for one.
         let read = |cards: &mut NemoCards, bytes: [usize; 2]| {

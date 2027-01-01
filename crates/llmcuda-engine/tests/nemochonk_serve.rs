@@ -29,11 +29,12 @@ use cudarc::driver::{CudaSlice, CudaStream};
 use llmcuda_backend::Backend;
 use llmcuda_cache::CacheConfig;
 use llmcuda_cuda::Cuda;
-use llmcuda_cuda::kernels::nemo::{CacheRow, INDEX_DIM};
 use llmcuda_engine::image::{ImagePlacement, SequenceImage};
+use llmcuda_engine::models::nemochonk::{self, Takes};
 use llmcuda_engine::{
     Devices, Engine, SamplingParams, ServingConfig, SnapshotArenaSize, Speculation, WorkerPlan,
 };
+use llmcuda_gguf::GgufFile;
 use llmcuda_kernels::pixtral_vision::preprocess;
 use llmcuda_model::{
     DeviceBackend, KvCacheType, ModelConfig, NemoConfig, PixtralConfig, SplitMode,
@@ -434,23 +435,6 @@ fn guests(s: &mut Served, pictured: bool) -> Vec<Vec<i32>> {
 
 const GIB: usize = 1 << 30;
 
-/// Device bytes that a position takes of each of `cards`, in binary16: every
-/// attention layer's caches of two cards that divide the layers' widths, and of
-/// cards that divide the layers as many each, their own.
-fn per_position(model: &ModelConfig, cards: usize, split: SplitMode) -> Vec<usize> {
-    let nemo: &NemoConfig = model.get().expect("a nemochonk configuration");
-    let (layers, count) = (model.num_layers as usize, cards);
-    let caches = |card: usize| {
-        let own = match split {
-            SplitMode::Layer => card * layers / count..(card + 1) * layers / count,
-            _ => 0..layers,
-        };
-        let attends = own.filter(|&l| nemo.is_attention(l as u32)).count();
-        attends * 2 * (CacheRow::F16.bytes() + INDEX_DIM)
-    };
-    (0..cards).map(caches).collect()
-}
-
 /// What of the cards' memory is not the engine's.
 struct Others {
     streams: Vec<Arc<CudaStream>>,
@@ -476,16 +460,19 @@ impl Others {
         self.streams.iter().map(free).collect()
     }
 
-    /// Take all of each card but `bytes` of it.
-    fn leave(&mut self, bytes: &[usize]) {
+    /// Take all of each card but `bytes` of it, and nothing of one that has no
+    /// more: what each has free then.
+    fn leave(&mut self, bytes: &[usize]) -> Vec<usize> {
         let free = self.free();
         for ((stream, free), bytes) in self.streams.iter().zip(free).zip(bytes) {
-            let more = free.checked_sub(*bytes);
-            let more = more.unwrap_or_else(|| panic!("{free} bytes free, for {bytes}"));
-            // SAFETY: nothing reads it.
-            let held = unsafe { Cuda::alloc_uninit::<u8>(stream, more) };
-            self.held.push(held.expect("what is free"));
+            let more = free.saturating_sub(*bytes);
+            if more > 0 {
+                // SAFETY: nothing reads it.
+                let held = unsafe { Cuda::alloc_uninit::<u8>(stream, more) };
+                self.held.push(held.expect("what is free"));
+            }
         }
+        self.free()
     }
 }
 
@@ -495,60 +482,84 @@ impl Others {
 struct Tight {
     served: Served,
     others: Others,
-    /// Bytes of a position on each card, and positions of a slot's share.
-    each: Vec<usize>,
+    /// What a sequence takes of each card, and positions of a slot's share.
+    takes: Vec<Takes>,
     share: usize,
     /// What each card was left with.
     left: Vec<usize>,
 }
 
 impl Tight {
-    /// Of a sequence besides its positions, and a little that is not counted.
-    const STATES: usize = 48 << 20;
-
-    /// Slots of 1.5 GiB each on the card that has the most of them.
+    /// So many slots, of some `bytes` each on the card that has the most of
+    /// them. One card has some 8.7 GiB beside the smallest file of the model and
+    /// a pass's memory, for the slots, 2 GiB and the weights that are kept.
     fn load(
         path: &Path,
         model: &ModelConfig,
         (cards, split): (&[usize], SplitMode),
-        slots: u32,
+        (slots, bytes): (u32, usize),
         mmproj: Option<PathBuf>,
     ) -> Self {
-        let each = per_position(model, cards.len(), split);
-        let share = Self::positions(&each, 3 * GIB / 2);
+        let file = GgufFile::open(path).expect("the file parses");
+        let capacity = |&card: &usize| {
+            let device = Cuda::open(card).expect("it opens");
+            Cuda::memory_info(&device).expect("its memory").total
+        };
+        let capacities: Vec<u64> = cards.iter().map(capacity).collect();
+        let takes = |positions: u64| {
+            let takes = nemochonk::sequence_takes(&file, model, split, positions, &capacities);
+            takes.expect("the layers lie on the cards")
+        };
+        let share = Self::positions(&takes(0), bytes);
         let of_all = (slots, slots * share as u32);
+        let takes = takes(of_all.1.into());
         let served = Served::over(path, model, (cards, split), of_all, mmproj, None);
-        let planned = |each: &usize| slots as usize * (share * each + Self::STATES);
-        let left: Vec<usize> = each.iter().map(|each| planned(each) + 2 * GIB).collect();
+        let planned = |takes: &Takes| slots as usize * Self::bytes(takes, share) + 2 * GIB;
+        let planned: Vec<usize> = takes.iter().map(planned).collect();
         let mut others = Others::on(cards);
-        others.leave(&left);
+        // A card whose memory ran out before its matrices did has that much
+        // already, but for what the allocator takes beside each of them.
+        let left = others.leave(&planned);
+        assert!(
+            left.iter()
+                .zip(&planned)
+                .all(|(left, planned)| left + (256 << 20) > *planned),
+            "{left:?} bytes free of the {planned:?} that a server leaves"
+        );
         Self {
             served,
             others,
-            each,
+            takes,
             share,
             left,
         }
     }
 
+    /// Bytes that a sequence of so many positions takes of a card.
+    fn bytes(takes: &Takes, positions: usize) -> usize {
+        positions * takes.position as usize + takes.states as usize
+    }
+
     /// Positions that take `bytes` of the card that has the most of them.
-    fn positions(each: &[usize], bytes: usize) -> usize {
-        let most = each.iter().max().expect("a card");
-        (bytes / most).next_multiple_of(1024)
+    fn positions(takes: &[Takes], bytes: usize) -> usize {
+        let most = takes.iter().map(|takes| takes.position as usize).max();
+        (bytes / most.expect("a card")).next_multiple_of(1024)
     }
 
     fn place(&mut self, prompt: &[i32]) -> u64 {
         self.served.place((prompt, &[]), 6)
     }
 
-    /// Of each card what the weights have given back, with sequences of so many
-    /// positions in all on it; to some MiB.
-    fn given(&self, positions: usize) -> Vec<i64> {
+    /// Of each card what the weights have given back, with sequences `made` for
+    /// so many positions each on it; to some MiB.
+    fn given(&self, made: &[usize]) -> Vec<i64> {
         let free = self.others.free();
-        let cards = free.iter().zip(&self.left).zip(&self.each);
-        cards
-            .map(|((free, left), each)| (free + positions * each) as i64 - *left as i64)
-            .collect()
+        let cards = free.iter().zip(&self.left).zip(&self.takes);
+        let given = cards.map(|((free, left), takes)| {
+            let made: usize = made.iter().map(|&made| Self::bytes(takes, made)).sum();
+            (free + made) as i64 - *left as i64
+        });
+        given.collect()
     }
 }
 
@@ -580,9 +591,9 @@ fn a_request_longer_than_its_share_finds_room_beside_others() {
         _ => &[SplitMode::Layer],
     };
     for &split in splits {
-        let mut s = Tight::load(&path, &model, (&cards, split), 3, None);
+        let mut s = Tight::load(&path, &model, (&cards, split), (3, 3 * GIB / 2), None);
         let share = s.share;
-        let more = |bytes| share + Tight::positions(&s.each, bytes);
+        let more = |bytes| share + Tight::positions(&s.takes, bytes);
         let (long, longer) = (more(5 * GIB / 2), more(3 * GIB / 4));
         let first = prompt(1, long - 64);
         let (long_one, a, b) = (
@@ -593,7 +604,7 @@ fn a_request_longer_than_its_share_finds_room_beside_others() {
         let (said, begun) = s.served.run(&[a, b]);
         assert!(said.iter().all(|said| said.len() == 6), "{said:?}");
         assert!(begun.values().all(|&reused| reused == 0), "{begun:?}");
-        let given = s.given(long + 2 * share);
+        let given = s.given(&[long, share, share]);
         println!("{split:?}: beside one of {long} positions {said:?}, {given:?} bytes given back");
         assert!(given.iter().any(|&given| given > GIB as i64), "{given:?}");
 
@@ -611,7 +622,7 @@ fn a_request_longer_than_its_share_finds_room_beside_others() {
             "the long sequence was not resumed at a checkpoint: {begun:?}"
         );
         assert_eq!((begun[&other], begun[&c]), (0, 0));
-        let more = s.given(long + longer + share);
+        let more = s.given(&[long, longer, share]);
         println!(
             "{split:?}: resumed at {}, {more:?} given back",
             begun[&again]
@@ -644,7 +655,13 @@ fn slots_find_the_room_that_was_left_for_them() {
         (2, true) => SplitMode::Tensor,
         _ => SplitMode::Layer,
     };
-    let mut s = Tight::load(&path, &model, (&cards, split), 4, Some(mmproj));
+    let mut s = Tight::load(
+        &path,
+        &model,
+        (&cards, split),
+        (4, 3 * GIB / 4),
+        Some(mmproj),
+    );
     let share = s.share;
     let shown = |s: &mut Tight, first, second| {
         let (tokens, images) = pictures(first, second);
@@ -657,12 +674,13 @@ fn slots_find_the_room_that_was_left_for_them() {
     assert!(!said[0].is_empty() && said[0] != said[1], "{said:?}");
     let text = s.place(&prompt(2, 40));
     s.served.run(&[text]);
-    let given = s.given(3 * share);
+    let given = s.given(&[share; 3]);
     println!("{split:?}: {said:?}, {given:?} bytes given back");
     assert!(given.iter().all(|given| given.abs() < 128 << 20));
 
     // Half of the fourth slot's caches are left.
-    let half: Vec<usize> = s.each.iter().map(|each| share * each / 2).collect();
+    let half = |takes| Tight::bytes(takes, share) / 2;
+    let half: Vec<usize> = s.takes.iter().map(half).collect();
     s.others.leave(&half);
     let text = s.place(&prompt(4, 40));
     let (texts, begun) = s.served.run(&[text]);

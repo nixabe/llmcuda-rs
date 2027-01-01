@@ -9,7 +9,7 @@ use llmcuda_hip::{HipBuffer, HipDevice, HipStream};
 use llmcuda_model::config::LayerKind;
 
 use super::{
-    Logits, MAX_GROUP, MMA_MIN_EXPERT_POSITIONS, Profile, Qwen4Error, Qwen4Model, Qwen4Pass,
+    Left, Logits, MAX_GROUP, MMA_MIN_EXPERT_POSITIONS, Profile, Qwen4Error, Qwen4Model, Qwen4Pass,
     Qwen4State, Run, Scratch, Waypoint, err, recent,
 };
 
@@ -35,6 +35,7 @@ impl Qwen4Pass {
             tokens,
             logits: Hip::alloc_zeros::<f32>(stream, model.config.vocab_size as usize)
                 .map_err(err)?,
+            left: Left::Nothing,
             row_logits: None,
         })
     }
@@ -208,9 +209,11 @@ impl Qwen4Pass {
         Ok(state)
     }
 
-    /// The logits of the last position of the last run that made them.
-    pub fn logits(&self) -> &HipBuffer<f32> {
-        &self.logits
+    /// The logits of the last position of the last run, if it made them: not
+    /// a piece that was not asked for any, a window, whose rows are
+    /// [`Self::row_logits`], or a run that failed.
+    pub fn logits(&self) -> Option<&HipBuffer<f32>> {
+        self.left.last().is_ok().then_some(&self.logits)
     }
 
     /// Run `tokens` — exactly [`Self::tokens`] of them — as the next
@@ -249,9 +252,9 @@ impl Qwen4Pass {
     /// A piece of a prompt, as [`Self::run`] takes it or, of several
     /// passes, [`Self::run_group`]. With `logits`, those of its last
     /// position are left in [`Self::logits`]. Without, as for every piece
-    /// but a prompt's last, [`Self::logits`] is left as it was, and what
-    /// only they read is not run: the head, and all of the last layer that
-    /// the sequence does not keep. The state is the same bits either way.
+    /// but a prompt's last, there are none, and what only they read is not
+    /// run: the head, and all of the last layer that the sequence does not
+    /// keep. The state is the same bits either way.
     pub fn run_piece(
         &mut self,
         stream: &Arc<HipStream>,
@@ -347,6 +350,7 @@ impl Qwen4Pass {
         on: Waypoint<'_>,
         logits: Logits,
     ) -> Result<(), Qwen4Error> {
+        self.left = Left::Nothing;
         let t = self.tokens;
         let group = tokens.len() / t;
         if group == 0 || !tokens.len().is_multiple_of(t) {
@@ -400,6 +404,11 @@ impl Qwen4Pass {
 
         state.position += tokens.len();
         recent::advance(&mut state.recent, tokens, model.window());
+        self.left = match logits {
+            Logits::Nothing => Left::Nothing,
+            Logits::Last => Left::Last,
+            Logits::EveryRow => Left::Rows(t),
+        };
         Ok(())
     }
 }

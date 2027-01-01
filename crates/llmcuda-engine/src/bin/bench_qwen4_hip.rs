@@ -248,7 +248,13 @@ fn main() {
     Hip::synchronize(&stream).expect("the device finishes");
     let wall = started.elapsed();
     let mut logits = vec![0.0f32; vocab as usize];
-    Hip::copy_to_host(&stream, step.logits(), 0, &mut logits).expect("read back");
+    Hip::copy_to_host(
+        &stream,
+        step.logits().expect("the step's logits"),
+        0,
+        &mut logits,
+    )
+    .expect("read back");
     Hip::synchronize(&stream).expect("the device finishes");
     let checksum = logits.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, v| {
         (h ^ u64::from(v.to_bits())).wrapping_mul(0x0100_0000_01b3)

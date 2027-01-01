@@ -21,6 +21,8 @@
 //! the few fields they read `pub(super)`.
 
 #[cfg(any(feature = "cuda", feature = "hip"))]
+mod left;
+#[cfg(any(feature = "cuda", feature = "hip"))]
 mod recent;
 pub(super) mod spec;
 

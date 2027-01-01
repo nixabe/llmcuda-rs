@@ -136,7 +136,8 @@ fn a_prompt_past_the_budget_matches_llama_cpp() {
         }
         Cuda::synchronize(&stream).expect("the stream drains");
         let seconds = started.elapsed().as_secs_f64();
-        let logits = Cuda::download(&stream, passes[last].1.logits()).expect("read back");
+        let logits = Cuda::download(&stream, passes[last].1.logits().expect("the run's logits"))
+            .expect("read back");
         let r = compare(&logits, golden.logits());
         let (ours, theirs) = (top(&logits, 5), top(golden.logits(), 5));
         println!(
@@ -242,7 +243,8 @@ fn what_the_first_two_positions_decide() {
                 .expect("the pass runs");
             (
                 Cuda::download(&stream, pass.final_hidden()).expect("read back")[..w * n].to_vec(),
-                Cuda::download(&stream, pass.logits()).expect("read back"),
+                Cuda::download(&stream, pass.logits().expect("the run's logits"))
+                    .expect("read back"),
             )
         };
         let mut hidden = Vec::new();
@@ -374,14 +376,16 @@ fn a_piece_through_a_wide_pass_does_not_depend_on_its_width() {
             hidden.truncate(len * n);
             through.push((
                 hidden,
-                Cuda::download(&stream, pass.logits()).expect("read back"),
+                Cuda::download(&stream, pass.logits().expect("the run's logits"))
+                    .expect("read back"),
             ));
         }
         let mut own = build(len);
         own.run(&stream, &model, &mut own_state, piece)
             .expect("the exact pass runs");
         let own_hidden = Cuda::download(&stream, own.final_hidden()).expect("read back");
-        let own_logits = Cuda::download(&stream, own.logits()).expect("read back");
+        let own_logits =
+            Cuda::download(&stream, own.logits().expect("the run's logits")).expect("read back");
 
         let differing = |a: &[f32], b: &[f32]| {
             a.iter()
@@ -558,7 +562,8 @@ fn the_device_matches_the_reference_past_the_budget() {
             at += w;
             last = i;
         }
-        let logits = Cuda::download(&stream, passes[last].1.logits()).expect("read back");
+        let logits = Cuda::download(&stream, passes[last].1.logits().expect("the run's logits"))
+            .expect("read back");
         let r = compare(&logits, &ref_logits);
         let what = if fp32 {
             "device, fp32 projections, against the reference"
@@ -916,7 +921,7 @@ fn what_a_wide_pass_costs_against_fp32() {
             .expect("the pass runs");
         (
             Cuda::download(&stream, pass.final_hidden()).expect("read back"),
-            Cuda::download(&stream, pass.logits()).expect("read back"),
+            Cuda::download(&stream, pass.logits().expect("the run's logits")).expect("read back"),
         )
     };
     let (exact, wide) = (run(true), run(false));

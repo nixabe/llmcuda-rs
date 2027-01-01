@@ -446,7 +446,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 if host_choice {
                                     Cuda::copy_to_host(
                                         &stream,
-                                        step.logits(),
+                                        step.logits().ok_or("the step left no logits")?,
                                         0,
                                         &mut host_logits,
                                     )?;

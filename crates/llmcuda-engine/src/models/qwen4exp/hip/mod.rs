@@ -72,6 +72,7 @@ use llmcuda_model::config::{KvCacheType, KvCacheTypes};
 use llmcuda_model::{EngramConfig, ModelConfig};
 
 pub use super::EngramPlacement;
+use super::left::Left;
 use super::{Qwen4Error, err, recent};
 use crate::device::hip as device;
 use crate::models::qwen35moe::vision::hip as vision;
@@ -692,6 +693,8 @@ enum Logits {
 pub struct Qwen4Pass {
     tokens: usize,
     logits: HipBuffer<f32>,
+    /// What of `logits` and `row_logits` the last run made.
+    left: Left,
     /// Every row's logits, for a pass that has run a window
     /// ([`Qwen4Pass::run_rows`]).
     row_logits: Option<HipBuffer<f32>>,

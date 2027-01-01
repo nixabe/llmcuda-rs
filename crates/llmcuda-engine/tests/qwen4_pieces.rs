@@ -83,6 +83,7 @@ fn with_model(mtp: bool) {
         Err(error) => panic!("the model loads: {error}"),
     };
     check(&ctx, &stream, &model, mtp);
+    only_the_last_runs_logits_are_read(&ctx, &stream, &model, mtp);
 }
 
 fn load(
@@ -93,6 +94,83 @@ fn load(
 ) -> Result<Qwen4Model, String> {
     Qwen4Model::load_serving(ctx, stream, file, EngramPlacement::Mapped, None, 0, mtp)
         .map_err(|e| e.to_string())
+}
+
+/// A pass answers for the run that came last, and for no more than that one
+/// made: its buffers hold an earlier run's logits, which are not handed out
+/// as the later one's.
+fn only_the_last_runs_logits_are_read(
+    ctx: &Arc<CudaContext>,
+    stream: &Arc<CudaStream>,
+    model: &Qwen4Model,
+    mtp: bool,
+) {
+    #[derive(Debug, PartialEq)]
+    enum Made {
+        Nothing,
+        Last,
+        Rows,
+    }
+    let max_seq = 64;
+    let held = |pass: &mut Qwen4Pass, made: Made, after: &str| {
+        let (last, rows) = (made == Made::Last, made == Made::Rows);
+        assert_eq!(pass.logits().is_some(), last, "{after}: logits");
+        assert_eq!(pass.greedy(stream).is_ok(), last, "{after}: greedy");
+        assert_eq!(pass.row_logits().is_some(), rows, "{after}: row_logits");
+        assert_eq!(pass.batch_logits().is_some(), rows, "{after}: batch_logits");
+        let mut all = vec![0; pass.tokens()];
+        let chosen = pass.greedy_batch(stream, &mut all);
+        assert_eq!(chosen.is_ok(), rows, "{after}: greedy_batch");
+        let mut short = vec![0; pass.tokens() - 1];
+        assert!(pass.greedy_batch(stream, &mut short).is_err(), "{after}");
+    };
+    let mut pass = Qwen4Pass::new(ctx, stream, model, 2).expect("a pass");
+    pass.reserve(stream, model, max_seq).expect("its scratch");
+    held(&mut pass, Made::Nothing, "a new pass");
+    pass.prepare_rows(stream, model).expect("its rows' head");
+    held(&mut pass, Made::Nothing, "a new pass with a head a row");
+
+    let mut state = pass.new_state(stream, model, max_seq).expect("a sequence");
+    let two = [token(0), token(1)];
+    pass.run(stream, model, &mut state, &two).expect("a pass");
+    held(&mut pass, Made::Last, "a pass");
+    pass.run_piece(stream, model, &mut state, &two, false)
+        .expect("a piece");
+    held(
+        &mut pass,
+        Made::Nothing,
+        "a piece not read after one that was",
+    );
+    pass.run_rows(stream, model, &mut state, &two)
+        .expect("a window");
+    held(&mut pass, Made::Rows, "a window");
+    if mtp {
+        pass.catch_up(stream, model, &mut state, &two)
+            .expect("its rows are kept");
+        held(&mut pass, Made::Rows, "a window caught up with");
+    }
+    pass.run_piece(stream, model, &mut state, &two, false)
+        .expect("a piece");
+    held(&mut pass, Made::Nothing, "a piece not read after a window");
+    pass.run_group(stream, model, &mut state, &[two, two].concat())
+        .expect("a group");
+    held(&mut pass, Made::Last, "a group");
+    if !mtp {
+        // A sequence the MTP block drafts for does not step in a batch.
+        let mut other = pass.new_state(stream, model, max_seq).expect("a sequence");
+        pass.run_batch(stream, model, &mut [&mut state, &mut other], &two)
+            .expect("a step of two");
+        held(&mut pass, Made::Rows, "a batched step");
+    }
+    pass.run(stream, model, &mut state, &two).expect("a pass");
+    held(&mut pass, Made::Last, "a pass after rows");
+    let outside = [token(0), model.config().vocab_size];
+    pass.run_piece(stream, model, &mut state, &outside, true)
+        .expect_err("a token there is none of");
+    held(&mut pass, Made::Nothing, "a run that failed");
+    pass.run_batch(stream, model, &mut [&mut state], &two)
+        .expect_err("a sequence for two rows");
+    held(&mut pass, Made::Nothing, "a step that failed");
 }
 
 fn check(ctx: &Arc<CudaContext>, stream: &Arc<CudaStream>, model: &Qwen4Model, mtp: bool) {
@@ -147,7 +225,10 @@ fn check(ctx: &Arc<CudaContext>, stream: &Arc<CudaStream>, model: &Qwen4Model, m
             }
             .expect("the piece runs");
             if last {
-                out.push(("the prompt's last position", read(pass.logits())));
+                out.push((
+                    "the prompt's last position",
+                    read(pass.logits().expect("the run's logits")),
+                ));
             }
         }
         assert_eq!(state.position(), depth);
@@ -156,14 +237,14 @@ fn check(ctx: &Arc<CudaContext>, stream: &Arc<CudaStream>, model: &Qwen4Model, m
             for link in 0..2 {
                 step.draft(stream, model, &mut state, token(depth + link), link)
                     .expect("the link runs");
-                out.push(("a draft", read(step.logits())));
+                out.push(("a draft", read(step.logits().expect("the run's logits"))));
             }
             step.end_draft(stream, &mut state).expect("the chain ends");
         }
         for p in depth..depth + STEPS {
             step.run(stream, model, &mut state, &[token(p)])
                 .expect("the step runs");
-            out.push(("a step", read(step.logits())));
+            out.push(("a step", read(step.logits().expect("the run's logits"))));
         }
         out
     };

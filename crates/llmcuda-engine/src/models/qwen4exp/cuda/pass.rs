@@ -14,6 +14,7 @@ use llmcuda_cuda::kernels::qwen4_step::{BATCH_SLOTS, Qwen4SelectKernels, Qwen4St
 use llmcuda_cuda::kernels::qwen4_wide::Qwen4WideKernels;
 use llmcuda_model::config::LayerKind;
 
+use super::super::left::Left;
 use super::super::{Qwen4Error, err};
 use super::batch::{BatchHead, Greedy};
 use super::layers::Logits;
@@ -158,6 +159,8 @@ pub struct Qwen4Pass {
     pub(super) engram_normalized: CudaSlice<f32>,
     pub(super) engram_conv: CudaSlice<f32>,
     pub(super) greedy: Greedy,
+    /// What of [`Self::logits`] and [`Self::batch_logits`] the last run made.
+    pub(super) left: Left,
     /// A block output not yet added to the streams ([`Self::combine`]).
     pub(super) pending: Option<BlockOut>,
 
@@ -446,6 +449,7 @@ impl Qwen4Pass {
             engram_normalized: zeros(engram_wide.max(1))?,
             engram_conv: zeros(engram_wide.max(1))?,
             greedy: Greedy::new(stream, 1)?,
+            left: Left::Nothing,
             pending: None,
             mtp_cols: zeros(if model.has_mtp() {
                 tokens * 2 * wide
@@ -566,9 +570,11 @@ impl Qwen4Pass {
         passes.map(of).sum()
     }
 
-    /// The logits of the last position of the last pass.
-    pub fn logits(&self) -> &CudaSlice<f32> {
-        &self.logits
+    /// The logits of the last position of the last run, if it made them: not
+    /// a piece that was not asked for any, a window or batched step, whose
+    /// rows are [`Self::row_logits`], or a run that failed.
+    pub fn logits(&self) -> Option<&CudaSlice<f32>> {
+        self.left.last().is_ok().then_some(&self.logits)
     }
 
     /// The hidden states the LM head reads, every position of the last pass:
@@ -608,10 +614,9 @@ impl Qwen4Pass {
     /// A piece of a prompt, as [`Self::run`] takes it or, of several
     /// passes, [`Self::run_group`]. With `logits`, those of its last
     /// position are left in [`Self::logits`]. Without, as for every piece
-    /// but a prompt's last, [`Self::logits`] is left as it was, and what
-    /// only they read is not run: the head, and all of the last layer that
-    /// neither the sequence nor its MTP block keeps. The state is the same
-    /// bits either way.
+    /// but a prompt's last, there are none, and what only they read is not
+    /// run: the head, and all of the last layer that neither the sequence
+    /// nor its MTP block keeps. The state is the same bits either way.
     pub fn run_piece(
         &mut self,
         stream: &Arc<CudaStream>,
@@ -620,6 +625,7 @@ impl Qwen4Pass {
         tokens: &[u32],
         logits: bool,
     ) -> Result<(), Qwen4Error> {
+        self.left = Left::Nothing;
         let width = self.tokens;
         if tokens.len() > width && !tokens.len().is_multiple_of(width) {
             return Err(err(format!(

@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use super::super::device::{Device, Stream};
-use super::super::{Dflash2, Dflash2Context, Qwen4Model, Qwen4Pass, Qwen4State};
+use super::super::{Dflash2, Dflash2Context, Qwen4Model, Qwen4Pass, Qwen4State, err};
 use super::sequence::read_row;
 use crate::drafting::{Drafter, Kept, Wanted};
 use crate::sampling::HostRow;
@@ -97,7 +97,10 @@ impl Drafter for MtpBlock<'_> {
                 let draft = if Qwen4Pass::CHOOSES_GREEDY && p_min <= 0.0 {
                     step.greedy(stream)?
                 } else {
-                    let logits = read_row(self.host_logits, stream, step.logits(), 0)?;
+                    let logits = step
+                        .logits()
+                        .ok_or_else(|| err("the link left no logits"))?;
+                    let logits = read_row(self.host_logits, stream, logits, 0)?;
                     let draft = argmax(logits);
                     // A link the block is unsure of ends the chain: what
                     // follows it would be drafted from a guess.

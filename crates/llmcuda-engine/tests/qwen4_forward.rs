@@ -184,7 +184,8 @@ fn run(budget: Option<u32>) {
     }
     assert!(compared > 40 * 8, "only {compared} tensors were compared");
 
-    let logits = Cuda::download(&stream, pass.logits()).expect("read back");
+    let logits =
+        Cuda::download(&stream, pass.logits().expect("the run's logits")).expect("read back");
     let against_reference = compare(&logits, &ref_logits);
     let against_llama = compare(&logits, golden.logits());
     println!(
@@ -207,7 +208,8 @@ fn run(budget: Option<u32>) {
         one.run(&stream, &model, &mut state, &[token])
             .expect("a step");
     }
-    let stepped = Cuda::download(&stream, one.logits()).expect("read back");
+    let stepped =
+        Cuda::download(&stream, one.logits().expect("the run's logits")).expect("read back");
     // The device's choice is the host's: the first of the row's maxima.
     let first_max = |x: &[f32]| x.iter().position(|&v| v == x[argmax(x)]).unwrap() as i32;
     assert_eq!(one.greedy(&stream).expect("a choice"), first_max(&stepped));
@@ -232,7 +234,8 @@ fn run(budget: Option<u32>) {
     second
         .run(&stream, &model, &mut state, &tokens[split..])
         .expect("the second piece");
-    let pieces = Cuda::download(&stream, second.logits()).expect("read back");
+    let pieces =
+        Cuda::download(&stream, second.logits().expect("the run's logits")).expect("read back");
     let r2 = compare(&pieces, &logits);
     println!(
         "two pieces ({split} + {}) against one pass: max_abs {:.3e} cos {:.8} argmax {}",
@@ -324,7 +327,8 @@ fn wide_and_decode_passes_match_the_reference_without_golden() {
         one.run(&stream, &model, &mut state, &[tok]).expect("step");
         one_hidden.extend_from_slice(&Cuda::download(&stream, one.final_hidden()).expect("read"));
     }
-    let one_logits = Cuda::download(&stream, one.logits()).expect("read");
+    let one_logits =
+        Cuda::download(&stream, one.logits().expect("the run's logits")).expect("read");
     let r_one_h = compare(&one_hidden, &ref_hidden);
     let r_one_l = compare(&one_logits, &ref_logits);
     println!(
@@ -344,7 +348,8 @@ fn wide_and_decode_passes_match_the_reference_without_golden() {
     four.run(&stream, &model, &mut state, &prefix)
         .expect("4-token pass");
     let four_hidden = Cuda::download(&stream, four.final_hidden()).expect("read");
-    let four_logits = Cuda::download(&stream, four.logits()).expect("read");
+    let four_logits =
+        Cuda::download(&stream, four.logits().expect("the run's logits")).expect("read");
     let r_four_h = compare(&four_hidden, &ref_hidden);
     let r_four_l = compare(&four_logits, &ref_logits);
     println!(
@@ -387,7 +392,8 @@ fn wide_and_decode_passes_match_the_reference_without_golden() {
         )
         .expect("wide fp32 run");
     let fp32_hidden = Cuda::download(&stream, wide_fp32.final_hidden()).expect("read");
-    let fp32_logits = Cuda::download(&stream, wide_fp32.logits()).expect("read");
+    let fp32_logits =
+        Cuda::download(&stream, wide_fp32.logits().expect("the run's logits")).expect("read");
     let r_fp32_h = compare(&fp32_hidden[..prefix.len() * n], &ref_hidden);
     println!(
         "t=64 fp32 prefix vs ref: hidden cos {:.8} max_abs {:.3e}",
@@ -425,7 +431,8 @@ fn wide_and_decode_passes_match_the_reference_without_golden() {
         }
     }
     let tc_hidden = Cuda::download(&stream, wide_tc.final_hidden()).expect("read");
-    let tc_logits = Cuda::download(&stream, wide_tc.logits()).expect("read");
+    let tc_logits =
+        Cuda::download(&stream, wide_tc.logits().expect("the run's logits")).expect("read");
     let r_tc_prefix = compare(&tc_hidden[..prefix.len() * n], &ref_hidden);
     let r_tc_all_h = compare(&tc_hidden, &fp32_hidden);
     let r_tc_all_l = compare(&tc_logits, &fp32_logits);

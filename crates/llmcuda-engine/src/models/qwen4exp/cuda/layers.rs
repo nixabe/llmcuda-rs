@@ -10,6 +10,7 @@ use llmcuda_cuda::kernels::qwen4_attn;
 use llmcuda_gguf::GgmlType;
 use llmcuda_model::config::LayerKind;
 
+use super::super::left::Left;
 use super::super::{Qwen4Error, err, recent};
 use super::model::Qwen4Model;
 use super::pass::{BlockOut, NO_LAYER, Qwen4Pass, Waypoint};
@@ -46,6 +47,7 @@ impl Qwen4Pass {
         fused: bool,
         logits: Logits,
     ) -> Result<(), Qwen4Error> {
+        self.left = Left::Nothing;
         let t = tokens.len();
         if !self.takes(t) {
             return Err(err(format!(
@@ -216,6 +218,11 @@ impl Qwen4Pass {
         // --- commit -------------------------------------------------------
         state.position += t;
         recent::advance(&mut state.recent, tokens, model.window());
+        self.left = match logits {
+            Logits::Nothing => Left::Nothing,
+            Logits::Last => Left::Last,
+            Logits::EveryRow => Left::Rows(t),
+        };
         Ok(())
     }
 

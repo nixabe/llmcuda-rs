@@ -43,6 +43,7 @@ use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::kernels::lm_head::HeadTensor;
 
+use super::super::left::Left;
 use super::layers::Logits;
 use super::streams::Reader;
 use super::{
@@ -264,9 +265,10 @@ impl Qwen4Pass {
         self.mtp_block(stream, model, state, Source::Rows)
     }
 
-    /// Every row's logits of the last [`Self::run_rows`], `[tokens][vocab]`.
+    /// Every row's logits of a [`Self::run_rows`] that was the last run,
+    /// `[tokens][vocab]`.
     pub fn row_logits(&self) -> Option<&CudaSlice<f32>> {
-        self.batch.as_ref().map(|b| &b.logits)
+        self.batch_logits()
     }
 
     /// Run `tokens` as [`Self::run`] does, leaving every row's logits in
@@ -283,6 +285,7 @@ impl Qwen4Pass {
         state: &mut Qwen4State,
         tokens: &[u32],
     ) -> Result<(), Qwen4Error> {
+        self.left = Left::Nothing;
         if tokens.len() != self.tokens {
             return Err(err("a window is one pass"));
         }
@@ -349,6 +352,7 @@ impl Qwen4Pass {
         token: u32,
         step: usize,
     ) -> Result<(), Qwen4Error> {
+        self.left = Left::Nothing;
         if self.tokens != 1 {
             return Err(err("a draft chain runs on the one-row pass"));
         }
@@ -393,7 +397,9 @@ impl Qwen4Pass {
         };
         self.lm_head
             .forward(stream, head, &self.mixed, 1, &mut self.logits)
-            .map_err(err)
+            .map_err(err)?;
+        self.left = Left::Last;
+        Ok(())
     }
 
     /// Put the MTP block's open indexer block back as the chain found it.

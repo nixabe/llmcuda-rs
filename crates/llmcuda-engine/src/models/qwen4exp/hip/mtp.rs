@@ -40,7 +40,9 @@ use llmcuda_hip::Hip;
 use llmcuda_hip::{HipBuffer, HipStream};
 use llmcuda_model::weights::Role;
 
-use super::{Logits, Mat, MixerWeights, Qwen4Error, Qwen4Model, Qwen4Pass, Qwen4State, Run, err};
+use super::{
+    Left, Logits, Mat, MixerWeights, Qwen4Error, Qwen4Model, Qwen4Pass, Qwen4State, Run, err,
+};
 
 /// What the block reads besides a layer's weights, which are held with the
 /// trunk's at index `num_layers`.
@@ -178,13 +180,15 @@ impl Run<'_> {
 }
 
 impl Qwen4Pass {
-    /// Every row's logits of the last [`Self::run_rows`], `[tokens][vocab]`.
+    /// Every row's logits of a [`Self::run_rows`] that was the last run,
+    /// `[tokens][vocab]`.
     pub fn row_logits(&self) -> Option<&HipBuffer<f32>> {
+        self.left.rows(self.tokens).ok()?;
         self.row_logits.as_ref()
     }
 
     /// Run `tokens` as [`Self::run`] does, leaving every row's logits in
-    /// [`Self::row_logits`] (and [`Self::logits`] as it was: the last row's
+    /// [`Self::row_logits`] (and none in [`Self::logits`]: the last row's
     /// are among them) and the MTP block's caches as they were: for a
     /// window whose rows may not all be kept. [`Qwen4State::hold`] first;
     /// then [`Self::catch_up`] if they all are, and
@@ -196,6 +200,7 @@ impl Qwen4Pass {
         state: &mut Qwen4State,
         tokens: &[u32],
     ) -> Result<(), Qwen4Error> {
+        self.left = Left::Nothing;
         if tokens.len() != self.tokens {
             return Err(err("a window is one pass"));
         }
@@ -269,6 +274,7 @@ impl Qwen4Pass {
         token: u32,
         step: usize,
     ) -> Result<(), Qwen4Error> {
+        self.left = Left::Nothing;
         if self.tokens != 1 {
             return Err(err("a draft chain runs on the one-row pass"));
         }
@@ -314,7 +320,9 @@ impl Qwen4Pass {
         let ms = state.mtp.as_mut().expect("live");
         Hip::copy(stream, &run.s.residual, 0, &mut ms.chain, 0, wide).map_err(err)?;
         run.mix(&w.head, false)?;
-        run.head_rows(&self.logits)
+        run.head_rows(&self.logits)?;
+        self.left = Left::Last;
+        Ok(())
     }
 
     /// Put the MTP block's open indexer block back as the chain found it.

@@ -375,7 +375,9 @@ impl ModelRuntime for Qwen4ExpRuntime {
                     .map_err(RuntimeError::from);
             }
             if outcome.is_ok() {
-                let logits = pass.batch_logits().expect("a batch pass has a head");
+                let logits = pass
+                    .batch_logits()
+                    .expect("the step just run left its rows");
                 for (row, ((id, seq), &(_, token))) in taken.iter_mut().zip(group).enumerate() {
                     let chosen = if seq.greedy() {
                         greedy[row]

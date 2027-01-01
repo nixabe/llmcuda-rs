@@ -121,7 +121,7 @@ fn a_head_projection_with_no_fp16_form_leaves_the_block_the_same_residual() {
         }
         step.draft(&stream, &model, &mut state, token(depth), 0)
             .expect("the link runs");
-        let draft = Cuda::download(&stream, step.logits()).expect("read back");
+        let draft = Cuda::download(&stream, step.logits().expect("the link's")).expect("read back");
         let draft = draft.into_iter().map(f32::to_bits).collect();
         left.push(vec![("a draft's logits", draft)]);
         left

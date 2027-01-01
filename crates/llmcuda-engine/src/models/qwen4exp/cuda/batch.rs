@@ -11,6 +11,7 @@ use llmcuda_cuda::kernels::qwen4_step::{BATCH_SLOTS, Qwen4SelectKernels};
 use llmcuda_model::config::LayerKind;
 use smallvec::SmallVec;
 
+use super::super::left::Left;
 use super::super::{Qwen4Error, err, recent};
 use super::model::{EngramWeights, Qwen4Model};
 use super::pass::{BlockOut, HostRows, NO_LAYER, Qwen4Pass, Waypoint};
@@ -105,8 +106,10 @@ impl Qwen4Pass {
 
     /// The most likely token of [`Self::logits`], ties to the lower id,
     /// chosen on the device: the token the host's argmax over the row
-    /// chooses, for four bytes read back in place of the row.
+    /// chooses, for four bytes read back in place of the row. Refused where
+    /// the last run left no such row.
     pub fn greedy(&mut self, stream: &Arc<CudaStream>) -> Result<i32, Qwen4Error> {
+        self.left.last()?;
         let mut token = [0i32];
         let vocab = self.logits.len();
         self.greedy
@@ -115,7 +118,8 @@ impl Qwen4Pass {
     }
 
     /// [`Self::greedy`] for every row of [`Self::batch_logits`]: `out[i]`
-    /// is the choice for the sequence [`Self::run_batch`] was given `i`-th.
+    /// is the choice for the sequence [`Self::run_batch`] was given `i`-th,
+    /// or for the `i`-th row of a window ([`Self::run_rows`]).
     pub fn greedy_batch(
         &mut self,
         stream: &Arc<CudaStream>,
@@ -132,14 +136,17 @@ impl Qwen4Pass {
                 out.len()
             )));
         }
+        self.left.rows(t)?;
         let vocab = head.logits.len() / t;
         head.greedy
             .choose(stream, &self.select, &head.logits, vocab, out)
     }
 
-    /// The logits of the last batched step, `[tokens][vocab]`, row `i` the
-    /// sequence [`Self::run_batch`] was given `i`-th.
+    /// The logits of the last run, `[tokens][vocab]`, if it was a batched
+    /// step, row `i` the sequence [`Self::run_batch`] was given `i`-th, or a
+    /// window.
     pub fn batch_logits(&self) -> Option<&CudaSlice<f32>> {
+        self.left.rows(self.tokens).ok()?;
         self.batch.as_ref().map(|b| &b.logits)
     }
 
@@ -165,6 +172,7 @@ impl Qwen4Pass {
         states: &mut [&mut Qwen4State],
         tokens: &[u32],
     ) -> Result<(), Qwen4Error> {
+        self.left = Left::Nothing;
         let t = self.tokens;
         self.rows = t;
         if tokens.len() != t || states.len() != t {
@@ -351,6 +359,7 @@ impl Qwen4Pass {
             state.position += 1;
             recent::advance(&mut state.recent, token, model.window());
         }
+        self.left = Left::Rows(t);
         Ok(())
     }
 

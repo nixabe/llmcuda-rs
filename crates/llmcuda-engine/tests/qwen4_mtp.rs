@@ -99,7 +99,7 @@ fn a_window_and_a_draft_chain_leave_a_sequence_as_steps_do() {
         for link in 0..3 {
             step.draft(&stream, &model, state, fed, link)
                 .expect("the link runs");
-            out.push(read(step.logits(), 0));
+            out.push(read(step.logits().expect("the run's logits"), 0));
             fed = argmax(&out[link]);
         }
         step.end_draft(&stream, state).expect("the chain ends");
@@ -126,7 +126,7 @@ fn a_window_and_a_draft_chain_leave_a_sequence_as_steps_do() {
     for at in 0..4 {
         step.run(&stream, &model, &mut state, &window[at..=at])
             .expect("the step runs");
-        by_step.push(read(step.logits(), 0));
+        by_step.push(read(step.logits().expect("the run's logits"), 0));
     }
     let after_steps = chain(&mut step, &mut state, next);
     let again = chain(&mut step, &mut state, next);
@@ -140,7 +140,7 @@ fn a_window_and_a_draft_chain_leave_a_sequence_as_steps_do() {
     state.hold(&stream).expect("held");
     four.run(&stream, &model, &mut state, &window)
         .expect("the plain pass runs");
-    let plain = read(four.logits(), 0);
+    let plain = read(four.logits().expect("the run's logits"), 0);
     state.take_back(&stream).expect("taken back");
     state.hold(&stream).expect("held");
     four.run_rows(&stream, &model, &mut state, &window)

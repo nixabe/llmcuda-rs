@@ -7,7 +7,7 @@ use smallvec::SmallVec;
 
 use super::super::device::{Buffer, Device, Stream};
 use super::super::share::Shared;
-use super::super::{Dflash2Context, Qwen4Checkpoint, Qwen4Model, Qwen4Pass, Qwen4State};
+use super::super::{Dflash2Context, Qwen4Checkpoint, Qwen4Model, Qwen4Pass, Qwen4State, err};
 use super::load::Qwen4ExpRuntime;
 use crate::cache::residents::Residents;
 use crate::cache::snapshots::{SequenceSnapshot, SnapshotArena};
@@ -126,7 +126,10 @@ impl Qwen4ExpRuntime {
         if seq.greedy() {
             return Ok(Some(pass.greedy(stream)?));
         }
-        let logits = read_row(host_logits, stream, pass.logits(), 0)?;
+        let logits = pass
+            .logits()
+            .ok_or_else(|| err("the piece left no logits"))?;
+        let logits = read_row(host_logits, stream, logits, 0)?;
         Ok(Some(seq.picker.pick(logits, scratch)))
     }
 }

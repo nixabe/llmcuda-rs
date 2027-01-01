@@ -127,11 +127,19 @@ fn place(engine: &mut Engine, id: u64, prompt: &[i32], output: u32) {
 /// Step until every request in `ids` has completed, whatever else runs beside
 /// them; their tokens by request.
 fn run(engine: &Engine, ids: &[u64]) -> BTreeMap<u64, Vec<i32>> {
+    run_begun(engine, ids).0
+}
+
+/// [`run`], and how many of its prompt's tokens each request that began
+/// meanwhile found computed already.
+fn run_begun(engine: &Engine, ids: &[u64]) -> (BTreeMap<u64, Vec<i32>>, BTreeMap<u64, u32>) {
+    let mut begun = BTreeMap::new();
     let mut generated: BTreeMap<u64, Vec<i32>> = ids.iter().map(|id| (*id, Vec::new())).collect();
     let mut done = 0;
     for _ in 0..200 {
         for (_, step) in engine.step_devices().expect("the step runs") {
             assert!(step.refused.is_empty(), "refused: {:?}", step.refused);
+            begun.extend(step.begun.iter().map(|&(id, reused)| (id.0, reused)));
             for (id, token) in step.generated {
                 generated.entry(id.0).and_modify(|all| all.push(token));
             }
@@ -139,7 +147,7 @@ fn run(engine: &Engine, ids: &[u64]) -> BTreeMap<u64, Vec<i32>> {
             done += ours.count();
         }
         if done == ids.len() {
-            return generated;
+            return (generated, begun);
         }
     }
     panic!("{done} of {} requests completed", ids.len());
@@ -545,13 +553,17 @@ fn an_encoder_on_demand_finds_its_room() {
 /// context of 1,572,864 ask for 1,948,576 positions here, 4.7 GiB more than
 /// three shares. The matrices kept in binary16 are what makes way for that.
 ///
-/// First with nothing kept, then over the long sequence once it has ended:
-/// a request that resumes it has all of its caches and holds few of the
-/// scheduler's blocks, so that another as long may run beside it.
+/// First with no sequence kept, then over the long one once it has ended: a
+/// request that resumes it has all of its caches and holds few of the
+/// scheduler's blocks, so that another as long and a third may run beside it.
+/// That is 2,324,288 positions, more than the first time.
 #[test]
 fn a_request_longer_than_its_share_finds_room_beside_others() {
     const CONTEXT: u32 = 1_572_864;
     const LONG: usize = 900_000;
+    /// How much of the long prompt is asked for again: past its checkpoints
+    /// at 2,048 and 4,096, one of which it has still however far it went on.
+    const SHARED: usize = 5_000;
     let _resident = RESIDENT_MODEL.lock().unwrap_or_else(|e| e.into_inner());
     let Some((path, model)) = served() else {
         return;
@@ -597,15 +609,22 @@ fn a_request_longer_than_its_share_finds_room_beside_others() {
 
     // The long one ends early, and is kept with what it has read.
     assert!(engine.cancel(RequestId(1)));
-    let again: Vec<i32> = long[..1500].to_vec();
     let other: Vec<i32> = (0..LONG).map(|i| token(5, i)).collect();
-    place(&mut engine, 4, &again, OUTPUT);
+    place(&mut engine, 4, &long[..SHARED], OUTPUT);
     place(&mut engine, 5, &other, OUTPUT);
-    let beside = run(&engine, &[4]);
+    place(&mut engine, 6, &small(6), OUTPUT);
+    let (beside, begun) = run_begun(&engine, &[4, 6]);
     println!(
-        "resumed beside another: {beside:?}, {:.2} GiB free",
+        "resumed beside another: {beside:?}, found computed {begun:?}, {:.2} GiB free",
         gib(memory().0)
     );
-    assert_eq!(beside[&4].len(), OUTPUT as usize);
+    // Without that it would have had caches of its own, of one share.
+    assert!(begun[&4] >= 2048, "the long sequence was not resumed");
+    assert_eq!((begun[&5], begun[&6]), (0, 0));
+    assert!(
+        beside
+            .values()
+            .all(|tokens| tokens.len() == OUTPUT as usize)
+    );
     assert!(engine.cancel(RequestId(5)));
 }

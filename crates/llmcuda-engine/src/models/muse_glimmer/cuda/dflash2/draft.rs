@@ -8,7 +8,7 @@ use llmcuda_cuda::Cuda;
 
 use super::super::{MuseModel, Res, err};
 use super::context::MuseDraftContext;
-use super::load::{MuseDflash2, selector_row};
+use super::load::{MuseDflash2, drafts_for, selector_row};
 use crate::device::cuda::viewslice::subslice;
 use crate::drafting::Wanted;
 use crate::drafting::dflash2::{BlockLayout, DraftSizes, MAX_BLOCK_ROWS, WantedBlock};
@@ -24,7 +24,8 @@ impl MuseDflash2 {
     /// reach its position, or that asks for nothing, drafts nothing. The
     /// blocks' rows, a token and its drafts each, are at most a block's.
     /// With `p_min` above zero a block ends before the first token the
-    /// selector gives less than that.
+    /// selector gives less than that. `model` must be a trunk of the width
+    /// and the vocabulary this was loaded for.
     pub fn draft_many(
         &mut self,
         stream: &Arc<CudaStream>,
@@ -35,6 +36,7 @@ impl MuseDflash2 {
         for block in blocks.iter_mut() {
             block.drafts.clear();
         }
+        drafts_for(&self.config, model)?;
         let layout = BlockLayout::new(
             &self.config,
             blocks.iter().map(|block| WantedBlock {
@@ -107,7 +109,8 @@ impl MuseDflash2 {
         )
         .map_err(err)?;
         // SAFETY: the tokens just copied, inside `positions`, each a row of
-        // the trunk's table: the mask's was checked at load.
+        // the trunk's table: the mask's was held at load to a vocabulary that
+        // `draft_many` found to be this trunk's.
         unsafe {
             let tokens = subslice(stream, &self.positions, tokens, layout.rows);
             (model.kernels).gather(stream, &model.embed, &tokens, &mut self.x, layout.rows, n)

@@ -147,6 +147,19 @@ pub struct MuseDflash2 {
     pub(super) picked: Vec<u32>,
 }
 
+/// Whether a drafter of `config` is one for `model`: its rows are the trunk's
+/// embeddings, and the trunk's head is over them.
+pub(super) fn drafts_for(config: &Dflash2Config, model: &MuseModel) -> Res<()> {
+    let drafter = (config.hidden_size as usize, config.vocab_size as usize);
+    let trunk = (model.hidden, model.vocab);
+    if drafter != trunk {
+        return Err(err(format!(
+            "a drafter for a trunk of (width, vocabulary) {drafter:?}, and this one is {trunk:?}"
+        )));
+    }
+    Ok(())
+}
+
 /// A token's row of a selector table, bf16 `[vocab][rank]`, into `into`.
 pub(super) fn selector_row(table: &[u8], token: u32, into: &mut [f32]) {
     let rank = into.len();
@@ -192,11 +205,7 @@ impl MuseDflash2 {
         if config.causal {
             return Err(err("this path runs the block that sees itself whole"));
         }
-        if n != model.hidden || vocab != model.vocab {
-            return Err(err(
-                "the drafter's width and vocabulary must be the trunk's",
-            ));
-        }
+        drafts_for(&config, model)?;
         if !(2..=MMA_MAX_ROWS).contains(&block) {
             return Err(err(format!(
                 "a block of {block}; the products here take at most {MMA_MAX_ROWS} rows"

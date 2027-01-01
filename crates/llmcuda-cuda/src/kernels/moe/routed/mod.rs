@@ -153,6 +153,7 @@ impl MoeKernels {
             hidden,
             intermediate,
             expert_blocks: self.geometry.expert_block_capacity() as u32,
+            experts: self.geometry.num_experts as i32,
         }
     }
 }

@@ -402,20 +402,23 @@ __global__ void kq_quant16_slots(
 //
 // The grid's first block lays it. `max_tokens * top_k <= blocks <=
 // KQ16_FLAT_BLOCKS`, and `max_tokens <= block_size`. A token's own experts
-// are distinct.
+// are distinct and below `experts`, as the router leaves them whatever its
+// logits. Ids that were not would lose pairs here, and neither overrun a
+// block's slots nor name weights that are not there.
 #define KQ16_FLAT_BLOCKS 512
 __global__ void kq_quant16_flat(
     const float* __restrict__ x, signed char* __restrict__ hi, unsigned char* __restrict__ mid,
     unsigned char* __restrict__ lo, float* __restrict__ d, float* __restrict__ fsum,
     const int* __restrict__ topk_ids, const int* __restrict__ valid_tokens,
-    int top_k, int k, int block_size, int blocks,
+    int top_k, int k, int block_size, int blocks, int experts,
     int* __restrict__ sorted_token_ids, int* __restrict__ expert_ids
 ) {
     __shared__ int ids[KQ16_FLAT_BLOCKS];
     if (blockIdx.x == 0 && blockIdx.y == 0) {
         int numel = (*valid_tokens) * top_k;
         for (int p = threadIdx.x; p < blocks; p += blockDim.x) {
-            ids[p] = p < numel ? topk_ids[p] : -1;
+            int e = p < numel ? topk_ids[p] : -1;
+            ids[p] = e < experts ? e : -1;
         }
         __syncthreads();
         for (int p = threadIdx.x; p < blocks; p += blockDim.x) {
@@ -427,7 +430,7 @@ __global__ void kq_quant16_flat(
             int n = 0;
             if (first) {
                 slots[n++] = p;
-                for (int q = token + top_k; q < numel; ++q) {
+                for (int q = token + top_k; q < numel && n < block_size; ++q) {
                     if (ids[q] == e) slots[n++] = q;
                 }
             }

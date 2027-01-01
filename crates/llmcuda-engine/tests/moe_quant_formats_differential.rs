@@ -606,6 +606,86 @@ fn a_batch_with_no_softmax_shares_its_experts_blocks() {
     }
 }
 
+/// The table a narrow pass lays from its tokens' ids (`kq_quant16_flat`)
+/// stays inside its blocks for ids no router leaves: one expert for every
+/// pair of a token, whose later pairs are more than a block has slots for,
+/// and experts there are none of.
+#[test]
+fn a_table_laid_from_ids_no_router_leaves_stays_in_its_blocks() {
+    let Some(ctx) = device() else { return };
+    let (tokens, top_k, experts) = (8usize, 8usize, 64usize);
+    let g = MoeGeometry {
+        num_experts: experts,
+        experts_per_token: top_k,
+        ..geometry_at(tokens)
+    };
+    let stream = Cuda::default_stream(&ctx);
+    let mut kernels = MoeKernels::new(&ctx, g).expect("kernels compile for sm_75");
+    kernels.disable_tensor_cores();
+    let mut buffers = kernels.buffers(&stream).expect("buffers allocate");
+    let quant = ExpertQuant::Q4K;
+    // Only where they are read from matters.
+    let bytes = g.stack_elements() / quant.block_elements() * quant.block_bytes();
+    let weights = || Cuda::alloc_zeros::<u8>(&stream, bytes).expect("weights");
+    let (gate, up, down) = (weights(), weights(), weights());
+    let hidden = Cuda::upload(&stream, &vec![0.5f32; tokens * HIDDEN]).expect("upload");
+    let logits = Cuda::alloc_zeros::<f32>(&stream, tokens * experts).expect("logits");
+    let mut out = Cuda::alloc_zeros::<f32>(&stream, tokens * HIDDEN).expect("out");
+    let tensor = |bytes| QuantTensor { bytes, quant };
+    let pairs = tokens * top_k;
+    for (ids, live) in [
+        (vec![3i32; pairs], true),
+        (vec![experts as i32; pairs], false),
+        (vec![i32::MAX; pairs], false),
+        (vec![i32::MIN; pairs], false),
+    ] {
+        kernels
+            .set_valid_tokens(&stream, &mut buffers, tokens)
+            .expect("valid_tokens");
+        kernels
+            .route_and_dispatch(&stream, &mut buffers, &logits, [quant; 3])
+            .expect("route");
+        // Over what the router wrote.
+        assert_eq!(buffers.topk_ids().len(), pairs);
+        // SAFETY: any bits are an integer, and all are written here.
+        let mut host = unsafe { Cuda::alloc_host::<i32>(&ctx, pairs) }.expect("host");
+        Cuda::host_slice_mut(&mut host)
+            .expect("slice")
+            .copy_from_slice(&ids);
+        let at = Cuda::address(buffers.topk_ids(), &stream);
+        // SAFETY: the whole of the ids, which `buffers` keeps past the
+        // synchronize below.
+        unsafe { Cuda::copy_from_pinned_raw(&stream, &host, 0, at, pairs * size_of::<i32>()) }
+            .expect("ids over");
+        kernels
+            .grouped_forward(
+                &stream,
+                &mut buffers,
+                tensor(&gate),
+                tensor(&up),
+                tensor(&down),
+                &hidden,
+                &mut out,
+            )
+            .expect("grouped forward");
+        Cuda::synchronize(&stream).expect("sync");
+        let owners = Cuda::download(&stream, buffers.expert_ids()).expect("owners back");
+        let slots = Cuda::download(&stream, buffers.sorted_token_ids()).expect("slots back");
+        if !live {
+            assert!(owners.iter().all(|&e| e == -1), "{}: {owners:?}", ids[0]);
+            continue;
+        }
+        // The first token's pairs each have a block, full, of their own and
+        // the later tokens' pairs in order.
+        for (p, block) in slots.chunks(BLOCK_SIZE).take(top_k).enumerate() {
+            let later = (top_k..).take(BLOCK_SIZE - 1);
+            let want: Vec<i32> = [p].into_iter().chain(later).map(|q| q as i32).collect();
+            assert_eq!((owners[p], block), (3, &want[..]), "block {p}");
+        }
+        assert!(owners[top_k..].iter().all(|&e| e == -1), "{owners:?}");
+    }
+}
+
 #[test]
 fn the_q4_0_expert_prologue_matches_the_scalar_reference() {
     check_widths(ExpertQuant::Q4_0, "q4_0", false);

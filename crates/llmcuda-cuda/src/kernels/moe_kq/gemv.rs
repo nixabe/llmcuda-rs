@@ -165,6 +165,7 @@ impl MoeKqKernels {
             .arg(&k)
             .arg(&shape.block_size)
             .arg(&blocks)
+            .arg(&shape.experts)
             .arg(sorted_token_ids)
             .arg(expert_ids);
         // SAFETY: as `quantize16`; the first block

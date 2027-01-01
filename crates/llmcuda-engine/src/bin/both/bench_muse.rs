@@ -18,7 +18,9 @@
 //! ids between spaces, then times, at `N` = 1, `TG` steps after that prompt
 //! whose tokens are picked on the host (`muse_pick.rs`).
 //! `LLMCUDA_BENCH_CHUNK` caps the prefill pieces (the pass's width) below
-//! 2048, as the server's `--prefill-chunk`;
+//! 2048, as the server's `--prefill-chunk`; `LLMCUDA_BENCH_KEPT=<MiB>` keeps
+//! matrices in binary16 beside their blocks in so much memory, as the server
+//! does in what it has to spare (the CUDA forward only);
 //! `LLMCUDA_CACHE_TYPE_K` and `LLMCUDA_CACHE_TYPE_V` set the cache format
 //! as its `--cache-type-k` and `--cache-type-v` do (q8_0 on the HIP forward
 //! only).
@@ -73,6 +75,10 @@ fn run(args: &[String], profile: Option<Profiler>) -> Result<()> {
         model.weight_bytes() as f64 / (1u64 << 30) as f64,
         started.elapsed().as_secs_f64()
     );
+    if let Ok(room) = std::env::var("LLMCUDA_BENCH_KEPT") {
+        let kept = model.keep_halves(&stream, room.parse::<usize>()? << 20)?;
+        info!("matrices in binary16 too: {} MiB", kept >> 20);
+    }
     let vocab = model.vocab();
     let token = |i: usize| (((i as u64 * 2_654_435_761) >> 7) % (vocab as u64 - 1000)) as u32;
     let width = pp.clamp(1, chunk.clamp(1, SERVING_PASS_ROWS));

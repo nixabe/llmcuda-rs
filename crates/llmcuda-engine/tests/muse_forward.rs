@@ -275,6 +275,43 @@ fn a_wide_piece_through_the_library_follows_hgemm() {
     assert_eq!(argmax(&lib_logits), argmax(&hg_logits));
 }
 
+/// Matrices kept in binary16 are what a wide piece would have turned them
+/// into, so they change no bit of it: with none, with room for some and with
+/// most, the logits after a prompt in wide pieces and those of a step after it
+/// are the same. And what is taken is never more than the room.
+#[test]
+fn matrices_kept_in_binary16_change_no_bit() {
+    let Some(mut s) = setup() else { return };
+    let tokens: Vec<u32> = (0..2800u32).map(|i| 1000 + (i * 7919) % 90_000).collect();
+    let mut pass = MusePass::new(&s.stream, &s.model, 2048, 4096).unwrap();
+    let mut want: Option<[Vec<u32>; 2]> = None;
+    let mut held = 0;
+    for room in [0usize, 100 << 20, 3 << 30, 20 << 30] {
+        let taken = (s.model.keep_halves(&s.stream, room - held)).expect("matrices kept");
+        assert!(taken <= room - held, "{taken} bytes in {}", room - held);
+        assert!(room == 0 || taken > 0, "nothing kept in {room} bytes");
+        held += taken;
+        let mut state = MuseState::new(&s.stream, &s.model, 4096).unwrap();
+        for (i, piece) in tokens.chunks(2048).enumerate() {
+            pass.prefill(&s.stream, &s.model, &mut state, piece, i == 1, None)
+                .unwrap();
+        }
+        let bits = |x: Vec<f32>| -> Vec<u32> {
+            assert!(x.iter().all(|v| v.is_finite()));
+            x.iter().map(|v| v.to_bits()).collect()
+        };
+        let prompt = bits(logits(&s, &pass, 1));
+        pass.decode(&s.stream, &s.model, &mut [&mut state], &[40_171])
+            .unwrap();
+        let got = [prompt, bits(logits(&s, &pass, 1))];
+        assert!(
+            want.get_or_insert_with(|| got.clone()) == &got,
+            "other logits with {held} bytes kept"
+        );
+        println!("{} MiB kept: the same bits", held >> 20);
+    }
+}
+
 /// A row of logits comes to page-locked memory as it comes to ordinary, and a
 /// row the pass did not leave is refused.
 #[test]

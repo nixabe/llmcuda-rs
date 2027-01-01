@@ -53,6 +53,20 @@ impl MuseState {
         })
     }
 
+    /// Device bytes [`Self::new`] takes for so many positions, each buffer
+    /// by the pages a card gives it.
+    pub(super) fn bytes_for(model: &MuseModel, max_seq: usize) -> usize {
+        const PAGE: usize = 2 << 20;
+        let of = |layer: usize| {
+            let slots = match model.muse.is_sliding(layer as u32) {
+                true => model.muse.ring_rows() as usize,
+                false => max_seq.max(1),
+            };
+            2 * (size_of::<u16>() * slots * model.kv_row()).next_multiple_of(PAGE)
+        };
+        (0..model.layer_count()).map(of).sum()
+    }
+
     /// Positions consumed.
     pub fn position(&self) -> usize {
         self.position

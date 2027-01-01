@@ -193,6 +193,21 @@ impl MuseGlimmerRuntime {
                 runtime.retention_interval.max(1),
             );
         }
+        // Last, when what is left is known but for the sequences to come.
+        let kept = model.keep_spare(
+            &stream,
+            runtime.max_batch,
+            runtime.sequence_ceiling.max(1),
+            dflash.as_ref(),
+            runtime.mmproj.is_some(),
+        )?;
+        if kept > 0 {
+            tracing::info!(
+                "device {device_ordinal} muse-glimmer: matrices kept in binary16 too, for \
+                 prompts: {:.0} MiB",
+                mib(kept as u64),
+            );
+        }
         let eos = end_tokens(&file, runtime.stop_on_eos);
         let arena = SnapshotArena::new::<Device>(
             &ctx,

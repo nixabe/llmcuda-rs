@@ -40,6 +40,7 @@ pub mod dflash2;
 #[path = "../host_row.rs"]
 mod host_row;
 pub(crate) mod images;
+mod kept;
 mod model;
 mod pass;
 mod prefill;

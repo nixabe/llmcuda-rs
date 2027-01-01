@@ -227,7 +227,11 @@ pub trait Backend: Sized + 'static {
     /// often as over memory of its own.
     ///
     /// # Safety
-    /// As [`Self::alloc_uninit`]: the contents are arbitrary until written.
+    /// As [`Self::alloc_uninit`]: nothing is to be made of the contents until
+    /// they are written. Nor is anyone given a slice of memory that was not:
+    /// a buffer that anything but a copy over all of it, or
+    /// [`Self::host_fill`], touches first is cleared then
+    /// ([`HostContents`](crate::HostContents)).
     unsafe fn alloc_host<T: Element>(
         device: &Self::Device,
         len: usize,
@@ -245,6 +249,17 @@ pub trait Backend: Sized + 'static {
     fn host_slice_mut<T: Element>(
         buffer: &mut Self::HostBuffer<T>,
     ) -> Result<&mut [T], Self::Error>;
+
+    /// Write `values` over all of the buffer. Blocks as [`Self::host_slice`]
+    /// does. What a slice of an unwritten buffer would clear first, this
+    /// writes once.
+    ///
+    /// # Panics
+    /// If `values` is not as long as the buffer.
+    fn host_fill<T: Element>(
+        buffer: &mut Self::HostBuffer<T>,
+        values: &[T],
+    ) -> Result<(), Self::Error>;
 
     /// Submit a copy of `len` elements from page-locked host memory to a
     /// device buffer, ordered on `stream`. Returns without waiting: the

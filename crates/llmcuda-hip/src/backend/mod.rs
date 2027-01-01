@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use llmcuda_backend::{
     Backend, CaptureScope, DeviceAddress, DeviceDescription, Element, EventKind, GraphCapture,
-    KernelLaunch, LaunchDims, MemoryInfo, PushArg, Scalar, ScalarRef,
+    HostContents, KernelLaunch, LaunchDims, MemoryInfo, PushArg, Scalar, ScalarRef,
 };
 use smallvec::SmallVec;
 
@@ -404,6 +404,7 @@ pub struct HipHostBuffer<T> {
     ptr: *mut u8,
     bytes: usize,
     len: usize,
+    contents: HostContents,
     event: HipEvent,
     marker: PhantomData<T>,
 }
@@ -424,6 +425,15 @@ impl<T> HipHostBuffer<T> {
         } else {
             self.ptr.cast::<T>()
         }
+    }
+
+    /// Zero the memory, if nothing was ever written to it.
+    #[inline(always)]
+    fn clear_if_unwritten(&self) {
+        // SAFETY: the buffer's own allocation, whole; and a copy into it
+        // calls this, or covers it all and says so, before it is submitted
+        // or before anyone else can touch the buffer it borrows.
+        unsafe { self.contents.clear_if_unwritten(self.ptr, self.bytes) };
     }
 
     /// Make `stream` wait for whatever last touched the buffer.

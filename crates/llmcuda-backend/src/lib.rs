@@ -53,10 +53,12 @@
 
 mod collective;
 pub mod conformance;
+mod host;
 mod traits;
 mod types;
 
 pub use collective::Collective;
+pub use host::HostContents;
 pub use traits::{Backend, Gemm, GraphCapture, KernelLaunch, PushArg};
 pub use types::{
     CaptureScope, DType, DeviceAddress, DeviceDescription, Element, EventKind, GemmOperand,

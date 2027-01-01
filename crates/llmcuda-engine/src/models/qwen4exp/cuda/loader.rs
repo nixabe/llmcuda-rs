@@ -288,13 +288,10 @@ impl Qwen4Model {
                         EngramTable::Device(Cuda::upload(stream, table_bytes).map_err(err)?)
                     }
                     EngramPlacement::Host => {
-                        // SAFETY: every byte is written by the copy below
-                        // before the buffer is read.
+                        // SAFETY: every byte is written by the fill below.
                         let mut pinned = unsafe { Cuda::alloc_host::<u8>(ctx, table_bytes.len()) }
                             .map_err(err)?;
-                        Cuda::host_slice_mut(&mut pinned)
-                            .map_err(err)?
-                            .copy_from_slice(table_bytes);
+                        Cuda::host_fill(&mut pinned, table_bytes).map_err(err)?;
                         EngramTable::Host(pinned)
                     }
                     EngramPlacement::Mapped => EngramTable::Mapped(Arc::clone(file)),

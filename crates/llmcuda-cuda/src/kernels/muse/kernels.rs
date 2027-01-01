@@ -60,6 +60,9 @@ pub struct MuseKernels {
     pub(super) gemv: [[(CudaFunction, usize); GEMV_MAX_ROWS]; 2],
     /// By format: one row of activations over an odd count of superblocks.
     pub(super) gemv_odd: [CudaFunction; 2],
+    /// One row against IQ4_XS with more blocks to a processor
+    /// (`GEMV_ONE_IQ4`).
+    pub(super) gemv_whole: CudaFunction,
     /// The tensor-core product: by format (Q4_K, IQ4_XS), by block (four
     /// warps, eight), then by tiles of eight rows (`[mt - 1]`, up to `8 mt`
     /// rows of activations).
@@ -95,6 +98,7 @@ impl MuseKernels {
             top_k: [k("muse_top_k_part")?, k("muse_top_k_merge")?],
             quant22: k("muse_quant22")?,
             gemv_odd: [k("muse_gemv_q4k_r1_w4")?, k("muse_gemv_iq4_r1_w4")?],
+            gemv_whole: k("muse_gemv_iq4_r1_w4_staged_whole")?,
             gemv: {
                 let tile = |f: &str, r: usize| -> Result<(CudaFunction, usize), InklingError> {
                     let rpw = GEMV_TILES[r - 1];

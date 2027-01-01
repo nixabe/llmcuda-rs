@@ -1022,7 +1022,10 @@ fn the_iq4_xs_decode_product_matches_and_is_batch_invariant() {
     let stream = Cuda::default_stream(&ctx);
     let k = MuseKernels::new(&ctx).expect("kernels compile");
     let mut rng = Xorshift64Star::new(0x3e5e_001a);
-    for (n_rows, kk) in [(296usize, 6656usize), (64, 19968), (32, 4096)] {
+    // 8,704 rows are 544 blocks at one row of activations: more than six to a
+    // processor of this card and no more than eight, which is a launch of its
+    // own (`GEMV_ONE_IQ4`).
+    for (n_rows, kk) in [(296usize, 6656usize), (64, 19968), (32, 4096), (8704, 512)] {
         let (bytes, w) = iq4xs_matrix(&mut rng, n_rows, kk);
         let mut x = rng.vec_f32(8 * kk, -2.0, 2.0);
         x[..32].fill(0.0);

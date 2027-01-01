@@ -175,11 +175,16 @@ impl<'a> From<&'a CudaSlice<u8>> for MuseWeight<'a> {
     }
 }
 
+/// Where a kernel set that comes by format has Q4_K's and IQ4_XS's.
+const Q4K: usize = 0;
+pub(super) const IQ4: usize = 1;
+
 impl<'a> MuseWeight<'a> {
+    /// The bytes, the format and a superblock's bytes.
     pub(super) fn parts(self) -> (&'a CudaSlice<u8>, usize, usize) {
         match self {
-            Self::Q4K(b) => (b, 0, 144),
-            Self::Iq4Xs(b) => (b, 1, super::super::hgemm::IQ4_XS_BYTES),
+            Self::Q4K(b) => (b, Q4K, 144),
+            Self::Iq4Xs(b) => (b, IQ4, super::super::hgemm::IQ4_XS_BYTES),
         }
     }
 }

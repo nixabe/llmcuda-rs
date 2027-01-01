@@ -6,6 +6,7 @@ use std::sync::Arc;
 use cudarc::driver::{CudaSlice, CudaStream};
 use llmcuda_backend::{Backend, KernelLaunch, LaunchDims, PushArg};
 
+use super::super::extent::{elements, int, planes};
 use super::super::lm_head::ARGMAX_BLOCKS;
 use super::super::qwen4::{Indexer, Qwen4Error};
 use super::select::{
@@ -21,6 +22,38 @@ pub const BATCH_SLOTS: usize = 8;
 
 /// Threads of a `q4s_argmax_*` block. Mirrors `Q4S_ARGMAX_THREADS`.
 const ARGMAX_THREADS: usize = 256;
+
+/// The sizes of [`Qwen4SelectKernels::argmax_rows`]' two launches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ArgmaxExtent {
+    pub(super) rows: u32,
+    pub(super) vocab: i32,
+    /// Blocks a row, and so slots of its scratch written.
+    pub(super) parts: u32,
+    /// Elements of the logits, and of each scratch.
+    pub(super) logits: usize,
+    pub(super) scratch: usize,
+}
+
+impl ArgmaxExtent {
+    /// Over `[rows][vocab]` logits, some of them.
+    pub(super) fn of(rows: usize, vocab: usize) -> Result<Self, Qwen4Error> {
+        const WHAT: &str = "logits to choose from";
+        if rows == 0 || vocab == 0 {
+            return Err(Qwen4Error::UnsupportedShape {
+                what: WHAT,
+                value: 0,
+            });
+        }
+        Ok(Self {
+            rows: planes("rows of logits to choose from", rows)?,
+            vocab: int("vocabulary to choose from", vocab)?,
+            parts: vocab.div_ceil(ARGMAX_THREADS).min(ARGMAX_BLOCKS) as u32,
+            logits: elements(WHAT, &[rows, vocab])?,
+            scratch: elements(WHAT, &[rows, ARGMAX_BLOCKS])?,
+        })
+    }
+}
 
 /// A batched step's device pointers, a sequence each, as the pointer slots
 /// a launch carries: the unused slots repeat the first.
@@ -337,44 +370,38 @@ impl Qwen4SelectKernels {
         indices: &mut CudaSlice<i32>,
         out: &mut CudaSlice<i32>,
     ) -> Result<(), Qwen4Error> {
-        if rows == 0 || vocab == 0 {
-            return Err(Qwen4Error::UnsupportedShape {
-                what: "logits to choose from",
-                value: rows * vocab,
-            });
-        }
-        need("logits to choose from", rows * vocab, logits.len())?;
-        need("argmax values", rows * ARGMAX_BLOCKS, values.len())?;
-        need("argmax indices", rows * ARGMAX_BLOCKS, indices.len())?;
+        let n = ArgmaxExtent::of(rows, vocab)?;
+        need("logits to choose from", n.logits, logits.len())?;
+        need("argmax values", n.scratch, values.len())?;
+        need("argmax indices", n.scratch, indices.len())?;
         need("argmax choices", rows, out.len())?;
-        let parts = vocab.div_ceil(ARGMAX_THREADS).min(ARGMAX_BLOCKS);
-        let (n, slots, parts_i) = (vocab as i32, ARGMAX_BLOCKS as i32, parts as i32);
-        let cfg = |x: usize, y: usize| LaunchDims {
-            grid_dim: (x as u32, y as u32, 1),
+        let (slots, parts) = (ARGMAX_BLOCKS as i32, n.parts as i32);
+        let cfg = |x: u32, y: u32| LaunchDims {
+            grid_dim: (x, y, 1),
             block_dim: (ARGMAX_THREADS as u32, 1, 1),
             shared_mem_bytes: 0,
         };
         let mut builder = Cuda::launch(stream, &self.argmax_parts);
         builder
             .arg(logits)
-            .arg(&n)
+            .arg(&n.vocab)
             .arg(&slots)
             .arg(&mut *values)
             .arg(&mut *indices);
         // SAFETY: a plane a row, its threads striding that row's `vocab`
         // values, and `parts <= ARGMAX_BLOCKS` blocks a plane, each writing
         // its own slot; all inside the lengths checked above.
-        unsafe { builder.launch(cfg(parts, rows)) }?;
+        unsafe { builder.launch(cfg(n.parts, n.rows)) }?;
         let mut builder = Cuda::launch(stream, &self.argmax_rows);
         builder
             .arg(&*values)
             .arg(&*indices)
-            .arg(&parts_i)
+            .arg(&parts)
             .arg(&slots)
             .arg(out);
         // SAFETY: a block a row, reading the `parts` slots the first launch
         // wrote for it and writing its choice.
-        unsafe { builder.launch(cfg(rows, 1)) }?;
+        unsafe { builder.launch(cfg(n.rows, 1)) }?;
         Ok(())
     }
 

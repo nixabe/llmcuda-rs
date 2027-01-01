@@ -2260,5 +2260,21 @@ fn every_rows_greedy_choice_is_the_references() {
                 "wrote past {rows} rows"
             );
         }
+        // Sizes whose product wraps to one that the buffers are long enough
+        // for are not launched.
+        let mut out = Cuda::upload(&stream, &[-1i32; ROWS]).expect("out");
+        for (rows, vocab) in [(3, usize::MAX / 3 + 1), (1, (1 << 32) + 1)] {
+            kernels
+                .argmax_rows(
+                    &stream,
+                    &d_logits,
+                    rows,
+                    vocab,
+                    &mut values,
+                    &mut indices,
+                    &mut out,
+                )
+                .expect_err("sizes that wrap");
+        }
     }
 }

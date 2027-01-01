@@ -22,6 +22,7 @@ pub mod decision;
 pub mod dequant;
 pub mod dflash2;
 pub mod dspark;
+mod extent;
 pub mod gdn;
 pub mod gdn_chunked;
 pub mod hgemm;

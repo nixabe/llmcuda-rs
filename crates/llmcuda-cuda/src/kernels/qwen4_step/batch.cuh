@@ -403,9 +403,10 @@ q4s_argmax_parts(const float* __restrict__ logits, int n, int slots,
     const float* x = logits + (long long)blockIdx.y * n;
     float bv = x[0];
     int bi = 0;
-    for (int i = blockIdx.x * Q4S_ARGMAX_THREADS + threadIdx.x; i < n;
+    // `n` is any int, and the last step goes past it.
+    for (long long i = blockIdx.x * Q4S_ARGMAX_THREADS + threadIdx.x; i < n;
          i += gridDim.x * Q4S_ARGMAX_THREADS) {
-        q4s_argmax_keep(bv, bi, x[i], i);
+        q4s_argmax_keep(bv, bi, x[i], (int)i);
     }
     q4s_argmax_block(bv, bi);
     if (threadIdx.x == 0) {

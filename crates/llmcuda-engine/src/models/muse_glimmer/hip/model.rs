@@ -13,6 +13,7 @@ use llmcuda_model::{ModelConfig, MuseConfig};
 
 use super::super::{Res, err};
 use super::dflash2::MuseDflash2;
+use super::pass::MusePass;
 use super::weights::{Layer, Mat, f32_tensor, matrix, stacked};
 use crate::serving::runtime::RuntimeConfig;
 
@@ -196,6 +197,7 @@ impl MuseModel {
     pub(crate) fn keep_spare(
         &mut self,
         _stream: &Arc<HipStream>,
+        _pass: &MusePass,
         _config: &ModelConfig,
         _runtime: &RuntimeConfig,
         _drafter: Option<&MuseDflash2>,

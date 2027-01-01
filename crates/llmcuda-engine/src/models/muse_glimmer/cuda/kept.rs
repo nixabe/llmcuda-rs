@@ -16,6 +16,7 @@ use llmcuda_model::{ModelConfig, MuseConfig};
 use super::super::{Res, err};
 use super::dflash2::MuseDflash2;
 use super::model::MuseModel;
+use super::pass::MusePass;
 use super::state::MuseState;
 use crate::serving::runtime::RuntimeConfig;
 
@@ -28,13 +29,15 @@ impl MuseModel {
     /// of a share of the context, its context of the `drafter` and the rows
     /// of its images.
     ///
-    /// Nothing beside an encoder that comes to the card on demand, which was
-    /// promised the card as the plan leaves it. That is a choice of the
-    /// configuration the server serves by, `config`, and not of the model's
-    /// own, which is what its file says.
+    /// Nothing for a `pass` too narrow for the library, which alone reads
+    /// them. And nothing beside an encoder that comes to the card on demand,
+    /// which was promised the card as the plan leaves it. That is a choice of
+    /// the configuration the server serves by, `config`, and not of the
+    /// model's own, which is what its file says.
     pub(crate) fn keep_spare(
         &mut self,
         stream: &Arc<CudaStream>,
+        pass: &MusePass,
         config: &ModelConfig,
         runtime: &RuntimeConfig,
         drafter: Option<&MuseDflash2>,
@@ -42,7 +45,7 @@ impl MuseModel {
         let images = runtime.mmproj.is_some();
         let muse = config.get::<MuseConfig>();
         let on_demand = images && muse.is_some_and(|muse| muse.vision_on_demand);
-        if on_demand {
+        if on_demand || pass.lib.is_none() {
             return Ok(0);
         }
         let share = runtime.sequence_ceiling.max(1);

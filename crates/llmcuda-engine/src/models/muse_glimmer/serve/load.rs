@@ -194,7 +194,7 @@ impl MuseGlimmerRuntime {
             );
         }
         // Last, when what is left is known but for the sequences to come.
-        let kept = model.keep_spare(&stream, &config, &runtime, dflash.as_ref())?;
+        let kept = model.keep_spare(&stream, &pass, &config, &runtime, dflash.as_ref())?;
         if kept > 0 {
             tracing::info!(
                 "device {device_ordinal} muse-glimmer: matrices kept in binary16 too, for \

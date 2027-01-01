@@ -450,6 +450,10 @@ fn an_images_rows_stand_in_the_prompt() {
             ..ServingConfig::new(256)
         },
     );
+    // No piece of a pass this narrow goes through the library, which alone
+    // reads matrices in binary16: none is kept, and the card has the rest.
+    let (free, _) = memory();
+    assert!(free > 16 << 30, "{:.2} GiB free", gib(free));
     let strangers: Vec<Vec<i32>> = (4..7)
         .map(|seed| (0..40).map(|i| token(seed, i)).collect())
         .collect();

@@ -64,6 +64,15 @@ __device__ __forceinline__ float muse_q4k_element(const unsigned char* blk, int 
     return __fsub_rn(__fmul_rn(d1, (float)q), m1);
 }
 
+// Tokens' rows of the Q4_K embedding table as they are. grid: (n / 256, rows).
+extern "C" __global__ void muse_gather(const unsigned char* __restrict__ table, const int* __restrict__ tokens,
+                                       float* __restrict__ out, int n) {
+    const int e = blockIdx.x * 256 + threadIdx.x, r = blockIdx.y;
+    if (e >= n) return;
+    const unsigned char* src = table + (long long)tokens[r] * (n / 256) * Q4K_BYTES;
+    out[(long long)r * n + e] = muse_q4k_element(src + (long long)blockIdx.x * Q4K_BYTES, threadIdx.x);
+}
+
 // Gather a token's row of the Q4_K embedding table and normalize it with no
 // weight: `h = rms_norm(embed(token), eps)`. A block a row.
 extern "C" __global__ void __launch_bounds__(MUSE_THREADS) muse_embed(const unsigned char* __restrict__ table, const int* __restrict__ tokens,

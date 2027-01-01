@@ -48,6 +48,7 @@ const SRC: &str = concat!(
 /// The `muse-glimmer` kernel set.
 pub struct MuseKernels {
     pub(super) embed: CudaFunction,
+    pub(super) gather: CudaFunction,
     norm: CudaFunction,
     post: CudaFunction,
     qk: CudaFunction,
@@ -89,6 +90,7 @@ impl MuseKernels {
         let k = |name: &str| Cuda::kernel(&m, name);
         Ok(Self {
             embed: k("muse_embed")?,
+            gather: k("muse_gather")?,
             norm: k("muse_norm")?,
             post: k("muse_post")?,
             qk: k("muse_qk")?,

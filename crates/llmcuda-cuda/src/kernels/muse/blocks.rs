@@ -42,6 +42,39 @@ impl MuseKernels {
         Ok(())
     }
 
+    /// `out[r] = dequantize(table[tokens[r]])` for `rows` rows, `table` Q4_K
+    /// `[vocab][n]`: the embedding as the table has it, to the bits of
+    /// `llmcuda_kernels::quant::dequantize_q4_k`.
+    ///
+    /// # Safety
+    /// `tokens` (on the device) must be rows of the table.
+    pub unsafe fn gather(
+        &self,
+        stream: &Arc<CudaStream>,
+        table: &CudaSlice<u8>,
+        tokens: &CudaSlice<i32>,
+        out: &mut CudaSlice<f32>,
+        rows: usize,
+        n: usize,
+    ) -> Result<(), InklingError> {
+        if !n.is_multiple_of(256) {
+            return Err(InklingError::Shape("an embedding row of whole Q4_K blocks"));
+        }
+        need("gather tokens", tokens.len(), rows)?;
+        need("gather out", out.len(), rows * n)?;
+        if rows == 0 || n == 0 {
+            return Ok(());
+        }
+        let n_i = n as i32;
+        let mut l = Cuda::launch(stream, &self.gather);
+        l.arg(table).arg(tokens).arg(&mut *out).arg(&n_i);
+        // SAFETY: a thread an element of a row below `rows`, which it writes
+        // inside the length checked above from the row of the table its
+        // token is, as the caller vouches.
+        unsafe { l.launch(cfg((n / 256, rows, 1), 256, 0)) }?;
+        Ok(())
+    }
+
     /// Rows `row0 .. row0 + n_rows` of a matrix `w` `[..][k]` as binary16
     /// `out` `[n_rows][k]`: the values the tensor-core GEMM (`hgemm`)
     /// stages them as, for a library GEMM to contract. `k` is a multiple

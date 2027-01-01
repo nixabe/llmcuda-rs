@@ -8,7 +8,7 @@ use llmcuda_cuda::Cuda;
 
 use super::super::{MuseModel, Res, err};
 use super::context::MuseDraftContext;
-use super::load::{MuseDflash2, embedding_row, selector_row};
+use super::load::{MuseDflash2, selector_row};
 use crate::device::cuda::viewslice::subslice;
 use crate::drafting::Wanted;
 use crate::drafting::dflash2::{BlockLayout, DraftSizes, MAX_BLOCK_ROWS, WantedBlock};
@@ -48,8 +48,7 @@ impl MuseDflash2 {
             return Ok(());
         }
         let sizes = &DraftSizes::new(&self.config);
-        let starts = self.place(stream, blocks, &layout, sizes)?;
-        self.embed(stream, blocks, &layout, sizes)?;
+        let starts = self.place(stream, model, blocks, &layout, sizes)?;
         for li in 0..self.layers.len() {
             self.attention(stream, model, li, blocks, &layout, &starts, sizes)?;
             self.feed_forward(stream, model, li, &layout, sizes)?;
@@ -61,16 +60,20 @@ impl MuseDflash2 {
     /// Where each block's rows go, and for each row where its keys start,
     /// which this gives, and its deepest key from there: a row reads the
     /// context its window reaches and every row of its block. Positions hold
-    /// a block's position and write row, then a row's deepest key.
+    /// a block's position and write row, then a row's deepest key, then a
+    /// row's token: each block's committed one and the mask's a slot, whose
+    /// embeddings are the trunk's, raw.
     fn place(
         &mut self,
         stream: &Arc<CudaStream>,
+        model: &MuseModel,
         blocks: &mut [DraftBlock<'_>],
         layout: &BlockLayout,
         sizes: &DraftSizes,
     ) -> Res<[usize; MAX_BLOCK_ROWS]> {
-        let DraftSizes { kv, window, .. } = *sizes;
+        let DraftSizes { n, kv, window, .. } = *sizes;
         let live = layout.blocks();
+        let tokens = 2 * live.len() + layout.rows;
         let mut starts = [0usize; MAX_BLOCK_ROWS];
         for (a, at) in live.iter().enumerate() {
             let block = &mut blocks[at.index];
@@ -78,8 +81,15 @@ impl MuseDflash2 {
             block.context.make_room(stream, block.position, rows, kv)?;
             self.host_positions[2 * a] = block.position as i32;
             self.host_positions[2 * a + 1] = (block.position - block.context.held.base) as i32;
+            if block.last as u32 as usize >= model.vocab {
+                return Err(err("a token outside the embedding table"));
+            }
             for j in 0..rows {
                 let r = at.first + j;
+                self.host_positions[tokens + r] = match j {
+                    0 => block.last,
+                    _ => self.config.mask_token as i32,
+                };
                 starts[r] = block
                     .context
                     .held
@@ -91,45 +101,19 @@ impl MuseDflash2 {
         }
         Cuda::copy_from_host(
             stream,
-            &self.host_positions[..2 * live.len() + layout.rows],
+            &self.host_positions[..tokens + layout.rows],
             &mut self.positions,
             0,
         )
         .map_err(err)?;
-        Ok(starts)
-    }
-
-    /// Each block's committed token's embedding, then the mask's a slot: the
-    /// trunk's table, raw.
-    fn embed(
-        &mut self,
-        stream: &Arc<CudaStream>,
-        blocks: &[DraftBlock<'_>],
-        layout: &BlockLayout,
-        sizes: &DraftSizes,
-    ) -> Res<()> {
-        let n = sizes.n;
-        let table = self
-            .target
-            .tensor_bytes("token_embd.weight")
-            .ok_or_else(|| err("the trunk's token embedding is missing"))?;
-        for at in layout.blocks() {
-            embedding_row(table, n, blocks[at.index].last as u32, &mut self.host_embd)?;
-            Cuda::copy_from_host(stream, &self.host_embd, &mut self.x, at.first * n)
-                .map_err(err)?;
-            for slot in 1..at.rows {
-                Cuda::copy(
-                    stream,
-                    &self.mask_embd,
-                    0,
-                    &mut self.x,
-                    (at.first + slot) * n,
-                    n,
-                )
-                .map_err(err)?;
-            }
+        // SAFETY: the tokens just copied, inside `positions`, each a row of
+        // the trunk's table: the mask's was checked at load.
+        unsafe {
+            let tokens = subslice(stream, &self.positions, tokens, layout.rows);
+            (model.kernels).gather(stream, &model.embed, &tokens, &mut self.x, layout.rows, n)
         }
-        Ok(())
+        .map_err(err)?;
+        Ok(starts)
     }
 
     /// The output norm; each block's masked rows gathered, the committed
@@ -229,11 +213,24 @@ impl MuseDflash2 {
             &mut self.top_values,
         )
         .map_err(err)?;
-        Cuda::copy_to_host(stream, &self.top_ids, 0, &mut self.host_ids).map_err(err)?;
-        Cuda::copy_to_host(stream, &self.top_values, 0, &mut self.host_values).map_err(err)?;
-        Cuda::copy_to_host(stream, &self.selector_gate, 0, &mut self.host_gate).map_err(err)?;
-        Cuda::synchronize(stream).map_err(err)?;
-        Ok(())
+        // One wait for the three, which land in page-locked memory.
+        let (picks, gates) = (masked * top_k, masked * rank);
+        Cuda::copy_to_pinned(stream, &self.top_ids, 0, &mut self.host_ids, 0, picks)
+            .and_then(|()| {
+                Cuda::copy_to_pinned(stream, &self.top_values, 0, &mut self.host_values, 0, picks)
+            })
+            .and_then(|()| {
+                Cuda::copy_to_pinned(
+                    stream,
+                    &self.selector_gate,
+                    0,
+                    &mut self.host_gate,
+                    0,
+                    gates,
+                )
+            })
+            .and_then(|()| Cuda::synchronize(stream))
+            .map_err(err)
     }
 
     /// Each block's selector walk: a candidate's logit and its pairing with
@@ -255,22 +252,22 @@ impl MuseDflash2 {
             table("selector_predecessor.weight")?,
             table("selector_successor.weight")?,
         );
+        let ids = Cuda::host_slice(&self.host_ids).map_err(err)?;
+        let values = Cuda::host_slice(&self.host_values).map_err(err)?;
+        let gate = Cuda::host_slice(&self.host_gate).map_err(err)?;
         let mut from = 0;
         for block in layout.blocks() {
             let wanted = &mut blocks[block.index];
             let to = from + block.rows - 1;
             self.host_candidates.clear();
-            self.host_candidates.extend(
-                self.host_ids[from * top_k..to * top_k]
-                    .iter()
-                    .map(|&id| id as u32),
-            );
+            self.host_candidates
+                .extend(ids[from * top_k..to * top_k].iter().map(|&id| id as u32));
             self.picked.clear();
             llmcuda_kernels::dflash2::select(
                 wanted.last as u32,
                 &self.host_candidates,
-                &self.host_values[from * top_k..to * top_k],
-                &self.host_gate[from * rank..to * rank],
+                &values[from * top_k..to * top_k],
+                &gate[from * rank..to * rank],
                 top_k,
                 rank,
                 &mut |token, into| selector_row(prev, token, into),

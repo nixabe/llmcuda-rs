@@ -140,6 +140,15 @@ fn the_embedding_is_the_rows_dequantized_and_normalized() {
         .flat_map(|&t| muse::rms_norm_plain(&values[t as usize * n..][..n], eps))
         .collect();
     assert_close("embed", &got, &want, 2e-5, 1.0 - 1e-7);
+
+    // As the table has them: the drafter's rows, bit for bit.
+    // SAFETY: every token is a row of the table.
+    unsafe { k.gather(&stream, &table, &d_tok, &mut h, tokens.len(), n) }.unwrap();
+    let got = Cuda::download(&stream, &h).unwrap();
+    let want = tokens.iter().flat_map(|&t| &values[t as usize * n..][..n]);
+    for (i, (got, want)) in got.iter().zip(want).enumerate() {
+        assert_eq!(got.to_bits(), want.to_bits(), "gathered element {i}");
+    }
 }
 
 #[test]

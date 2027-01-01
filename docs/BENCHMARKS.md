@@ -4167,8 +4167,8 @@ rows, one RTX 8000, a program of its own, us:
 
 | | convolution and scan | chunks and chain | |
 | --- | ---: | ---: | ---: |
-| 12 heads, a card's of a tensor split | 293 + 1,010 | **236 + 268** | 2.6× |
-| 24 heads | 580 + 1,088 | **438 + 272** | 2.3× |
+| 12 heads, a card's of a tensor split | 293 + 1,019 | **238 + 266** | 2.6× |
+| 24 heads | 580 + 1,096 | **444 + 270** | 2.3× |
 
 What it took, in the order found:
 
@@ -4179,7 +4179,10 @@ What it took, in the order found:
 - **Little code.** The first form of the chunks' kernel, unrolled, was 13,456
   instructions and took 640 us for twelve heads. With its loads taken out it was
   still at three quarters of that, and without most of its arithmetic too at two
-  thirds: it waited for its own code. It is loops now, 3,040 instructions.
+  thirds: it waited for its own code. It is loops now, 3,184 instructions. What
+  an idle warp does beside the others counts too: how far a chunk's tokens are
+  apart in size, below, was 11 us for twelve heads and 16 for 24 with its loops
+  unrolled, and is 2 to 5 as they are.
 - **Fewer bytes, not fewer products.** The chunks' kernel could make all that
   the chain adds, 44 KB a head and chunk; the keys, the values and the solved
   triangles are 27, for a sixth more products in the chain. The kernel is bound
@@ -4197,16 +4200,28 @@ What it took, in the order found:
   is multiplied may be times a power of two, a chunk three: of the state as it is
   read, of the differences, and of the state as it is left. They come from bounds
   that are kept from chunk to chunk: a step adds no more to the square of a
-  column's norm than the square of its value, so sixteen tokens add at most seven
-  times the largest. That a chunk has its own is what a state that is forgotten
-  asks for. One for the whole pass was 20 us less, and a state of ten million left
-  nothing of the values behind it.
-- **What no power of two mends is walked.** Where a great decay lies within a
-  chunk, tokens of two sizes share the product that solves it. The two bounds say
-  so, and that chunk goes a token at a time in fp32, as does one whose state
-  grows, which the model has none of: 17 us and not 2. In six layers' real inputs
-  the bounds are never more than 64 apart, and 1,024 is where the walk begins; in
-  the ten prompts of text below no chunk was walked.
+  column's norm than the square of its value times its rate, so sixteen tokens
+  add at most seven times the largest value times the root of its rate. Times the
+  rate itself is no bound: many small steps along one key pass it, and then
+  binary16. That a chunk has its own is what a state that is forgotten asks for.
+  One for the whole pass was 20 us less, and a state of ten million left nothing
+  of the values behind it.
+- **What no power of two mends is walked.** A chunk's tokens share the product
+  that solves it, and what is rounded of a large one may be more than all there
+  is of a small one: on either side of a great decay, before a value far larger
+  than the state, or beside one that next to nothing is taken of. So what the
+  chunk works with is held against what the state can be at each of its tokens.
+  Where it is over 1,024 times that, the chunk goes a token at a time in fp32:
+  17 us and not 2. To ask for its end alone is not enough. What was read of a
+  state of 0.37 was 2.6% off when a step to 1e10 came later in the chunk. For a
+  token that is an inequality in the bound of the state before the chunk, so for
+  sixteen it is an interval, which comes with the chunk, and the chain has two
+  comparisons. In six layers' real inputs the two are never more than 64 apart,
+  and in the ten prompts of text below no chunk was walked.
+- **A state that grows is not the model's.** What is rounded of a key or a value
+  grows with it, and is all that is left when a step takes the state back. The
+  loader refuses a file with a factor of a decay above zero; the kernels walk
+  such a chunk, which keeps it finite and no more.
 - **One loop for the warps that bring and those that work.** They meet at one
   barrier, which all reach. A load that is made only if a lane has something to
   load keeps its registers for as long as the loop runs, for all warps: 44 of
@@ -4214,7 +4229,7 @@ What it took, in the order found:
 
 The operands are rounded to binary16 once each and the state is added to in
 fp32. Against the reference in fp64, six layers' real inputs, the output is
-within 7e-4 of its largest value and the state within 3e-4, one less the cosine
+within 7e-4 of its largest value and the state within 4e-4, one less the cosine
 at most 8e-8 and 6e-8. That is the size of what the next product does to the
 output, which reads it in binary16. It was not seen to add up: on the random
 inputs of `nemochonk_rows_differential` a pass of 4,000 rows is as near as one
@@ -4228,7 +4243,7 @@ or 32,768, `MXFP4_MOE`, against the scan:
 | --- | ---: | ---: | ---: |
 | the scan | | 1.6120 | |
 | the scan, prompts in passes of 1,024 and not 2,048 | 8.2e-4 | 1.6121 | 98.5% |
-| chunks | 9.2e-4 | 1.6114 | 98.7% |
+| chunks | 9.5e-4 | 1.6122 | 98.4% |
 
 `bench_nemo_mtp`, `MXFP4_MOE` with `q8_0` caches and the MTP block loaded, three
 loads of each in turns, two readings a load and one of the longest, tok/s; the

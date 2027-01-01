@@ -78,6 +78,13 @@ pub(crate) fn padded(rows: usize) -> usize {
     rows.next_multiple_of(PAD)
 }
 
+/// [`padded`] of a pass whose rows two cards divide. What a card does of its
+/// own is padded from where those begin, which for the second is the middle: of
+/// so many rows either half is whole tiles.
+pub(crate) fn padded_halves(rows: usize) -> usize {
+    rows.next_multiple_of(2 * PAD)
+}
+
 /// Rows of the runs a pass of `n` is cut into, and how many are no fewer
 /// than [`MIN_ROWS`] each but for the last, which may have some less.
 fn run_rows(n: usize) -> usize {
@@ -298,5 +305,34 @@ impl LibraryGemm {
             unsafe { Cuda::gemm(lt, plan, stream, a, b, c) }.map_err(err)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Whatever the widest pass is, two cards that divide it or a shorter one
+    /// have room for what each does of its own rows, tiles and all, and for as
+    /// many rows of each. They cut it in the middle or at the next eight rows.
+    #[test]
+    fn either_half_of_a_pass_has_room_for_whole_tiles() {
+        for width in 1..=2200 {
+            let room = padded_halves(width);
+            assert!(room >= padded(width));
+            for rows in 1..=width {
+                let middle = rows.div_ceil(2);
+                assert!(2 * middle <= room, "{rows} rows of {width}");
+                for cut in [middle, middle.next_multiple_of(8).min(rows)] {
+                    let ends = [padded(cut), cut + padded(rows - cut)];
+                    assert!(
+                        ends.iter().all(|&end| end <= room),
+                        "{rows} rows of {width} cut at {cut}"
+                    );
+                }
+            }
+        }
+        // The server's own: no byte more than it takes.
+        assert_eq!(padded_halves(2048), 2048);
     }
 }

@@ -57,8 +57,12 @@ impl Plan {
     /// positions, on a card of `sms` shader modules, `halves` of the layers.
     fn new(dims: &Dims, width: usize, capacity: usize, sms: usize, halves: bool) -> Res<Self> {
         let n = dims.hidden;
-        // The library's product computes whole tiles of rows.
-        let wide = library::padded(width);
+        // The library's product computes whole tiles of rows. Two cards that
+        // divide a pass's do of their own, and gather as many of either.
+        let wide = match halves {
+            true => library::padded_halves(width),
+            false => library::padded(width),
+        };
         let split = |(rows, k)| HgemmKernels::workspace_elems_on(sms, width, rows, k);
         let workspace = dims.matrices().map(split).max().unwrap_or(0);
         let widest = dims.dense.max(dims.shared);
@@ -67,11 +71,7 @@ impl Plan {
         let x = InputPlan::new(to, wide, wide, n);
         let routed = InputPlan::new(to, wide, wide, n);
         let last = InputPlan::new(to, GEMV_MAX_ROWS, GEMV_MAX_ROWS, n);
-        let (h, out, out2) = (
-            to.part(3 * width * n),
-            to.part(width * n),
-            to.part(width * n),
-        );
+        let (h, out, out2) = (to.part(3 * width * n), to.part(wide * n), to.part(wide * n));
         let workspace = to.part(workspace.max(1));
         let runs = halves && width >= library::RUNS_FROM;
         let summed = to.part(if runs { wide * n } else { 1 });
@@ -82,7 +82,7 @@ impl Plan {
         let experts = ExpertPlan::new(to, &dims.experts, width, wide);
         let (up, inner) = to.over(|to| {
             let up = to.part(width * widest);
-            (up, InputPlan::new(to, width, 0, widest))
+            (up, InputPlan::new(to, wide, 0, widest))
         });
         let mixer = to.over(|to| MixerPlan::new(to, dims, wide, capacity))?;
         let parts = Kept {

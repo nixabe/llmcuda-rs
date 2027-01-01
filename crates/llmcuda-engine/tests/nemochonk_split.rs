@@ -322,6 +322,24 @@ fn halves_of_the_layers_are_one_model_whoever_makes_the_head() {
     }
 }
 
+/// Streams of `rows` rows that are nobody's.
+fn noise(rows: usize, hidden: usize) -> Vec<f32> {
+    let noise = |i: usize| ((i * 7919 + i / 977) % 2003) as f32 / 1001.0 - 1.0;
+    (0..3 * rows * hidden).map(noise).collect()
+}
+
+/// Whether what a layer made, `got`, is `want` but for the order its products
+/// were summed in.
+fn is_near(got: &[f32], want: &[f32], what: &str) {
+    assert_eq!(got.len(), want.len(), "{what}");
+    let most = want.iter().fold(0f32, |most, v| most.max(v.abs()));
+    let off = want.iter().zip(got).map(|(a, b)| (a - b).abs());
+    let off = off.fold(0.0, f32::max) / most;
+    let near = cosine(want, got);
+    println!("{what}: {off:.2e} of the largest, cosine {near:.8}");
+    assert!(off < 1e-3 && near > 0.999_999, "{what}");
+}
+
 /// Two cards that divide a long pass's rows too do the same with them: a
 /// layer of each kind over the same streams, and the logits of a prompt and of
 /// the rows after it, which read what its passes left in the states.
@@ -339,9 +357,8 @@ fn a_pass_whose_rows_are_divided_is_the_same_pass() {
     let cards = NemoCards::load_halves(&streams, &file, WIDE, CAPACITY, true);
     let mut cards = cards.expect("the halves load");
     let hidden = cards.config().hidden_size as usize;
-    let noise = |i: usize| ((i * 7919 + i / 977) % 2003) as f32 / 1001.0 - 1.0;
     for rows in [2048, 1100, 1025, 777, 301] {
-        let input: Vec<f32> = (0..3 * rows * hidden).map(noise).collect();
+        let input = noise(rows, hidden);
         // A dense block, routed experts behind either mixer, a mixer alone.
         for l in 0..LAYERS {
             let mut after = |divide: bool| {
@@ -350,12 +367,7 @@ fn a_pass_whose_rows_are_divided_is_the_same_pass() {
                 (cards.layer_from(&mut made.unwrap(), l, &input, 5, None)).unwrap()
             };
             let (want, got) = (after(false), after(true));
-            let most = want.iter().fold(0f32, |most, v| most.max(v.abs()));
-            let off = want.iter().zip(&got).map(|(a, b)| (a - b).abs());
-            let off = off.fold(0.0, f32::max) / most;
-            let near = cosine(&want, &got);
-            println!("{rows} rows, layer {l}: {off:.2e} of the largest, cosine {near:.8}");
-            assert!(off < 1e-3 && near > 0.999_999, "layer {l} of {rows} rows");
+            is_near(&got, &want, &format!("{rows} rows, layer {l}"));
         }
     }
     let prompt = tokens(1, PROMPT);
@@ -404,6 +416,66 @@ fn a_pass_whose_rows_are_divided_is_the_same_pass() {
         let said: usize = cards.sequence_bytes(CAPACITY, cache, drafted).iter().sum();
         assert_eq!(said, made.bytes(), "a sequence's bytes");
     }
+}
+
+/// Passes of `passes` rows over two cards with half of every layer each, which
+/// have room for passes of up to `width`: each layer makes of the streams what
+/// it does in two shorter passes, and a prompt's logits are those too.
+///
+/// The second card's own rows begin in the middle of a pass and are computed up
+/// to a whole tile, and the cards gather as many rows of each other's where the
+/// first has one more. A pass as long as there is room for has nothing behind
+/// it that would take the rest.
+fn the_widest_passes(width: usize, passes: &[usize]) {
+    const FIRST: usize = 400;
+    let _cards = nemochonk_common::alone();
+    let Some((file, streams)) = there() else {
+        return;
+    };
+    let cards = NemoCards::load_halves(&streams, &file, width, CAPACITY, false);
+    let mut cards = cards.expect("the halves load");
+    let hidden = cards.config().hidden_size as usize;
+    for &rows in passes {
+        let input = noise(rows, hidden);
+        for l in 0..LAYERS {
+            let mut after = |pieces: &[usize]| {
+                let made = cards.sequence(CAPACITY, KvCacheType::F16, false);
+                let (mut sequence, mut at) = (made.unwrap(), 0);
+                let mut after = Vec::with_capacity(input.len());
+                for &rows in pieces {
+                    let some = &input[3 * at * hidden..3 * (at + rows) * hidden];
+                    after.extend((cards.layer_from(&mut sequence, l, some, 5 + at, None)).unwrap());
+                    at += rows;
+                }
+                after
+            };
+            let (want, got) = (after(&[FIRST, rows - FIRST]), after(&[rows]));
+            is_near(&got, &want, &format!("{rows} rows of {width}, layer {l}"));
+        }
+        let whole = behind(&mut cards, &[rows, rows], false);
+        let pieces = behind(
+            &mut cards,
+            &[FIRST, rows - FIRST, FIRST, rows - FIRST],
+            false,
+        );
+        for (row, (got, want)) in whole.iter().zip(&pieces).enumerate() {
+            let near = cosine(got, want);
+            println!("{rows} rows of {width}, logits {row}: cosine {near:.7}");
+            assert!(near > 0.995, "logits {row} at {near}");
+        }
+    }
+}
+
+/// Under the 1,024 from which the cards divide a pass's streams, and odd.
+#[test]
+fn the_widest_pass_of_1023_rows_is_its_pieces() {
+    the_widest_passes(1023, &[1023]);
+}
+
+/// Over them: one the cards cannot divide, for it is odd, and one they do.
+#[test]
+fn the_widest_passes_of_1087_rows_are_their_pieces() {
+    the_widest_passes(1087, &[1087, 1086]);
 }
 
 /// Matrices that are kept in binary16 make way while the passes that read them

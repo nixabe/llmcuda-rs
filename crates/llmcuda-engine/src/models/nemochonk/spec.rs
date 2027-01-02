@@ -9,7 +9,8 @@ use llmcuda_model::{DeviceBackend, ModelConfig, NemoConfig, PixtralConfig, nemoc
 use super::cuda::vision::{NemoVision, Share};
 use super::cuda::{Joints, NemoMtp, NemoPass, UNREAD_ROWS};
 use super::input::PixtralImages;
-use super::layers::{self, Lay};
+use super::layers::{self, Lay, Takes};
+use crate::device::cuda::library::MIN_ROWS;
 use crate::models::images::ImageInput;
 use crate::models::spec::{gib, open};
 use crate::models::{FileSampling, ModelSpec, ServingOptions, SnapshotLayout, VramPlan};
@@ -69,7 +70,7 @@ impl ModelSpec for NemoChonk {
         let file = open(&options.model)?;
         let positions = u64::from(options.total_context);
         let lay = Lay::new(&file, config, options.split, positions, capacities)?;
-        let (ranges, halves) = (&lay.ranges, lay.halves);
+        let (ranges, halves, takes) = (&lay.ranges, lay.halves, lay.takes(config));
         let towers = Share::all(lay.vision_cards(whole.vision_cards));
         let tower = towers.map(|share| plan_tower(config, options, share));
         let tower: Vec<_> = tower.collect::<Result<_, _>>()?;
@@ -84,12 +85,11 @@ impl ModelSpec for NemoChonk {
             plan.vision_noted = true;
             let attend = range.clone().filter(|&l| nemo.is_attention(l as u32));
             let attend = attend.count() as u64;
-            let states = (range.len() as u64 - attend) * recurrent_bytes(config, nemo);
-            let states = if halves { states / 2 } else { states };
+            let Takes { position, states } = takes[card];
             let caches = positions * layers::position_bytes(config, nemo);
             let budget = &mut plan.budget;
             budget.weights_bytes = lay.weights[card];
-            budget.kv_pool_bytes = attend * caches;
+            budget.kv_pool_bytes = positions * position;
             budget.gdn_state_bytes = options.slots() * states;
             let tower = tower.get(card).and_then(Option::as_ref);
             let least = tower.map_or(0, |t| t.scratch);
@@ -165,11 +165,13 @@ impl ModelSpec for NemoChonk {
                     false => format!("drafter          {:.2} GiB to take drafts back", gib(kept)),
                 });
             }
-            plan.notes.push(
-                "left over        for the dense weights in binary16 too, which prompts read faster, \
-                 all but 2 GiB"
-                    .to_owned(),
-            );
+            if options.prefill_chunk >= MIN_ROWS {
+                plan.notes.push(
+                    "left over        for the dense weights in binary16 too, which prompts read \
+                     faster, all but 2 GiB; what a longer request needs of it they give back"
+                        .to_owned(),
+                );
+            }
             let keys = positions * attend * 2 * u64::from(nemo.indexer_head_dim);
             plan.notes.push(format!(
                 "pass scratch     {:.2} GiB, indexer keys {:.2} GiB",
@@ -215,11 +217,6 @@ impl ModelSpec for NemoChonk {
         let tower = PixtralConfig::from_gguf(file, config.hidden_size);
         Ok(Box::new(PixtralImages(tower.map_err(|e| e.to_string())?)))
     }
-}
-
-/// Bytes of a recurrent layer's convolution history and state.
-fn recurrent_bytes(config: &ModelConfig, nemo: &NemoConfig) -> u64 {
-    4 * u64::from(nemo.conv_elements(&config.gdn) + nemo.state_elements(&config.gdn))
 }
 
 /// What the vision tower takes of its card.

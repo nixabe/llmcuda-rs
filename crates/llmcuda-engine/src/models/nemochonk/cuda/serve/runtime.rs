@@ -6,7 +6,7 @@ use llmcuda_grammar::ToolConstraint;
 use llmcuda_sched::request::{BatchDescription, NewRequest, RequestId};
 use smallvec::SmallVec;
 
-use super::super::NemoPass;
+use super::super::{NemoPass, NemoSequence};
 use super::drafted::DRAFTS;
 use super::images::{self, ImageRows};
 use super::load::{NemoRuntime, Sequence};
@@ -54,6 +54,34 @@ impl NemoRuntime {
         self.residents
             .checkpoint(&seq.state, &self.cards, &mut seq.checkpoints)?;
         Ok(chosen)
+    }
+
+    /// The caches and states of a new sequence of up to `capacity` positions.
+    ///
+    /// Weights kept in binary16 make way for one that the cards were not
+    /// planned for. One that they were finds its room, without a question that
+    /// would wait for the passes under way; unless another program has taken
+    /// that, and then they make way all the same. A request for `positions`
+    /// that is refused costs none of them.
+    fn new_sequence(
+        &mut self,
+        capacity: usize,
+        positions: usize,
+    ) -> Result<NemoSequence, RuntimeError> {
+        let (cache, drafted) = (self.cache, self.drafting.is_some());
+        let live = self.sequences.values().map(|seq| seq.state.capacity());
+        let planned = self.residents.planned(capacity, live);
+        if !planned && !self.cards.make_way(capacity, cache, drafted)? {
+            return Err(RuntimeError::NoRoom { positions });
+        }
+        let made = self.cards.sequence(capacity, cache, drafted);
+        if made.is_ok() || self.cards.kept_bytes().iter().all(|&kept| kept == 0) {
+            return Ok(made?);
+        }
+        match self.cards.make_way(capacity, cache, drafted)? {
+            true => Ok(self.cards.sequence(capacity, cache, drafted)?),
+            false => Err(RuntimeError::NoRoom { positions }),
+        }
     }
 
     /// One token of a sequence that decodes by itself, after `token`, or
@@ -193,11 +221,10 @@ impl ModelRuntime for NemoRuntime {
                 // a later, longer request can take it over.
                 let capacity = self.residents.capacity(full);
                 let live = self.sequences.values().map(|seq| seq.state.capacity());
-                let has = |bytes| self.cards.have_free(bytes);
-                (self.residents.make_room_for(capacity, live, has))
+                let has = |card, bytes| self.cards.has_free(card, bytes);
+                (self.residents.make_room_for(capacity, 0, live, has))
                     .map_err(|NoRoom| RuntimeError::NoRoom { positions: full })?;
-                let drafted = self.drafting.is_some();
-                let state = self.cards.sequence(capacity, self.cache, drafted)?;
+                let state = self.new_sequence(capacity, full)?;
                 (state, self.residents.no_checkpoints())
             }
         };

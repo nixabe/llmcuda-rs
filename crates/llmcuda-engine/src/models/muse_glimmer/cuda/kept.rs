@@ -12,7 +12,10 @@
 //! caches of a whole share each, and one that resumes a longer sequence has
 //! that one's. So before the card is asked for a request's memory the
 //! matrices make way for it ([`MuseModel::make_way`]), and it is refused
-//! nothing that it would have had without them.
+//! nothing that it would have had without them, but for the allocator's
+//! [`ROUNDING`]. They are not had back before the server starts again, so none
+//! goes for a request that would be refused all the same: what its images take
+//! and what its caches take is asked about together, before the first goes.
 
 use std::sync::Arc;
 
@@ -27,7 +30,7 @@ use super::dflash2::MuseDflash2;
 use super::model::MuseModel;
 use super::pass::MusePass;
 use super::state::MuseState;
-use crate::device::room::has_free;
+use crate::device::room::{ROUNDING, has_free};
 use crate::serving::runtime::RuntimeConfig;
 
 /// Memory of a card that is left to whatever else may want some.
@@ -134,31 +137,38 @@ impl MuseModel {
         Ok(given)
     }
 
-    /// Have the matrices that are kept make way for a sequence of up to
-    /// `max_seq` positions with its context of the `drafter`, and for
-    /// `growth` bytes of the pass's.
+    /// Whether the card would give out `bytes` more for a request as it
+    /// stands, or with the matrices gone that are kept.
+    pub(crate) fn has_free(&self, stream: &Arc<CudaStream>, bytes: usize) -> bool {
+        let bytes = bytes.saturating_add(ROUNDING);
+        has_free::<Cuda>(stream, bytes.saturating_sub(self.kept_bytes()))
+    }
+
+    /// Have the matrices that are kept make way for all that one request takes
+    /// of the card: a sequence of up to `max_seq` positions with its context
+    /// of the `drafter`, unless it goes on with one that is there, and the
+    /// bytes `beside` it. They go until there is that much, and [`BESIDE`], or
+    /// none is left. `false` if the card would not have it with all of them
+    /// gone either, and then none has.
+    ///
+    /// Asked in parts, the first could cost matrices and the next be refused.
     pub(crate) fn make_way(
         &mut self,
         stream: &Arc<CudaStream>,
-        max_seq: usize,
-        growth: usize,
+        max_seq: Option<usize>,
+        beside: usize,
         drafter: Option<&MuseDflash2>,
-    ) -> Res<()> {
-        self.make_way_of(stream, self.sequence_bytes(max_seq, drafter) + growth)
-    }
-
-    /// As [`Self::make_way`], for `rows` rows of images.
-    pub(crate) fn make_way_for_rows(&mut self, stream: &Arc<CudaStream>, rows: usize) -> Res<()> {
-        match rows {
-            0 => Ok(()),
-            rows => self.make_way_of(stream, self.row_bytes(rows)),
+    ) -> Res<bool> {
+        let sequence = max_seq.map_or(0, |max_seq| self.sequence_bytes(max_seq, drafter));
+        let Some(bytes) = sequence.checked_add(beside) else {
+            return Ok(false);
+        };
+        if bytes == 0 {
+            return Ok(true);
         }
-    }
-
-    /// Drop matrices until the card has `bytes`, and [`BESIDE`], or there is
-    /// none left to drop.
-    fn make_way_of(&mut self, stream: &Arc<CudaStream>, bytes: usize) -> Res<()> {
-        let wanted = bytes.saturating_add(BESIDE);
+        let Some(wanted) = bytes.checked_add(BESIDE) else {
+            return Ok(false);
+        };
         let counted = || -> Res<bool> {
             let memory = Cuda::memory_info(Cuda::stream_device(stream)).map_err(err)?;
             Ok(memory.free as usize >= wanted)
@@ -167,6 +177,9 @@ impl MuseModel {
         // The driver counts what the allocator holds on to as used, so its
         // word is taken for enough and not for too little.
         while self.kept_bytes() > 0 && !counted()? && !has_free::<Cuda>(stream, wanted) {
+            if given == 0 && !self.has_free(stream, bytes) {
+                return Ok(false);
+            }
             given += self.drop_halves(stream, AT_A_TIME)?;
         }
         if given > 0 {
@@ -176,7 +189,7 @@ impl MuseModel {
                 self.kept_bytes() >> 20,
             );
         }
-        Ok(())
+        Ok(true)
     }
 
     /// What a sequence of up to `max_seq` positions takes of the card, with
@@ -188,7 +201,7 @@ impl MuseModel {
 
     /// Of `rows` rows of images, binary16: no more than the positions of the
     /// sequence they are in.
-    fn row_bytes(&self, rows: usize) -> usize {
+    pub(crate) fn row_bytes(&self, rows: usize) -> usize {
         size_of::<u16>() * self.hidden * rows
     }
 }

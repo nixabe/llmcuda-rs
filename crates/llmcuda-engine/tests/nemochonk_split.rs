@@ -11,7 +11,9 @@
 //! their direction, and to their own where a pass is run again, or shared.
 //!
 //! With the MTP block's file there too, it drafts the same. Needs two cards
-//! and the model; SKIPS without, the drafts without the block.
+//! and the model; SKIPS without, the drafts without the block. The tests take
+//! turns.
+mod crowded;
 #[allow(dead_code)]
 mod nemochonk_common;
 
@@ -23,8 +25,9 @@ use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use llmcuda_engine::cache::buffer::Home;
 use llmcuda_engine::models::nemochonk::cuda::{NemoCards, NemoMtp, NemoSave, NemoSequence};
+use llmcuda_engine::models::nemochonk::{self, Takes};
 use llmcuda_gguf::GgufFile;
-use llmcuda_model::{KvCacheType, ModelConfig, NemoConfig};
+use llmcuda_model::{KvCacheType, ModelConfig, NemoConfig, SplitMode};
 
 /// Attention, a dense block, mixers alone and routed experts.
 const LAYERS: usize = 10;
@@ -280,6 +283,7 @@ fn cosine(a: &[f32], b: &[f32]) -> f64 {
 
 #[test]
 fn halves_of_the_layers_are_one_model_whoever_makes_the_head() {
+    let _cards = nemochonk_common::alone();
     let Some((file, streams)) = there() else {
         return;
     };
@@ -320,6 +324,24 @@ fn halves_of_the_layers_are_one_model_whoever_makes_the_head() {
     }
 }
 
+/// Streams of `rows` rows that are nobody's.
+fn noise(rows: usize, hidden: usize) -> Vec<f32> {
+    let noise = |i: usize| ((i * 7919 + i / 977) % 2003) as f32 / 1001.0 - 1.0;
+    (0..3 * rows * hidden).map(noise).collect()
+}
+
+/// Whether what a layer made, `got`, is `want` but for the order its products
+/// were summed in.
+fn is_near(got: &[f32], want: &[f32], what: &str) {
+    assert_eq!(got.len(), want.len(), "{what}");
+    let most = want.iter().fold(0f32, |most, v| most.max(v.abs()));
+    let off = want.iter().zip(got).map(|(a, b)| (a - b).abs());
+    let off = off.fold(0.0, f32::max) / most;
+    let near = cosine(want, got);
+    println!("{what}: {off:.2e} of the largest, cosine {near:.8}");
+    assert!(off < 1e-3 && near > 0.999_999, "{what}");
+}
+
 /// Two cards that divide a long pass's rows too do the same with them: a
 /// layer of each kind over the same streams, and the logits of a prompt and of
 /// the rows after it, which read what its passes left in the states.
@@ -330,15 +352,15 @@ fn halves_of_the_layers_are_one_model_whoever_makes_the_head() {
 #[test]
 fn a_pass_whose_rows_are_divided_is_the_same_pass() {
     const WIDE: usize = 2048;
+    let _cards = nemochonk_common::alone();
     let Some((file, streams)) = there() else {
         return;
     };
     let cards = NemoCards::load_halves(&streams, &file, WIDE, CAPACITY, true);
     let mut cards = cards.expect("the halves load");
     let hidden = cards.config().hidden_size as usize;
-    let noise = |i: usize| ((i * 7919 + i / 977) % 2003) as f32 / 1001.0 - 1.0;
     for rows in [2048, 1100, 1025, 777, 301] {
-        let input: Vec<f32> = (0..3 * rows * hidden).map(noise).collect();
+        let input = noise(rows, hidden);
         // A dense block, routed experts behind either mixer, a mixer alone.
         for l in 0..LAYERS {
             let mut after = |divide: bool| {
@@ -347,12 +369,7 @@ fn a_pass_whose_rows_are_divided_is_the_same_pass() {
                 (cards.layer_from(&mut made.unwrap(), l, &input, 5, None)).unwrap()
             };
             let (want, got) = (after(false), after(true));
-            let most = want.iter().fold(0f32, |most, v| most.max(v.abs()));
-            let off = want.iter().zip(&got).map(|(a, b)| (a - b).abs());
-            let off = off.fold(0.0, f32::max) / most;
-            let near = cosine(&want, &got);
-            println!("{rows} rows, layer {l}: {off:.2e} of the largest, cosine {near:.8}");
-            assert!(off < 1e-3 && near > 0.999_999, "layer {l} of {rows} rows");
+            is_near(&got, &want, &format!("{rows} rows, layer {l}"));
         }
     }
     let prompt = tokens(1, PROMPT);
@@ -403,11 +420,239 @@ fn a_pass_whose_rows_are_divided_is_the_same_pass() {
     }
 }
 
+/// Passes of `passes` rows over two cards with half of every layer each, which
+/// have room for passes of up to `width`: each layer makes of the streams what
+/// it does in two shorter passes, and a prompt's logits are those too.
+///
+/// The second card's own rows begin in the middle of a pass and are computed up
+/// to a whole tile, and the cards gather as many rows of each other's where the
+/// first has one more. A pass as long as there is room for has nothing behind
+/// it that would take the rest. A card keeps an attention's matrices in binary16
+/// if it has the rows to read them there, and with what is kept the logits are
+/// the same bits.
+fn the_widest_passes(width: usize, passes: &[usize]) {
+    const FIRST: usize = 400;
+    let _cards = nemochonk_common::alone();
+    let Some((file, streams)) = there() else {
+        return;
+    };
+    let cards = NemoCards::load_halves(&streams, &file, width, CAPACITY, false);
+    let mut cards = cards.expect("the halves load");
+    let hidden = cards.config().hidden_size as usize;
+    for &rows in passes {
+        let input = noise(rows, hidden);
+        for l in 0..LAYERS {
+            let mut after = |pieces: &[usize]| {
+                let made = cards.sequence(CAPACITY, KvCacheType::F16, false);
+                let (mut sequence, mut at) = (made.unwrap(), 0);
+                let mut after = Vec::with_capacity(input.len());
+                for &rows in pieces {
+                    let some = &input[3 * at * hidden..3 * (at + rows) * hidden];
+                    after.extend((cards.layer_from(&mut sequence, l, some, 5 + at, None)).unwrap());
+                    at += rows;
+                }
+                after
+            };
+            let (want, got) = (after(&[FIRST, rows - FIRST]), after(&[rows]));
+            is_near(&got, &want, &format!("{rows} rows of {width}, layer {l}"));
+        }
+        let whole = behind(&mut cards, &[rows, rows], false);
+        let pieces = behind(
+            &mut cards,
+            &[FIRST, rows - FIRST, FIRST, rows - FIRST],
+            false,
+        );
+        for (row, (got, want)) in whole.iter().zip(&pieces).enumerate() {
+            let near = cosine(got, want);
+            println!("{rows} rows of {width}, logits {row}: cosine {near:.7}");
+            assert!(near > 0.995, "logits {row} at {near}");
+        }
+        let kept = cards.keep_halves(&[usize::MAX; 2]).unwrap();
+        println!("{kept:?} bytes kept for passes of {width} rows");
+        let attends = [width.div_ceil(2), width / 2].map(|own| own >= 512);
+        assert!(kept[0] > 0 && kept[1] > 0);
+        assert_eq!(kept[0] > kept[1], attends == [true, false], "{kept:?}");
+        let again = behind(&mut cards, &[rows, rows], false);
+        assert!(same_rows(&again, &whole), "with matrices kept");
+        assert_eq!(cards.drop_halves(&[usize::MAX; 2]).unwrap(), kept);
+    }
+}
+
+/// Under the 1,024 from which the cards divide a pass's streams, and odd.
+#[test]
+fn the_widest_pass_of_1023_rows_is_its_pieces() {
+    the_widest_passes(1023, &[1023]);
+}
+
+/// Over them: one the cards cannot divide, for it is odd, and one they do.
+#[test]
+fn the_widest_passes_of_1087_rows_are_their_pieces() {
+    the_widest_passes(1087, &[1087, 1086]);
+}
+
+/// What a sequence takes of each of `cards` is what a server plans for it and
+/// what the serving test reckons with. One card that had the whole model, which
+/// may not be here, would have the caches of them all and every state.
+fn takes_what_is_planned(cards: &NemoCards, file: &GgufFile, split: SplitMode) {
+    let config = cards.config();
+    let plan =
+        |split, of: &[u64]| nemochonk::sequence_takes(file, config, split, 0, of).expect("a plan");
+    let takes = plan(split, &[48 << 30; 2]);
+    let made = cards.sequence_bytes(CAPACITY, KvCacheType::F16, false);
+    let planned = |t: &Takes| CAPACITY as u64 * t.position + t.states;
+    let planned: Vec<usize> = takes.iter().map(|t| planned(t) as usize).collect();
+    assert_eq!(made, planned, "{split:?}");
+    let alone = plan(SplitMode::None, &[1 << 40]);
+    let states: u64 = takes.iter().map(|t| t.states).sum();
+    let caches = takes.iter().map(|t| t.position);
+    let position = match split {
+        SplitMode::Tensor => caches.max().expect("a card"),
+        _ => caches.sum(),
+    };
+    assert_eq!(alone, [Takes { position, states }]);
+    println!("{split:?}: {takes:?}, and on one card {alone:?}");
+}
+
+/// What is kept goes for a sequence that the cards have room for then, and not
+/// for one that they have not: with either card some MiB short of its part, all
+/// that both keep stays, and with some MiB more the sequence can be made, for
+/// which only that card gave up its own.
+fn they_go_for_what_fits(cards: &mut NemoCards, streams: &[Arc<CudaStream>; 2]) {
+    /// What a sequence takes beside its bytes, and how near to that is asked.
+    const ROUNDING: usize = 64 << 20;
+    const NEAR: usize = 16 << 20;
+    let (cache, kept) = (KvCacheType::F16, cards.kept_bytes());
+    // More than a card keeps, so that what it keeps is not enough alone.
+    let each = cards.sequence_bytes(1 << 20, cache, false)[0] >> 20;
+    let capacity = (kept[0].max(kept[1]) + (1 << 30)) / each;
+    let wanted = cards.sequence_bytes(capacity, cache, false);
+    for card in [0, 1] {
+        let stream = Cuda::new_stream(Cuda::stream_device(&streams[card])).unwrap();
+        for (enough, more) in [(false, ROUNDING - NEAR), (true, ROUNDING + NEAR)] {
+            let others = crowded::all_but(&stream, wanted[card] + more - kept[card]);
+            let made_way = cards.make_way(capacity, cache, false).unwrap();
+            assert_eq!(made_way, enough, "card {card}, {more} bytes beside");
+            let mut left = kept.clone();
+            if enough {
+                let made = cards.sequence(capacity, cache, false);
+                made.expect("the cards said that they have room");
+                left[card] = 0;
+            }
+            assert_eq!(cards.kept_bytes(), left, "card {card}, enough {enough}");
+            drop(others);
+        }
+        Cuda::synchronize(&stream).unwrap();
+        cards.synchronize().unwrap();
+        cards.keep_halves(&[usize::MAX; 2]).unwrap();
+        assert_eq!(cards.kept_bytes(), kept, "kept again");
+    }
+    println!("{wanted:?} bytes of a sequence: {kept:?} go only if they are enough");
+}
+
+/// Matrices that are kept in binary16 make way while the passes that read them
+/// are still under way on both cards, which wait for each other: some of one
+/// card's, some of the other's, and then all. What a prompt goes on with is the
+/// same bits, and what went is the cards' again to give out.
+#[test]
+fn matrices_that_make_way_change_no_bit() {
+    const WIDE: usize = 2048;
+    const SOME: usize = 1 << 30;
+    let _cards = nemochonk_common::alone();
+    let Some((file, streams)) = there() else {
+        return;
+    };
+    let layers = ModelConfig::from_gguf(&file).expect("it parses").num_layers as usize;
+    // Three passes through the library, one that is too short for it, and a
+    // token by itself.
+    let prompt = tokens(1, 3 * WIDE + 301);
+    let free = |card: usize| {
+        let device = Cuda::stream_device(&streams[card]);
+        Cuda::synchronize_device(device).unwrap();
+        Cuda::memory_info(device).unwrap().free as usize
+    };
+    for halves in [false, true] {
+        let cards = match halves {
+            true => NemoCards::load_halves(&streams, &file, WIDE, prompt.len(), false),
+            false => {
+                let ranges = [0..layers / 2, layers / 2..layers];
+                NemoCards::load(&streams, &file, &ranges, WIDE, prompt.len(), false)
+            }
+        };
+        let mut cards = cards.expect("the model loads");
+        let split = if halves {
+            SplitMode::Tensor
+        } else {
+            SplitMode::Layer
+        };
+        takes_what_is_planned(&cards, &file, split);
+        // The logits of the prompt's last rows, and what went of each card's
+        // matrices behind its first two passes, of which nobody waits for one.
+        let read = |cards: &mut NemoCards, bytes: [usize; 2]| {
+            let made = cards.sequence(prompt.len(), KvCacheType::F16, false);
+            let mut sequence = made.unwrap();
+            let (first, rest) = prompt.split_at(2 * WIDE);
+            for piece in first.chunks(WIDE) {
+                cards.read(&mut sequence, piece).unwrap();
+            }
+            let gone = cards.drop_halves(&bytes).unwrap();
+            let (many, one) = rest.split_at(rest.len() - 1);
+            let rows = many.chunks(WIDE).chain([one]).map(|piece| {
+                cards.run(&mut sequence, piece, 1, None).unwrap();
+                let mut logits = vec![0.0; cards.vocab()];
+                cards.logits(0, &mut logits).unwrap();
+                logits
+            });
+            (rows.collect::<Vec<_>>(), gone)
+        };
+        let (want, gone) = read(&mut cards, [usize::MAX; 2]);
+        assert_eq!(gone, [0, 0], "nothing is kept yet");
+        let all = cards.keep_halves(&[usize::MAX; 2]).unwrap();
+        assert!(all.iter().all(|&kept| kept > 2 * SOME), "{all:?} kept");
+        assert_eq!(cards.kept_bytes(), all);
+        they_go_for_what_fits(&mut cards, &streams);
+        for bytes in [[0, 0], [1, 0], [0, SOME], [SOME, 1], [usize::MAX; 2]] {
+            let (before, had) = (cards.kept_bytes(), [0, 1].map(free));
+            let (got, gone) = read(&mut cards, bytes);
+            assert!(same_rows(&got, &want), "halves {halves}, {gone:?} dropped");
+            let left = cards.kept_bytes();
+            for card in [0, 1] {
+                assert!(gone[card] >= bytes[card].min(before[card]), "{gone:?}");
+                assert_eq!(gone[card] > 0, bytes[card] > 0, "{gone:?} of {bytes:?}");
+                assert_eq!(left[card], before[card] - gone[card]);
+                // But for what the allocator holds on to, to give out itself.
+                let back = free(card).saturating_sub(had[card]);
+                assert!(back.abs_diff(gone[card]) < 256 << 20, "{back} of {gone:?}");
+            }
+            println!("halves {halves}: {gone:?} bytes went, {left:?} are left, the same bits");
+        }
+        assert_eq!(cards.kept_bytes(), [0, 0]);
+    }
+}
+
+/// Nothing is kept for passes that are too narrow for the library, which alone
+/// reads it.
+#[test]
+fn matrices_are_kept_for_passes_that_read_them() {
+    let _cards = nemochonk_common::alone();
+    let Some((file, streams)) = there() else {
+        return;
+    };
+    let one = core::slice::from_ref(&(0..LAYERS));
+    for (width, reads) in [(WIDTH / 2, false), (WIDTH - 1, false), (WIDTH, true)] {
+        let cards = NemoCards::load(&streams[..1], &file, one, width, CAPACITY, false);
+        let cards = cards.expect("the layers load");
+        let kept = cards.keep_halves(&[usize::MAX]).unwrap();
+        println!("{kept:?} bytes kept for passes of {width} rows");
+        assert_eq!(kept[0] > 0, reads, "{width} rows");
+    }
+}
+
 /// What the rows after a piece of a prompt read of it is all there when the
 /// piece ends with the last layer's caches: where that layer attends and where
 /// it is recurrent, on one card and behind another.
 #[test]
 fn a_piece_read_for_its_caches_leaves_the_same() {
+    let _cards = nemochonk_common::alone();
     let Some((file, streams)) = there() else {
         return;
     };
@@ -506,6 +751,7 @@ fn read_both_ways(cards: &mut NemoCards) -> Vec<Vec<f32>> {
 /// not there is an error, and the cards go on.
 #[test]
 fn logits_in_page_locked_memory_are_the_ones_on_the_card() {
+    let _cards = nemochonk_common::alone();
     let Some((file, streams)) = there() else {
         return;
     };
@@ -532,6 +778,7 @@ fn logits_in_page_locked_memory_are_the_ones_on_the_card() {
 
 #[test]
 fn where_the_layers_are_divided_changes_no_bit() {
+    let _cards = nemochonk_common::alone();
     let Some((file, streams)) = there() else {
         return;
     };

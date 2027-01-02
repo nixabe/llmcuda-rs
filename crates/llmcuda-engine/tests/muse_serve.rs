@@ -16,6 +16,7 @@
 //! (`muse_forward.rs` says how to make it); SKIPS without them.
 #![cfg(feature = "cuda")]
 
+mod crowded;
 #[path = "golden.rs"]
 mod golden;
 
@@ -28,6 +29,7 @@ use llmcuda_cache::CacheConfig;
 use llmcuda_cuda::{Cuda, device::driver_available};
 use llmcuda_engine::DeviceId;
 use llmcuda_engine::image::{ImagePlacement, SequenceImage};
+use llmcuda_engine::serving::runtime::RuntimeError;
 use llmcuda_engine::{Engine, SamplingParams, ServingConfig, SnapshotArenaSize};
 use llmcuda_gguf::GgufFile;
 use llmcuda_kernels::muse_vision::preprocess_image;
@@ -109,6 +111,16 @@ fn gib(bytes: u64) -> f64 {
 }
 
 fn place(engine: &mut Engine, id: u64, prompt: &[i32], output: u32) {
+    place_with(engine, id, prompt, Vec::new(), output);
+}
+
+fn place_with(
+    engine: &mut Engine,
+    id: u64,
+    prompt: &[i32],
+    images: Vec<SequenceImage>,
+    output: u32,
+) {
     engine
         .place_tokens(
             NewRequest {
@@ -117,11 +129,32 @@ fn place(engine: &mut Engine, id: u64, prompt: &[i32], output: u32) {
                 max_output_tokens: output,
             },
             prompt.to_vec(),
-            Vec::new(),
+            images,
             SamplingParams::GREEDY,
             None,
         )
         .unwrap_or_else(|failure| panic!("request {id} was not placed: {failure}"));
+}
+
+/// Request `id`, placed for `positions` with so many `pictures`, is refused for
+/// want of room, and the card has as much free after as before: nothing that
+/// is kept went for it. Each picture is encoded in a step of its own, before
+/// the one that would begin the request.
+fn is_refused_at_no_cost(engine: &Engine, id: u64, positions: usize, pictures: usize) {
+    let (before, _) = memory();
+    for _ in 0..pictures {
+        for (_, step) in engine.step_devices().expect("the step runs") {
+            assert!(step.refused.is_empty() && step.begun.is_empty());
+        }
+    }
+    let steps = engine.step_devices().expect("the step runs");
+    let mut refused = steps.iter().flat_map(|(_, step)| &step.refused);
+    let (who, why) = refused.next().expect("it is refused");
+    let (after, _) = memory();
+    println!("{why}; {:.2} GiB free, then {:.2}", gib(before), gib(after));
+    assert_eq!(*who, RequestId(id));
+    assert!(matches!(why, RuntimeError::NoRoom { positions: asked } if *asked == positions));
+    assert!(after.abs_diff(before) < 64 << 20, "matrices went for it");
 }
 
 /// Step until every request in `ids` has completed, whatever else runs beside
@@ -389,10 +422,9 @@ fn token(seed: usize, i: usize) -> i32 {
     ((seed * 104_729 + i * 7919 + 1234) % 100_000) as i32
 }
 
-/// Serve picture `seed`, 333x207 pixels in 22x14 patches and 77 tokens, from
-/// the 231st token of a prompt that ends on it, so that what follows is the
-/// picture's to decide.
-fn serve_picture(engine: &mut Engine, tower: &MuseVisionConfig, id: u64, seed: u32) -> Vec<i32> {
+/// Picture `seed`, 333x207 pixels in 22x14 patches and 77 tokens, and a prompt
+/// that ends on it, from its 231st token.
+fn picture(tower: &MuseVisionConfig, seed: u32) -> (Vec<i32>, SequenceImage) {
     const IMAGE_START: i32 = 200_080;
     const IMAGE_END: i32 = 200_081;
     const PATCH: i32 = 200_092;
@@ -423,19 +455,13 @@ fn serve_picture(engine: &mut Engine, tower: &MuseVisionConfig, id: u64, seed: u
     assert_eq!(placement.tokens(), 77);
     prompt.extend([PATCH; 77]);
     prompt.push(IMAGE_END);
-    engine
-        .place_tokens(
-            NewRequest {
-                id: RequestId(id),
-                prompt_tokens: prompt.len() as u32,
-                max_output_tokens: OUTPUT,
-            },
-            prompt,
-            vec![SequenceImage::new(placement, image)],
-            SamplingParams::GREEDY,
-            None,
-        )
-        .unwrap_or_else(|failure| panic!("request {id} was not placed: {failure}"));
+    (prompt, SequenceImage::new(placement, image))
+}
+
+/// Serve [`picture`] `seed`, so that what follows is the picture's to decide.
+fn serve_picture(engine: &mut Engine, tower: &MuseVisionConfig, id: u64, seed: u32) -> Vec<i32> {
+    let (prompt, image) = picture(tower, seed);
+    place_with(engine, id, &prompt, vec![image], OUTPUT);
     run(engine, &[id]).remove(&id).expect("served")
 }
 
@@ -553,6 +579,9 @@ fn an_encoder_on_demand_finds_its_room() {
 /// context of 1,572,864 ask for 1,948,576 positions here, 4.7 GiB more than
 /// three shares. The matrices kept in binary16 are what makes way for that.
 ///
+/// Before that one comes that the card would not have room for with all of them
+/// gone either, and none goes for it.
+///
 /// First with no sequence kept, then over the long one once it has ended: a
 /// request that resumes it has all of its caches and holds few of the
 /// scheduler's blocks, so that another as long and a third may run beside it.
@@ -591,6 +620,22 @@ fn a_request_longer_than_its_share_finds_room_beside_others() {
     // nothing kept there would be 7 more.
     assert!(free < 26 << 30, "no matrix was kept");
 
+    // A prompt of most of the context, some 19 GiB, with so much taken that
+    // the 7 GiB of matrices would not be enough for it: it is refused, and they
+    // stay. No sequence has ended yet that could go first.
+    {
+        const LEFT: usize = 8 << 30;
+        const MOST: usize = CONTEXT as usize / 20 * 19;
+        let card = Cuda::new_stream(&Cuda::open(0).expect("device 0")).expect("a stream");
+        let others = crowded::all_but(&card, LEFT);
+        let asked: Vec<i32> = (OUTPUT as usize..MOST).map(|i| token(7, i)).collect();
+        place(&mut engine, 10, &asked, OUTPUT);
+        is_refused_at_no_cost(&engine, 10, MOST, 0);
+        drop(others);
+        Cuda::synchronize(&card).expect("it is given back");
+        assert!(memory().0.abs_diff(free) < 64 << 20);
+    }
+
     let long: Vec<i32> = (0..LONG).map(|i| token(1, i)).collect();
     let small = |seed: usize| -> Vec<i32> { (0..40).map(|i| token(seed, i)).collect() };
     place(&mut engine, 1, &long, OUTPUT);
@@ -627,4 +672,58 @@ fn a_request_longer_than_its_share_finds_room_beside_others() {
             .all(|tokens| tokens.len() == OUTPUT as usize)
     );
     assert!(engine.cancel(RequestId(5)));
+}
+
+/// A picture's rows and its prompt's caches are room asked for at once. On a
+/// card with so little free that even the rows are had of the matrices kept in
+/// binary16, a picture in a prompt of most of the context, whose caches there
+/// would not be room for with all of those gone, is refused and costs none.
+///
+/// No sequence has ended that could go first. That there were matrices to lose
+/// the next request says: the same picture and a share's caches, which are
+/// more than is free, are had of them.
+#[test]
+fn a_picture_costs_nothing_where_its_prompt_has_no_room() {
+    const CONTEXT: u32 = 786_432;
+    const MOST: usize = CONTEXT as usize / 20 * 19;
+    /// Less than the gigabyte the matrices leave beside what they make way for.
+    const LEFT: usize = 512 << 20;
+    let _resident = RESIDENT_MODEL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((path, model)) = served() else {
+        return;
+    };
+    let Some((mmproj, tower)) = projector(&path, &model) else {
+        return;
+    };
+    let (_, total) = memory();
+    if total < 47 << 30 {
+        println!(
+            "SKIPPED: a card of {:.1} GiB, and this fills 48",
+            gib(total)
+        );
+        return;
+    }
+    let mut engine = engine_over(
+        &path,
+        &model,
+        ServingConfig {
+            snapshot_slots: SnapshotArenaSize::dense(6),
+            mmproj: Some(mmproj),
+            max_image_patches: 4096,
+            ..ServingConfig::new(2048)
+        },
+        CONTEXT,
+    );
+    println!("{:.2} GiB free once bound", gib(memory().0));
+    let card = Cuda::new_stream(&Cuda::open(0).expect("device 0")).expect("a stream");
+    let _others = crowded::all_but(&card, LEFT);
+
+    let (mut prompt, image) = picture(&tower, 1);
+    prompt.extend((prompt.len()..MOST - OUTPUT as usize).map(|i| token(7, i)));
+    place_with(&mut engine, 1, &prompt, vec![image], OUTPUT);
+    is_refused_at_no_cost(&engine, 1, MOST, 1);
+
+    let served = serve_picture(&mut engine, &tower, 2, 1);
+    println!("in the matrices' room: {served:?}");
+    assert_eq!(served.len(), OUTPUT as usize);
 }

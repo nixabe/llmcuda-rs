@@ -36,15 +36,15 @@ pub(super) struct ExpertPlan {
 }
 
 impl ExpertPlan {
-    /// For passes of up to `width` rows, `padded` in the router's product.
+    /// For passes of up to `width` rows, `padded` in the products.
     pub(super) fn new(to: &mut Layout, s: &LowShape, width: usize, padded: usize) -> Self {
         Self {
             logits: to.part(padded * s.num_experts),
             ids: to.part(width * s.top_k),
             weights: to.part(width * s.top_k),
-            latent: to.part(width * s.hidden),
+            latent: to.part(padded * s.hidden),
             sum: to.part(width * s.output),
-            normed: InputPlan::new(to, width, GEMV_MAX_ROWS, s.output),
+            normed: InputPlan::new(to, padded, GEMV_MAX_ROWS, s.output),
         }
     }
 

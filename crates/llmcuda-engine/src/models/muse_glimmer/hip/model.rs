@@ -6,7 +6,7 @@ use llmcuda_gguf::{GgmlType, GgufFile};
 use llmcuda_hip::kernels::gq::{
     Format, GqKernels, GqMuse, MUSE_HEAD, MUSE_MAX_GROUP, MuseAttn, WideFormats,
 };
-use llmcuda_hip::{HipBuffer, HipDevice, HipStream};
+use llmcuda_hip::{Hip, HipBuffer, HipDevice, HipStream};
 use llmcuda_kernels::quant;
 use llmcuda_model::config::{KvCacheType, KvCacheTypes};
 use llmcuda_model::{ModelConfig, MuseConfig};
@@ -15,6 +15,7 @@ use super::super::{Res, err};
 use super::dflash2::MuseDflash2;
 use super::pass::MusePass;
 use super::weights::{Layer, Mat, f32_tensor, matrix, stacked};
+use crate::device::room::has_free;
 use crate::serving::runtime::RuntimeConfig;
 
 /// The model's weights on one device, and the kernels that run it.
@@ -210,20 +211,26 @@ impl MuseModel {
         0
     }
 
-    /// Nothing is kept that would have to make way for a sequence.
+    /// Whether the card would give out `bytes` more for a request.
+    pub(crate) fn has_free(&self, stream: &Arc<HipStream>, bytes: usize) -> bool {
+        has_free::<Hip>(stream, bytes)
+    }
+
+    /// Nothing is kept that would have to make way for a request.
     pub(crate) fn make_way(
         &mut self,
         _stream: &Arc<HipStream>,
-        _max_seq: usize,
-        _growth: usize,
+        _max_seq: Option<usize>,
+        _beside: usize,
         _drafter: Option<&MuseDflash2>,
-    ) -> Res<()> {
-        Ok(())
+    ) -> Res<bool> {
+        Ok(true)
     }
 
-    /// Nor for the rows of images, which are in host memory here.
-    pub(crate) fn make_way_for_rows(&mut self, _stream: &Arc<HipStream>, _rows: usize) -> Res<()> {
-        Ok(())
+    /// What rows of images take of the card: nothing, for they are in host
+    /// memory here.
+    pub(crate) fn row_bytes(&self, _rows: usize) -> usize {
+        0
     }
 
     /// The CUDA forward's bench and tests ask for it by room. Nothing is kept

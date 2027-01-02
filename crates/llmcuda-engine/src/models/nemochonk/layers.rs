@@ -22,6 +22,29 @@ pub(super) struct Lay {
     pub(super) lent: Option<[u64; 2]>,
 }
 
+/// What a sequence takes of a card, but for what an MTP block keeps of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Takes {
+    /// Bytes for each position it is made for: the caches of the layers that
+    /// attend.
+    pub position: u64,
+    /// Bytes besides: the histories and states of the others.
+    pub states: u64,
+}
+
+/// [`Takes`] of each card, in the order of the ranks, for a worker that holds
+/// `positions` positions in all, the model of `file` split by `split` over
+/// cards of `capacities` bytes.
+pub fn sequence_takes(
+    file: &GgufFile,
+    config: &ModelConfig,
+    split: SplitMode,
+    positions: u64,
+    capacities: &[u64],
+) -> Result<Vec<Takes>, String> {
+    Ok(Lay::new(file, config, split, positions, capacities)?.takes(config))
+}
+
 impl Lay {
     /// The model of `file` split by `split` over cards of `capacities` bytes,
     /// for a worker that holds `positions` positions in all.
@@ -74,6 +97,22 @@ impl Lay {
             halves,
             weights,
         })
+    }
+
+    /// What a sequence takes of each card. Two with half of every layer have
+    /// all of the caches, and half of the recurrent heads.
+    pub(super) fn takes(&self, config: &ModelConfig) -> Vec<Takes> {
+        let nemo: &NemoConfig = config.get().expect("a nemochonk configuration");
+        let takes = |range: &Range<usize>| {
+            let attend = range.clone().filter(|&l| nemo.is_attention(l as u32));
+            let attend = attend.count() as u64;
+            let states = (range.len() as u64 - attend) * recurrent_bytes(config, nemo);
+            Takes {
+                position: attend * position_bytes(config, nemo),
+                states: if self.halves { states / 2 } else { states },
+            }
+        };
+        self.ranges.iter().map(takes).collect()
     }
 
     /// How many of the cards the vision tower is on, if it may be on
@@ -137,6 +176,11 @@ pub(super) fn position_bytes(config: &ModelConfig, nemo: &NemoConfig) -> u64 {
     };
     let rows = row(config.kv_cache.k) + row(config.kv_cache.v);
     rows as u64 + 2 * u64::from(nemo.indexer_head_dim)
+}
+
+/// Bytes of a recurrent layer's convolution history and state.
+fn recurrent_bytes(config: &ModelConfig, nemo: &NemoConfig) -> u64 {
+    4 * u64::from(nemo.conv_elements(&config.gdn) + nemo.state_elements(&config.gdn))
 }
 
 /// What a card needs beside its layers and their caches: a pass's buffers,

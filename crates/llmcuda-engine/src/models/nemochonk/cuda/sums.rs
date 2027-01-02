@@ -16,6 +16,13 @@ use super::{Res, err};
 use crate::device::cuda::divided::Divided;
 use crate::device::cuda::library;
 
+/// The rows of `rows` that one of two cards attends with, the `second` or the
+/// first, which has one more of an odd number.
+pub(super) fn half_of(rows: usize, second: bool) -> Range<usize> {
+    let middle = rows.div_ceil(2);
+    if second { middle..rows } else { 0..middle }
+}
+
 impl<'a> Products<'a> {
     /// With another card, if there is one: the two each have half of every
     /// layer.
@@ -168,12 +175,8 @@ impl Products<'_> {
         if let Some(divided) = &self.divided {
             return divided.own();
         }
-        let half = self.rows.div_ceil(2);
         match self.joint {
-            Some(joint) if self.rows > FEW => match joint.comm.rank() {
-                0 => 0..half,
-                _ => half..self.rows,
-            },
+            Some(joint) if self.rows > FEW => half_of(self.rows, joint.comm.rank() == 1),
             _ => 0..self.rows,
         }
     }

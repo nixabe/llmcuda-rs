@@ -126,16 +126,18 @@ impl NemoSave {
     }
 }
 
-/// What the card with the most of it has, for a question every card has to
-/// answer: whether there is room.
+/// Each card's part of it.
 impl Footprint for NemoSequence {
-    fn per_position(&self) -> usize {
-        let parts = self.parts.iter().map(Footprint::per_position);
-        parts.max().unwrap_or(0)
+    fn devices(&self) -> usize {
+        self.parts.len()
     }
 
-    fn besides(&self) -> usize {
-        self.parts.iter().map(Footprint::besides).max().unwrap_or(0)
+    fn per_position(&self, card: usize) -> usize {
+        self.parts[card].per_position(0)
+    }
+
+    fn besides(&self, card: usize) -> usize {
+        self.parts[card].besides(0)
     }
 }
 

@@ -147,8 +147,8 @@ impl Saved for Mark {
     }
 }
 
-/// A state that is its position alone.
-struct Counter {
+/// A state that is its position alone, on so many cards.
+struct Counter<const CARDS: usize = 1> {
     at: usize,
     broken: bool,
     /// The least it goes back to in place.
@@ -157,7 +157,7 @@ struct Counter {
     made: usize,
 }
 
-impl SequenceSave for Counter {
+impl<const CARDS: usize> SequenceSave for Counter<CARDS> {
     type With<'a> = ();
     type Saved = Mark;
     type Error = ();
@@ -190,6 +190,15 @@ impl SequenceSave for Counter {
 }
 
 fn store<D>(width: usize, buffers: usize, in_place: Option<usize>) -> Residents<Counter, D> {
+    store_over(width, buffers, in_place)
+}
+
+/// [`store`], of sequences that are on `CARDS` cards.
+fn store_over<const CARDS: usize, D>(
+    width: usize,
+    buffers: usize,
+    in_place: Option<usize>,
+) -> Residents<Counter<CARDS>, D> {
     Residents::new(
         Retention {
             interval: 10,
@@ -378,22 +387,38 @@ fn a_sequence_nothing_could_resume_is_not_kept() {
 
 /// Ten bytes a position and a hundred besides.
 impl Footprint for Counter {
-    fn per_position(&self) -> usize {
+    fn per_position(&self, _: usize) -> usize {
         10
     }
 
-    fn besides(&self) -> usize {
+    fn besides(&self, _: usize) -> usize {
         100
+    }
+}
+
+/// Eight layers that attend over three cards, three, two and three, and one
+/// more of the others on the second.
+impl Footprint for Counter<3> {
+    fn devices(&self) -> usize {
+        3
+    }
+
+    fn per_position(&self, card: usize) -> usize {
+        [30, 20, 30][card]
+    }
+
+    fn besides(&self, card: usize) -> usize {
+        [50, 60, 50][card]
     }
 }
 
 /// A drafter's context of fifty.
 impl Footprint for Arc<()> {
-    fn per_position(&self) -> usize {
+    fn per_position(&self, _: usize) -> usize {
         0
     }
 
-    fn besides(&self) -> usize {
+    fn besides(&self, _: usize) -> usize {
         50
     }
 }
@@ -401,7 +426,11 @@ impl Footprint for Arc<()> {
 /// `width` slots of a hundred positions, and an ended sequence made for each
 /// of `made`, the first ended first, of tokens that say which it is.
 fn ended(width: usize, made: &[usize]) -> Residents<Counter> {
-    let mut store = store(width, 0, Some(50));
+    ended_over(width, made)
+}
+
+fn ended_over<const CARDS: usize>(width: usize, made: &[usize]) -> Residents<Counter<CARDS>> {
+    let mut store = store_over(width, 0, Some(50));
     for (token, &made) in made.iter().enumerate() {
         let state = Counter {
             at: 45,
@@ -424,10 +453,30 @@ fn room(
     live: &[usize],
     free: usize,
 ) -> (Result<(), NoRoom>, Vec<i32>, Vec<usize>) {
+    let (made, left, asked) = room_over(store, positions, live, [free]);
+    (
+        made,
+        left,
+        asked.into_iter().map(|(_, bytes)| bytes).collect(),
+    )
+}
+
+/// [`room`] with so many bytes `free` on each card, and which was asked for how
+/// many.
+#[allow(clippy::type_complexity)]
+fn room_over<const CARDS: usize>(
+    store: &mut Residents<Counter<CARDS>>,
+    positions: usize,
+    live: &[usize],
+    free: [usize; CARDS],
+) -> (Result<(), NoRoom>, Vec<i32>, Vec<(usize, usize)>)
+where
+    Counter<CARDS>: Footprint,
+{
     let mut asked = Vec::new();
-    let made = store.make_room_for(positions, live.iter().copied(), |bytes| {
-        asked.push(bytes);
-        bytes <= free
+    let made = store.make_room_for(positions, 0, live.iter().copied(), |card, bytes| {
+        asked.push((card, bytes));
+        bytes <= free[card]
     });
     let mut left: Vec<i32> = store.kept.iter().map(|r| r.name.tokens[0]).collect();
     left.sort_unstable();
@@ -446,6 +495,31 @@ fn a_request_there_is_no_room_for_costs_nobody_what_is_kept() {
     let (made, left, asked) = room(&mut ended(4, &[100, 100, 100]), 500, &[], 1000);
     assert_eq!((made, left), (Err(NoRoom), vec![1, 2, 3]));
     assert_eq!(asked, [5100, 4000, 2900, 1800]);
+}
+
+/// A card with fewer of the layers that attend needs less for a sequence, and
+/// gets less back of one that goes.
+#[test]
+fn each_card_is_asked_for_what_it_has_of_a_sequence() {
+    // A share beside a long one that runs: nobody has to go for it, though the
+    // second card has less than the others need.
+    let ask = |free| room_over(&mut ended_over::<3>(4, &[100]), 100, &[200], free);
+    let (made, left, asked) = ask([3050, 2060, 3050]);
+    assert_eq!((made, left), (Ok(()), vec![1]));
+    assert_eq!(asked, [(0, 3050), (1, 2060), (2, 3050)]);
+    // Two shares, of which the one that ended gives back its own on each.
+    let ask = |free| room_over(&mut ended_over::<3>(4, &[100]), 200, &[100], free);
+    let (made, left, asked) = ask([3000, 2000, 3000]);
+    assert_eq!((made, left), (Ok(()), vec![]));
+    assert_eq!(asked, [(0, 6050), (0, 3000), (1, 2000), (2, 3000)]);
+    // One card that is short is enough, and then nobody goes.
+    for free in [[2999, 2000, 3000], [3000, 1999, 3000], [3000, 2000, 2999]] {
+        let (made, left, _) = ask(free);
+        assert_eq!((made, left), (Err(NoRoom), vec![1]), "{free:?}");
+    }
+    // What is given back is enough on every card: none is asked.
+    let (made, left, asked) = room_over(&mut ended_over::<3>(2, &[200]), 150, &[100], [0, 0, 0]);
+    assert_eq!((made, left, asked), (Ok(()), vec![], vec![]));
 }
 
 #[test]
@@ -484,6 +558,19 @@ fn a_share_takes_the_place_of_a_share_unasked() {
     );
 }
 
+/// The device is planned for a share each, and not for a sequence beside one
+/// that has more, whether that runs or has ended.
+#[test]
+fn a_sequence_is_planned_for_while_every_one_has_its_share() {
+    let planned = |kept: &[usize], positions, live: &[usize]| {
+        ended(4, kept).planned(positions, live.iter().copied())
+    };
+    assert!(planned(&[], 100, &[]) && planned(&[100], 100, &[40, 100]));
+    assert!(!planned(&[], 101, &[]));
+    assert!(!planned(&[], 100, &[101]));
+    assert!(!planned(&[100, 101], 100, &[]));
+}
+
 #[test]
 fn a_drafter_context_counts_on_both_sides() {
     let mut store: Residents<Counter, Arc<()>> = store(2, 0, Some(50));
@@ -496,9 +583,40 @@ fn a_drafter_context_counts_on_both_sides() {
     let drafter = Some(Arc::new(()));
     store.keep(0, state, vec![1; 45], Vec::new(), Vec::new(), drafter);
     let mut asked = Vec::new();
-    let made = store.make_room_for(150, [100].into_iter(), |bytes| {
+    let made = store.make_room_for(150, 0, [100].into_iter(), |_, bytes| {
         asked.push(bytes);
         true
     });
     assert_eq!((made, asked), (Ok(()), vec![500]));
+}
+
+/// A request's images are on the device beside its sequence, and none that
+/// ended goes where there is room for the one and not for both.
+#[test]
+fn what_a_request_takes_beside_its_sequence_is_asked_for_with_it() {
+    let ask = |made: &[usize], positions, beside, free| {
+        let (mut store, mut asked) = (ended(2, made), Vec::new());
+        let made = store.make_room_for(positions, beside, [100].into_iter(), |_, bytes| {
+            asked.push(bytes);
+            bytes <= free
+        });
+        (made, store.kept.len(), asked)
+    };
+    // Two and a half shares, of which the ended one gives back 1,100.
+    assert_eq!(ask(&[100], 250, 0, 1500), (Ok(()), 0, vec![1500]));
+    assert_eq!(ask(&[100], 250, 1, 1500), (Err(NoRoom), 1, vec![1501]));
+    assert_eq!(ask(&[100], 250, 1, 1501), (Ok(()), 0, vec![1501]));
+    // The ended one gives back 500 more than the sequence takes, and what is
+    // beside it may have those as well: no more than that is asked for.
+    assert_eq!(ask(&[200], 150, 500, 0), (Ok(()), 0, vec![]));
+    assert_eq!(ask(&[200], 150, 600, 99), (Err(NoRoom), 1, vec![100]));
+    // A sum that overflows usize is refused without asking or evicting.
+    assert_eq!(
+        ask(&[100], 250, usize::MAX - 2599, usize::MAX),
+        (Err(NoRoom), 1, vec![])
+    );
+    assert_eq!(
+        ask(&[100], 250, usize::MAX - 2600, usize::MAX),
+        (Ok(()), 0, vec![usize::MAX - 1100])
+    );
 }

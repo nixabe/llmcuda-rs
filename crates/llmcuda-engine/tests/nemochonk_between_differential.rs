@@ -3,8 +3,10 @@
 //!
 //! The words go from card to card, and by way of host memory. With one card
 //! two streams of it stand for two. Skips without a device, and says so.
+//!
+//! One test at a time has the cards ([`alone`]).
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use cudarc::driver::{CudaSlice, CudaStream};
 use llmcuda_backend::{Backend, Element};
@@ -17,7 +19,7 @@ use llmcuda_cuda::kernels::nemo::{
     Made, NemoKernels, NemoWeight, RowAt, STACK_BLOCK, StackRun, StackWeight, StreamRead,
     StreamWrite, TakenRun, WiredRun,
 };
-use llmcuda_cuda::{CommPath, Cuda};
+use llmcuda_cuda::{CommError, CommPath, Cuda};
 use llmcuda_kernels::rng::Xorshift64Star;
 
 /// Width of the rows.
@@ -48,8 +50,33 @@ impl End {
     }
 }
 
-/// Two cards, or two streams of the one there is.
-fn ends() -> Option<[End; 2]> {
+/// The cards, for one test.
+///
+/// The tests are threads of one process, which has one context a card and one
+/// default stream in it. So a test that read back what it had computed stood in
+/// line behind another test's kernel that waited for the other card, and the
+/// driver holds the context's lock for as long as such a read takes. The other
+/// test came to that lock, to free a buffer, before it had launched what its
+/// kernel waited for: neither went on until the kernel gave up, two minutes
+/// later, with nothing written. See [`llmcuda_cuda::comm`], "What else can hold
+/// a rank"; a server's cards are one thread's.
+fn alone() -> MutexGuard<'static, ()> {
+    static CARDS: Mutex<()> = Mutex::new(());
+    CARDS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Wait for both cards, and ask whether every message came. What a kernel that
+/// gave up was to write is as it was before, and to compare that would say
+/// that the bits are wrong, and not why.
+fn all_came([a, b]: [&End; 2], check: impl FnOnce() -> Result<(), CommError>) {
+    for end in [a, b] {
+        end.stream.synchronize().unwrap();
+    }
+    check().unwrap();
+}
+
+/// Two cards, or two streams of the one there is, for the test that has them.
+fn ends(_alone: &MutexGuard<'static, ()>) -> Option<[End; 2]> {
     if !driver_available() {
         println!("SKIPPED: no CUDA driver on this host");
         return None;
@@ -158,7 +185,8 @@ const PATHS: [CommPath; 2] = [CommPath::Auto, CommPath::Host];
 /// first leaves it.
 #[test]
 fn a_stack_in_two_parts_is_the_whole_ones_bits() {
-    let Some(ends) = ends() else {
+    let cards = alone();
+    let Some(ends) = ends(&cards) else {
         return;
     };
     // As a Q4_K_M file has them, and one with Q8_0 outside its experts.
@@ -251,6 +279,7 @@ fn a_stack_in_two_parts([a, b]: &[End; 2], [first, second, third]: [Kind; 3]) {
                 a.k.stack_wired(&a.stream, &planes, Some(&x), &runs, &takes, rows, N)
             }
             .unwrap();
+            all_came([a, b], || wires.check());
             for (i, (got, want)) in got.iter().zip(&want).enumerate() {
                 assert!(
                     a.bits(got) == a.bits(want),
@@ -258,7 +287,6 @@ fn a_stack_in_two_parts([a, b]: &[End; 2], [first, second, third]: [Kind; 3]) {
                 );
             }
             assert!(same(a, &planes) == same(b, &taken), "the planes there");
-            wires.check().unwrap();
         }
     }
 }
@@ -342,7 +370,8 @@ fn all_of(end: &End, to: &Stepped, rows: usize) -> (Vec<Vec<u32>>, bool) {
 /// to those of one that has it, and leaves its first read there.
 #[test]
 fn a_step_between_two_cards_is_the_step_of_one() {
-    let Some([a, b]) = ends() else {
+    let cards = alone();
+    let Some([a, b]) = ends(&cards) else {
         return;
     };
     let mut rng = Xorshift64Star::new(72);
@@ -380,12 +409,12 @@ fn a_step_between_two_cards_is_the_step_of_one() {
                     step.on(end, Some(part), between)
                 })
                 .collect();
+            all_came([&a, &b], || swaps.check());
             for (card, (end, made)) in [&a, &b].into_iter().zip(&made).enumerate() {
                 let (got, whole) = all_of(end, made, rows);
                 assert!(got == want, "{path:?}, {rows} rows, card {card}'s part");
                 assert!(whole, "the planes of a read");
             }
-            swaps.check().unwrap();
 
             // The output comes from `b` whole, and the first read goes there.
             let output = wires.next(0, rows * N);
@@ -402,6 +431,7 @@ fn a_step_between_two_cards_is_the_step_of_one() {
             let mut taken = b.planes(rows, N);
             // SAFETY: the same, on the other card.
             unsafe { b.k.take_planes(&b.stream, read.take, &mut taken, rows, N) }.unwrap();
+            all_came([&a, &b], || wires.check());
             let (got, whole) = all_of(&a, &made, rows);
             assert!(got == want && whole, "{path:?}, {rows} rows, by message");
             let host = |end: &End, p: &Act22| p.download(&end.stream, rows * N).unwrap();
@@ -409,7 +439,6 @@ fn a_step_between_two_cards_is_the_step_of_one() {
                 host(&b, &taken) == host(&a, &made.planes[0]),
                 "the read there"
             );
-            wires.check().unwrap();
         }
     }
 }
@@ -459,7 +488,8 @@ impl Factor {
 /// by two that each make a part of the sum.
 #[test]
 fn a_product_with_its_step_is_one_after_the_other() {
-    let Some([a, b]) = ends() else {
+    let cards = alone();
+    let Some([a, b]) = ends(&cards) else {
         return;
     };
     let mut rng = Xorshift64Star::new(74);
@@ -542,6 +572,7 @@ fn a_product_with_its_step_is_one_after_the_other() {
                         })
                     })
                     .collect();
+                all_came([&a, &b], || swaps.check());
                 for (card, (end, made)) in [&a, &b].into_iter().zip(&made).enumerate() {
                     let (got, whole) = all_of(end, made, rows);
                     let which = format!("{rows} rows of {k}, way {way}, of two {two}");
@@ -550,7 +581,6 @@ fn a_product_with_its_step_is_one_after_the_other() {
                 }
             }
         }
-        swaps.check().unwrap();
     }
 }
 
@@ -603,7 +633,8 @@ impl Keys {
 /// one does that looks through all, and so does a row without the others.
 #[test]
 fn halves_of_the_positions_are_picked_from_as_all_of_them() {
-    let Some([a, b]) = ends() else {
+    let cards = alone();
+    let Some([a, b]) = ends(&cards) else {
         return;
     };
     let mut rng = Xorshift64Star::new(75);
@@ -699,11 +730,11 @@ fn halves_of_the_positions_are_picked_from_as_all_of_them() {
                     }),
                 )
             });
+            all_came([&a, &b], || swaps.check());
             for (card, (end, sel)) in [&a, &b].into_iter().zip(&halves).enumerate() {
                 let sel = Cuda::download(&end.stream, sel).unwrap();
                 assert!(sel == whole, "{which}: card {card}");
             }
-            swaps.check().unwrap();
             for (r, (row, picks)) in rows.iter().zip(whole.chunks(BUDGET)).enumerate() {
                 let alone = pick(0, core::slice::from_ref(row), r, None);
                 let alone = Cuda::download(&a.stream, &alone).unwrap();
@@ -728,7 +759,8 @@ fn halves_of_the_positions_are_picked_from_as_all_of_them() {
 
 #[test]
 fn a_norm_of_two_cards_parts_is_the_norm_of_their_sum() {
-    let Some([a, b]) = ends() else {
+    let cards = alone();
+    let Some([a, b]) = ends(&cards) else {
         return;
     };
     const LATENT: usize = 768;
@@ -768,13 +800,13 @@ fn a_norm_of_two_cards_parts_is_the_norm_of_their_sum() {
                     norm(end, part, Some(between))
                 })
                 .collect();
+            all_came([&a, &b], || swaps.check());
             let (want, planes) = norm(&a, &sum, None);
             let host = |end: &End, p: &Act22| p.download(&end.stream, rows * LATENT).unwrap();
             for (end, (got, got_planes)) in [&a, &b].into_iter().zip(&made) {
                 assert!(end.bits(got) == a.bits(&want), "{path:?}, {rows} rows");
                 assert!(host(end, got_planes) == host(&a, &planes));
             }
-            swaps.check().unwrap();
         }
     }
 }

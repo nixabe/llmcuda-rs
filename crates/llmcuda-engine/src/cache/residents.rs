@@ -163,27 +163,33 @@ pub(crate) struct Retention {
 }
 
 /// What a sequence takes of its device's memory, so that room for one more is
-/// made only where there can be enough.
+/// made only where there can be enough. Of several devices that have a part of
+/// it each may have another: the layers of one may attend more often.
 pub(crate) trait Footprint {
-    /// Bytes for each position it is made for.
-    fn per_position(&self) -> usize;
+    /// On how many devices it is.
+    fn devices(&self) -> usize {
+        1
+    }
 
-    /// Bytes besides, whatever its length.
-    fn besides(&self) -> usize;
+    /// Bytes of `device` for each position it is made for.
+    fn per_position(&self, device: usize) -> usize;
 
-    /// Bytes of one like it made for `positions`.
-    fn made_for(&self, positions: usize) -> usize {
-        self.besides() + self.per_position() * positions
+    /// Bytes of `device` besides, whatever its length.
+    fn besides(&self, device: usize) -> usize;
+
+    /// Bytes of `device` for one like it made for `positions`.
+    fn made_for(&self, device: usize, positions: usize) -> usize {
+        self.besides(device) + self.per_position(device) * positions
     }
 }
 
 /// No drafter.
 impl Footprint for () {
-    fn per_position(&self) -> usize {
+    fn per_position(&self, _: usize) -> usize {
         0
     }
 
-    fn besides(&self) -> usize {
+    fn besides(&self, _: usize) -> usize {
         0
     }
 }
@@ -543,6 +549,14 @@ pub(crate) fn log_resume(model: &str, id: RequestId, position: usize, prompt: us
 }
 
 impl<S: SequenceSave + Footprint, D: Footprint> Residents<S, D> {
+    /// Whether the device was planned for a new sequence made for `positions`
+    /// beside the `live` ones and those kept: each has a slot's share at most.
+    pub(crate) fn planned(&self, positions: usize, live: impl Iterator<Item = usize>) -> bool {
+        let share = self.retention.ceiling;
+        let kept = self.kept.iter().map(|resident| resident.state.max_seq());
+        live.chain(kept).chain([positions]).all(|own| own <= share)
+    }
+
     /// Free as many of the oldest residents as a new sequence made for
     /// `positions` needs to fit beside the `live` ones, given by the
     /// positions each is made for: in number and in bytes. Where all of them
@@ -551,39 +565,46 @@ impl<S: SequenceSave + Footprint, D: Footprint> Residents<S, D> {
     /// The device was planned for a width of sequences of a slot's share
     /// each, so among those one that ended leaves the room one that begins
     /// needs. A request longer than a share breaks that, while it runs and
-    /// for as long as it is kept: then `has` is asked whether the device has
-    /// so many bytes free as it stands, those the new sequence takes beyond
-    /// what the residents to go give back.
+    /// for as long as it is kept: then `has` is asked whether a device has so
+    /// many bytes free as it stands, those the new sequence takes of it, and
+    /// the `beside` that its request takes of each otherwise, beyond what the
+    /// residents to go give back there.
     pub(crate) fn make_room_for(
         &mut self,
         positions: usize,
+        beside: usize,
         live: impl ExactSizeIterator<Item = usize>,
-        mut has: impl FnMut(usize) -> bool,
+        mut has: impl FnMut(usize, usize) -> bool,
     ) -> Result<(), NoRoom> {
         let running = live.len();
-        let share = self.retention.ceiling;
-        let kept = self.kept.iter().map(|resident| resident.state.max_seq());
-        let planned = live.chain(kept).chain([positions]).all(|own| own <= share);
-        if planned || self.kept.is_empty() {
+        if self.planned(positions, live) || self.kept.is_empty() {
             self.make_room(running);
             return Ok(());
         }
-        let needs = {
-            let like = &self.kept[0];
-            let drafter = like.drafter.as_ref().map_or(0, Footprint::besides);
-            like.state.made_for(positions) + drafter
-        };
+        let like = &self.kept[0];
+        // What each device still has to have free.
+        let mut short = Vec::with_capacity(like.state.devices());
+        for device in 0..like.state.devices() {
+            let need = like
+                .made_for(device, positions)
+                .checked_add(beside)
+                .ok_or(NoRoom)?;
+            short.push(need);
+        }
         let mut oldest: Vec<&Resident<S, D>> = self.kept.iter().collect();
         oldest.sort_by_key(|resident| resident.retired);
         let least = (running + 1 + oldest.len()).saturating_sub(self.retention.width);
-        let mut back = 0;
         let mut enough = None;
         for go in 0..=oldest.len() {
-            if go >= least && (back >= needs || has(needs - back)) {
+            let mut each = short.iter().enumerate();
+            if go >= least && each.all(|(device, &bytes)| bytes == 0 || has(device, bytes)) {
                 enough = Some(go);
                 break;
             }
-            back += oldest.get(go).map_or(0, |resident| resident.bytes());
+            let Some(next) = oldest.get(go) else { break };
+            for (device, short) in short.iter_mut().enumerate() {
+                *short = short.saturating_sub(next.made_for(device, next.state.max_seq()));
+            }
         }
         for _ in 0..enough.ok_or(NoRoom)? {
             self.free_oldest();
@@ -593,10 +614,12 @@ impl<S: SequenceSave + Footprint, D: Footprint> Residents<S, D> {
 }
 
 impl<S: SequenceSave + Footprint, D: Footprint> Resident<S, D> {
-    /// What the device gets back when it goes.
-    fn bytes(&self) -> usize {
-        let drafter = self.drafter.as_ref().map_or(0, Footprint::besides);
-        self.state.made_for(self.state.max_seq()) + drafter
+    /// What one like it, made for `positions`, takes of `device`, and what the
+    /// device gets back when that goes.
+    fn made_for(&self, device: usize, positions: usize) -> usize {
+        let drafter = self.drafter.as_ref();
+        let drafter = drafter.map_or(0, |drafter| drafter.besides(device));
+        self.state.made_for(device, positions) + drafter
     }
 }
 

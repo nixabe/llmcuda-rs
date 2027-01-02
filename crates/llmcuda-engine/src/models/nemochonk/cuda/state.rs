@@ -367,14 +367,15 @@ impl NemoState {
     }
 }
 
+/// On its one device.
 impl Footprint for NemoState {
-    fn per_position(&self) -> usize {
+    fn per_position(&self, _: usize) -> usize {
         let draft = self.draft.as_ref().map(|d| &d.cache);
         let layers = self.layers.iter().chain(draft);
         layers.map(LayerState::position_bytes).sum()
     }
 
-    fn besides(&self) -> usize {
-        self.bytes() - self.per_position() * self.capacity
+    fn besides(&self, device: usize) -> usize {
+        self.bytes() - self.per_position(device) * self.capacity
     }
 }

@@ -11,6 +11,8 @@ pub(super) mod input;
 mod layers;
 pub(super) mod spec;
 
+pub use layers::{Takes, sequence_takes};
+
 /// Something the `nemochonk` forward could not do.
 #[derive(Debug)]
 pub struct NemoError(pub String);

@@ -18,6 +18,7 @@
 //! The tests take turns, because each loads the model, over several cards where
 //! one does not hold it. Needs the devices and the model; SKIPS without them,
 //! the images without the projector and the drafts without the block.
+mod crowded;
 #[allow(dead_code)]
 mod nemochonk_common;
 
@@ -31,6 +32,7 @@ use llmcuda_cache::CacheConfig;
 use llmcuda_cuda::Cuda;
 use llmcuda_engine::image::{ImagePlacement, SequenceImage};
 use llmcuda_engine::models::nemochonk::{self, Takes};
+use llmcuda_engine::serving::runtime::RuntimeError;
 use llmcuda_engine::{
     Devices, Engine, SamplingParams, ServingConfig, SnapshotArenaSize, Speculation, WorkerPlan,
 };
@@ -234,6 +236,18 @@ impl Served {
             }
         }
         panic!("{done} of {} requests completed", ids.len());
+    }
+
+    /// Why request `id`, the only one there is, was refused.
+    fn refused(&mut self, id: u64) -> RuntimeError {
+        for (_, step) in self.engine.step_devices().expect("the step runs") {
+            assert!(step.generated.is_empty() && step.completed.is_empty());
+            if let Some((refused, why)) = step.refused.into_iter().next() {
+                assert_eq!(refused, RequestId(id));
+                return why;
+            }
+        }
+        panic!("request {id} was not refused");
     }
 
     /// Fill every slot with short strangers, which leaves no kept sequence.
@@ -550,6 +564,39 @@ impl Tight {
         self.served.place((prompt, &[]), 6)
     }
 
+    /// A prompt of most of the context, while one card after another has next to
+    /// nothing free: with all that is kept in binary16 gone that card would
+    /// still be short of it, so it is refused and nothing goes, there or on a
+    /// card that has the room. No sequence has ended yet that could go first.
+    /// It is a long prompt and not a long answer, for which a request may have
+    /// no more than its slot's share.
+    fn refuse_what_does_not_fit(&mut self, slots: usize) {
+        const LITTLE: usize = 256 << 20;
+        let most = slots * self.share / 20 * 19;
+        let asked = prompt(7, most - 6);
+        for stream in self.others.streams.clone() {
+            let held = crowded::all_but(&stream, LITTLE);
+            let before = self.others.free();
+            let id = self.place(&asked);
+            let why = self.served.refused(id);
+            let after = self.others.free();
+            println!("{most} positions with {before:?} bytes free: {why}, {after:?} free");
+            let gone = after.iter().zip(&before).map(|(a, b)| a.abs_diff(*b));
+            assert!(
+                gone.max() < Some(64 << 20),
+                "{before:?} free, then {after:?}"
+            );
+            let no_room = matches!(why, RuntimeError::NoRoom { positions } if positions == most);
+            assert!(no_room, "{why}");
+            drop(held);
+        }
+        let given = self.given(&[]);
+        assert!(
+            given.iter().all(|given| given.abs() < 64 << 20),
+            "{given:?}"
+        );
+    }
+
     /// Of each card what the weights have given back, with sequences `made` for
     /// so many positions each on it; to some MiB.
     fn given(&self, made: &[usize]) -> Vec<i64> {
@@ -575,7 +622,9 @@ fn there() -> Option<(PathBuf, ModelConfig, Vec<usize>)> {
 /// after it a whole share each. Then one resumes that long sequence, and has
 /// all of its caches for the few positions the scheduler counts, beside another
 /// that is longer than its share. The cards have that room as long as nothing
-/// is kept in it that can be made again. Over two cards in either split.
+/// is kept in it that can be made again. Before all that a request comes that
+/// they would not have room for even then, which costs nothing of what is kept.
+/// Over two cards in either split.
 #[test]
 fn a_request_longer_than_its_share_finds_room_beside_others() {
     /// How much of the long prompt is asked for again: past its checkpoints at
@@ -592,6 +641,7 @@ fn a_request_longer_than_its_share_finds_room_beside_others() {
     };
     for &split in splits {
         let mut s = Tight::load(&path, &model, (&cards, split), (3, 3 * GIB / 2), None);
+        s.refuse_what_does_not_fit(3);
         let share = s.share;
         let more = |bytes| share + Tight::positions(&s.takes, bytes);
         let (long, longer) = (more(5 * GIB / 2), more(3 * GIB / 4));

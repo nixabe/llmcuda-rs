@@ -16,6 +16,7 @@
 //! (`muse_forward.rs` says how to make it); SKIPS without them.
 #![cfg(feature = "cuda")]
 
+mod crowded;
 #[path = "golden.rs"]
 mod golden;
 
@@ -28,6 +29,7 @@ use llmcuda_cache::CacheConfig;
 use llmcuda_cuda::{Cuda, device::driver_available};
 use llmcuda_engine::DeviceId;
 use llmcuda_engine::image::{ImagePlacement, SequenceImage};
+use llmcuda_engine::serving::runtime::RuntimeError;
 use llmcuda_engine::{Engine, SamplingParams, ServingConfig, SnapshotArenaSize};
 use llmcuda_gguf::GgufFile;
 use llmcuda_kernels::muse_vision::preprocess_image;
@@ -553,6 +555,9 @@ fn an_encoder_on_demand_finds_its_room() {
 /// context of 1,572,864 ask for 1,948,576 positions here, 4.7 GiB more than
 /// three shares. The matrices kept in binary16 are what makes way for that.
 ///
+/// Before that one comes that the card would not have room for with all of them
+/// gone either, and none goes for it.
+///
 /// First with no sequence kept, then over the long one once it has ended: a
 /// request that resumes it has all of its caches and holds few of the
 /// scheduler's blocks, so that another as long and a third may run beside it.
@@ -590,6 +595,30 @@ fn a_request_longer_than_its_share_finds_room_beside_others() {
     // Three shares' caches are 20.3 GiB, and 2 GiB is left beside them: with
     // nothing kept there would be 7 more.
     assert!(free < 26 << 30, "no matrix was kept");
+
+    // A prompt of most of the context, some 19 GiB, with so much taken that
+    // the 7 GiB of matrices would not be enough for it: it is refused, and they
+    // stay. No sequence has ended yet that could go first.
+    {
+        const LEFT: usize = 8 << 30;
+        const MOST: usize = CONTEXT as usize / 20 * 19;
+        let card = Cuda::new_stream(&Cuda::open(0).expect("device 0")).expect("a stream");
+        let others = crowded::all_but(&card, LEFT);
+        let (before, _) = memory();
+        let asked: Vec<i32> = (OUTPUT as usize..MOST).map(|i| token(7, i)).collect();
+        place(&mut engine, 10, &asked, OUTPUT);
+        let steps = engine.step_devices().expect("the step runs");
+        let mut refused = steps.iter().flat_map(|(_, step)| &step.refused);
+        let (id, why) = refused.next().expect("it is refused");
+        let (after, _) = memory();
+        println!("{why}; {:.2} GiB free, then {:.2}", gib(before), gib(after));
+        assert_eq!(*id, RequestId(10));
+        assert!(matches!(why, RuntimeError::NoRoom { positions } if *positions == MOST));
+        assert!(after.abs_diff(before) < 64 << 20, "matrices went for it");
+        drop(others);
+        Cuda::synchronize(&card).expect("it is given back");
+        assert!(memory().0.abs_diff(free) < 64 << 20);
+    }
 
     let long: Vec<i32> = (0..LONG).map(|i| token(1, i)).collect();
     let small = |seed: usize| -> Vec<i32> { (0..40).map(|i| token(seed, i)).collect() };

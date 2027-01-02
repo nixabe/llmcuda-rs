@@ -13,10 +13,9 @@ use super::super::images::{EncodedImages, MuseImages};
 use super::super::{MAX_BATCHED_DECODES, MuseModel, MusePass, MuseState, Tap};
 use super::load::MuseGlimmerRuntime;
 use super::sequence::Sequence;
-use crate::cache::residents::{NoRoom, log_resume};
+use crate::cache::residents::log_resume;
 use crate::cache::snapshots::SnapshotSlots;
 use crate::cache::{PrefixCache, Prompt};
-use crate::device::room::has_free;
 use crate::drafting::{DraftTally, Drafter, Kept};
 use crate::image::{ImagePlacement, SequenceImage, validate_placements};
 use crate::sampling::SamplingParams;
@@ -99,7 +98,10 @@ impl ModelRuntime for MuseGlimmerRuntime {
         // the images' rows here and for the caches below.
         let read = images.iter().filter(|image| image.is_read_from(resumed));
         let rows = read.map(|image| image.placement.tokens()).sum();
-        self.model.make_way_for_rows(&self.stream, rows)?;
+        let no_room = RuntimeError::NoRoom { positions: full };
+        if !self.model.make_way_for_rows(&self.stream, rows)? {
+            return Err(no_room);
+        }
         let encoded = match self.vision.as_mut() {
             Some(vision) => vision.encode(&self.stream, &images, resumed)?,
             None => None,
@@ -127,14 +129,14 @@ impl ModelRuntime for MuseGlimmerRuntime {
                 let live = self.sequences.values().map(|seq| seq.state.max_seq());
                 let growth = self.pass.growth(&self.model, max_seq);
                 // Those matrices are room too, and go before a kept sequence.
-                let kept = self.model.kept_bytes();
-                let has = |_, bytes: usize| {
-                    has_free::<Device>(&self.stream, (bytes + growth).saturating_sub(kept))
-                };
-                (self.residents.make_room_for(max_seq, live, has))
-                    .map_err(|NoRoom| RuntimeError::NoRoom { positions: full })?;
+                let has = |_, bytes| self.model.has_free(&self.stream, bytes + growth);
+                let room = self.residents.make_room_for(max_seq, live, has);
                 let drafter = self.dflash.as_ref();
-                (self.model).make_way(&self.stream, max_seq, growth, drafter)?;
+                if room.is_err()
+                    || !(self.model).make_way(&self.stream, max_seq, growth, drafter)?
+                {
+                    return Err(no_room);
+                }
                 // The one device allocation a request can cause, here at
                 // admission: its caches, its drafter's, and split workspace
                 // for a sequence deeper than any before it.

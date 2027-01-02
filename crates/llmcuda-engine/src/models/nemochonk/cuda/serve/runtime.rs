@@ -61,19 +61,27 @@ impl NemoRuntime {
     /// Weights kept in binary16 make way for one that the cards were not
     /// planned for. One that they were finds its room, without a question that
     /// would wait for the passes under way; unless another program has taken
-    /// that, and then they make way all the same.
-    fn new_sequence(&mut self, capacity: usize) -> Result<NemoSequence, RuntimeError> {
+    /// that, and then they make way all the same. A request for `positions`
+    /// that is refused costs none of them.
+    fn new_sequence(
+        &mut self,
+        capacity: usize,
+        positions: usize,
+    ) -> Result<NemoSequence, RuntimeError> {
         let (cache, drafted) = (self.cache, self.drafting.is_some());
         let live = self.sequences.values().map(|seq| seq.state.capacity());
-        if !self.residents.planned(capacity, live) {
-            self.cards.make_way(capacity, cache, drafted)?;
+        let planned = self.residents.planned(capacity, live);
+        if !planned && !self.cards.make_way(capacity, cache, drafted)? {
+            return Err(RuntimeError::NoRoom { positions });
         }
         let made = self.cards.sequence(capacity, cache, drafted);
         if made.is_ok() || self.cards.kept_bytes().iter().all(|&kept| kept == 0) {
             return Ok(made?);
         }
-        self.cards.make_way(capacity, cache, drafted)?;
-        Ok(self.cards.sequence(capacity, cache, drafted)?)
+        match self.cards.make_way(capacity, cache, drafted)? {
+            true => Ok(self.cards.sequence(capacity, cache, drafted)?),
+            false => Err(RuntimeError::NoRoom { positions }),
+        }
     }
 
     /// One token of a sequence that decodes by itself, after `token`, or
@@ -216,7 +224,7 @@ impl ModelRuntime for NemoRuntime {
                 let has = |card, bytes| self.cards.has_free(card, bytes);
                 (self.residents.make_room_for(capacity, live, has))
                     .map_err(|NoRoom| RuntimeError::NoRoom { positions: full })?;
-                let state = self.new_sequence(capacity)?;
+                let state = self.new_sequence(capacity, full)?;
                 (state, self.residents.no_checkpoints())
             }
         };

@@ -3553,9 +3553,10 @@ card is asked for a request's caches, its images' rows or a larger workspace,
 they are dropped from the last until that much is free with 1 GiB beside it,
 they count as free where kept conversations are weighed against a new one, and
 what is dropped is turned into binary16 for each product again until the server
-next starts. An encoder on demand gets the card as it was planned, nothing
-kept, and so does a server whose pieces are under 512 rows, which never reach
-the library.
+next starts. So the card is asked first whether all of them would be enough: a
+request that it has no room for even then is refused, and costs none. An
+encoder on demand gets the card as it was planned, nothing kept, and so does a
+server whose pieces are under 512 rows, which never reach the library.
 
 Served so, `-c 32768 -s 1` with the drafter, against the server from before
 this and before an unread piece stopped early: three alternating pairs of
@@ -4282,17 +4283,20 @@ a request may be longer than its share, those beside it get a whole share each,
 and one that resumes a longer sequence has all of that one's caches. So the
 matrices make way. Before the cards are asked for more than was planned, a card
 that is short drops its matrices from the last, 1 GiB at a time, until it has
-what is asked and 1 GiB beside it; where kept conversations are weighed against
-a new one, each card for its own layers' part of them, the matrices count as
-free. Every card comes to the end of its work before the first matrix goes, for
-two that divide the layers read theirs in passes that wait for each other. What
-was dropped is turned into binary16 for each product again, to the same bits.
-While every sequence that runs, every one that is kept and the new one have a
-share each at most, none of this is asked: their room was set aside, and the
-question would wait for the passes under way. One that is longer, running or
-kept, has it asked for each that comes after it, of whatever length. A server
-whose pieces are under 512 rows keeps none, for they never reach the library.
-An encoder on demand changes nothing here, for it works in a pass's scratch.
+what is asked and 1 GiB beside it. Before the first goes every card is asked
+whether it will have its part with all of them gone, and if one will not the
+request is refused and none goes from any. Where kept conversations are weighed
+against a new one, each card for its own layers' part of them, the matrices
+count as free. Every card comes to the end of its work before the first matrix
+goes, for two that divide the layers read theirs in passes that wait for each
+other. What was dropped is turned into binary16 for each product again, to the
+same bits. While every sequence that runs, every one that is kept and the new
+one have a share each at most, none of this is asked: their room was set aside,
+and the question would wait for the passes under way. One that is longer,
+running or kept, has it asked for each that comes after it, of whatever length.
+A server whose pieces are under 512 rows keeps none, for they never reach the
+library. An encoder on demand changes nothing here, for it works in a pass's
+scratch.
 
 A decode step has the opposite trouble. It was 1,078 launches, most of them
 a layer's projections: matrices that read the same row, each too small to

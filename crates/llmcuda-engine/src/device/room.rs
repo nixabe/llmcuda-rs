@@ -6,6 +6,14 @@ use llmcuda_backend::Backend;
 /// that memory in pieces counts as well.
 const PIECE: usize = 64 << 20;
 
+/// What the allocator may take for a sequence beside the bytes that are counted
+/// for it, for it deals out whole pages: some 4 MB were seen. Who gives up
+/// something for a sequence asks for so much more first, and not only to find
+/// that the last page is not there.
+// Asked for by what is kept of a model's weights, on CUDA alone.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) const ROUNDING: usize = 64 << 20;
+
 /// Whether `B` would give out `bytes` more as it stands.
 ///
 /// The allocator is asked and not the driver's count of what is free: it

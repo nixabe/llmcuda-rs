@@ -13,6 +13,7 @@
 //! With the MTP block's file there too, it drafts the same. Needs two cards
 //! and the model; SKIPS without, the drafts without the block. The tests take
 //! turns.
+mod crowded;
 #[allow(dead_code)]
 mod nemochonk_common;
 
@@ -512,6 +513,42 @@ fn takes_what_is_planned(cards: &NemoCards, file: &GgufFile, split: SplitMode) {
     println!("{split:?}: {takes:?}, and on one card {alone:?}");
 }
 
+/// What is kept goes for a sequence that the cards have room for then, and not
+/// for one that they have not: with either card some MiB short of its part, all
+/// that both keep stays, and with some MiB more the sequence can be made, for
+/// which only that card gave up its own.
+fn they_go_for_what_fits(cards: &mut NemoCards, streams: &[Arc<CudaStream>; 2]) {
+    /// What a sequence takes beside its bytes, and how near to that is asked.
+    const ROUNDING: usize = 64 << 20;
+    const NEAR: usize = 16 << 20;
+    let (cache, kept) = (KvCacheType::F16, cards.kept_bytes());
+    // More than a card keeps, so that what it keeps is not enough alone.
+    let each = cards.sequence_bytes(1 << 20, cache, false)[0] >> 20;
+    let capacity = (kept[0].max(kept[1]) + (1 << 30)) / each;
+    let wanted = cards.sequence_bytes(capacity, cache, false);
+    for card in [0, 1] {
+        let stream = Cuda::new_stream(Cuda::stream_device(&streams[card])).unwrap();
+        for (enough, more) in [(false, ROUNDING - NEAR), (true, ROUNDING + NEAR)] {
+            let others = crowded::all_but(&stream, wanted[card] + more - kept[card]);
+            let made_way = cards.make_way(capacity, cache, false).unwrap();
+            assert_eq!(made_way, enough, "card {card}, {more} bytes beside");
+            let mut left = kept.clone();
+            if enough {
+                let made = cards.sequence(capacity, cache, false);
+                made.expect("the cards said that they have room");
+                left[card] = 0;
+            }
+            assert_eq!(cards.kept_bytes(), left, "card {card}, enough {enough}");
+            drop(others);
+        }
+        Cuda::synchronize(&stream).unwrap();
+        cards.synchronize().unwrap();
+        cards.keep_halves(&[usize::MAX; 2]).unwrap();
+        assert_eq!(cards.kept_bytes(), kept, "kept again");
+    }
+    println!("{wanted:?} bytes of a sequence: {kept:?} go only if they are enough");
+}
+
 /// Matrices that are kept in binary16 make way while the passes that read them
 /// are still under way on both cards, which wait for each other: some of one
 /// card's, some of the other's, and then all. What a prompt goes on with is the
@@ -572,6 +609,7 @@ fn matrices_that_make_way_change_no_bit() {
         let all = cards.keep_halves(&[usize::MAX; 2]).unwrap();
         assert!(all.iter().all(|&kept| kept > 2 * SOME), "{all:?} kept");
         assert_eq!(cards.kept_bytes(), all);
+        they_go_for_what_fits(&mut cards, &streams);
         for bytes in [[0, 0], [1, 0], [0, SOME], [SOME, 1], [usize::MAX; 2]] {
             let (before, had) = (cards.kept_bytes(), [0, 1].map(free));
             let (got, gone) = read(&mut cards, bytes);

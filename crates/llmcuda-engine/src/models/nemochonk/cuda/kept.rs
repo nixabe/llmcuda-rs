@@ -12,7 +12,8 @@
 //! caches of a whole share each, and one that resumes a longer sequence has
 //! that one's. So before the cards are asked for more than was planned the
 //! matrices make way for it ([`NemoCards::make_way`]), on each card as many as
-//! that one is short of.
+//! that one is short of. They are not had back before the server starts again,
+//! so none goes for a request that would be refused all the same.
 
 use std::sync::Arc;
 
@@ -29,7 +30,7 @@ use super::sums::half_of;
 use super::weights::{Matrix, by_library, to_half};
 use super::{Res, err};
 use crate::device::cuda::library::MIN_ROWS;
-use crate::device::room::has_free;
+use crate::device::room::{ROUNDING, has_free};
 
 /// Whether an attention's matrices go through the library in the widest pass,
 /// of `width` rows. Two cards that each have a `half` of every layer both have
@@ -211,38 +212,54 @@ impl NemoCards {
             .collect()
     }
 
-    /// Whether card `card` would give out `bytes` more as it stands, or with
-    /// the matrices gone that it keeps: no sequence goes for one of those.
+    /// Whether card `card` would give out `bytes` more for a sequence as it
+    /// stands, or with the matrices gone that it keeps: no sequence goes for
+    /// one of those.
     pub(super) fn has_free(&self, card: usize, bytes: usize) -> bool {
         let card = &self.cards[card];
+        let bytes = bytes.saturating_add(ROUNDING);
         let bytes = bytes.saturating_sub(card.model.kept_bytes());
         has_free::<Cuda>(&card.stream, bytes)
     }
 
     /// Have the matrices that are kept make way for a sequence of up to
     /// `capacity` positions ([`Self::sequence`]): dropped until each card has
-    /// its part of that, and [`BESIDE`], or none left to drop.
-    pub(super) fn make_way(
-        &mut self,
-        capacity: usize,
-        cache: KvCacheType,
-        drafted: bool,
-    ) -> Res<()> {
+    /// its part of that and 1 GiB beside it, or none left to drop.
+    ///
+    /// `false` if a card, whichever, would not have its part with all of them
+    /// gone either. None has gone then, from any.
+    pub fn make_way(&mut self, capacity: usize, cache: KvCacheType, drafted: bool) -> Res<bool> {
+        if self.kept_bytes().iter().all(|&kept| kept == 0) {
+            // Nothing is lost by trying.
+            return Ok(true);
+        }
         let wanted = self.sequence_bytes(capacity, cache, drafted);
+        let short = |cards: &Self| -> Res<Vec<bool>> {
+            let cards = cards.cards.iter().zip(&wanted);
+            cards
+                .map(|(card, &bytes)| Ok(!card.has_room(bytes)?))
+                .collect()
+        };
+        let mut are_short = short(self)?;
+        if !are_short.contains(&true) {
+            return Ok(true);
+        }
+        let mut each = wanted.iter().enumerate();
+        if !each.all(|(card, &bytes)| self.has_free(card, bytes)) {
+            return Ok(false);
+        }
         let mut gone = vec![0; self.cards.len()];
         loop {
-            let cards = self.cards.iter().zip(&wanted);
-            let short = cards.map(|(card, &bytes)| {
-                let short = card.model.kept_bytes() > 0 && !card.has_room(bytes)?;
-                Ok(if short { AT_A_TIME } else { 0 })
-            });
-            let short = short.collect::<Res<Vec<_>>>()?;
-            if short.iter().all(|&bytes| bytes == 0) {
+            let cards = are_short.iter().zip(self.kept_bytes());
+            let some = cards.map(|(&short, kept)| if short { AT_A_TIME.min(kept) } else { 0 });
+            let some: Vec<usize> = some.collect();
+            if some.iter().all(|&bytes| bytes == 0) {
                 break;
             }
-            for (gone, more) in gone.iter_mut().zip(self.drop_halves(&short)?) {
+            for (gone, more) in gone.iter_mut().zip(self.drop_halves(&some)?) {
                 *gone += more;
             }
+            are_short = short(self)?;
         }
         if gone.iter().any(|&bytes| bytes > 0) {
             let mib = |bytes: Vec<usize>| -> String {
@@ -256,7 +273,7 @@ impl NemoCards {
                 mib(self.kept_bytes()),
             );
         }
-        Ok(())
+        Ok(true)
     }
 }
 

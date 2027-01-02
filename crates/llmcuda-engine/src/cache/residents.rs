@@ -566,11 +566,13 @@ impl<S: SequenceSave + Footprint, D: Footprint> Residents<S, D> {
     /// each, so among those one that ended leaves the room one that begins
     /// needs. A request longer than a share breaks that, while it runs and
     /// for as long as it is kept: then `has` is asked whether a device has so
-    /// many bytes free as it stands, those the new sequence takes of it beyond
-    /// what the residents to go give back there.
+    /// many bytes free as it stands, those the new sequence takes of it, and
+    /// the `beside` that its request takes of each otherwise, beyond what the
+    /// residents to go give back there.
     pub(crate) fn make_room_for(
         &mut self,
         positions: usize,
+        beside: usize,
         live: impl ExactSizeIterator<Item = usize>,
         mut has: impl FnMut(usize, usize) -> bool,
     ) -> Result<(), NoRoom> {
@@ -580,7 +582,7 @@ impl<S: SequenceSave + Footprint, D: Footprint> Residents<S, D> {
             return Ok(());
         }
         let like = &self.kept[0];
-        let needs = |device| like.made_for(device, positions);
+        let needs = |device| like.made_for(device, positions) + beside;
         // What each device still has to have free.
         let mut short: Vec<usize> = (0..like.state.devices()).map(needs).collect();
         let mut oldest: Vec<&Resident<S, D>> = self.kept.iter().collect();

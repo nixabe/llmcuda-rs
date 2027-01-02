@@ -14,7 +14,8 @@
 //! matrices make way for it ([`MuseModel::make_way`]), and it is refused
 //! nothing that it would have had without them, but for the allocator's
 //! [`ROUNDING`]. They are not had back before the server starts again, so none
-//! goes for a request that would be refused all the same.
+//! goes for a request that would be refused all the same: what its images take
+//! and what its caches take is asked about together, before the first goes.
 
 use std::sync::Arc;
 
@@ -143,31 +144,26 @@ impl MuseModel {
         has_free::<Cuda>(stream, bytes.saturating_sub(self.kept_bytes()))
     }
 
-    /// Have the matrices that are kept make way for a sequence of up to
-    /// `max_seq` positions with its context of the `drafter`, and for
-    /// `growth` bytes of the pass's. `false` if the card would not have that
-    /// with all of them gone either, and then none has.
+    /// Have the matrices that are kept make way for all that one request takes
+    /// of the card: a sequence of up to `max_seq` positions with its context
+    /// of the `drafter`, unless it goes on with one that is there, and the
+    /// bytes `beside` it. They go until there is that much, and [`BESIDE`], or
+    /// none is left. `false` if the card would not have it with all of them
+    /// gone either, and then none has.
+    ///
+    /// Asked in parts, the first could cost matrices and the next be refused.
     pub(crate) fn make_way(
         &mut self,
         stream: &Arc<CudaStream>,
-        max_seq: usize,
-        growth: usize,
+        max_seq: Option<usize>,
+        beside: usize,
         drafter: Option<&MuseDflash2>,
     ) -> Res<bool> {
-        self.make_way_of(stream, self.sequence_bytes(max_seq, drafter) + growth)
-    }
-
-    /// As [`Self::make_way`], for `rows` rows of images.
-    pub(crate) fn make_way_for_rows(&mut self, stream: &Arc<CudaStream>, rows: usize) -> Res<bool> {
-        match rows {
-            0 => Ok(true),
-            rows => self.make_way_of(stream, self.row_bytes(rows)),
+        let sequence = max_seq.map_or(0, |max_seq| self.sequence_bytes(max_seq, drafter));
+        let bytes = sequence + beside;
+        if bytes == 0 {
+            return Ok(true);
         }
-    }
-
-    /// Drop matrices until the card has `bytes`, and [`BESIDE`], or there is
-    /// none left to drop. None, and `false`, if that would not do.
-    fn make_way_of(&mut self, stream: &Arc<CudaStream>, bytes: usize) -> Res<bool> {
         let wanted = bytes.saturating_add(BESIDE);
         let counted = || -> Res<bool> {
             let memory = Cuda::memory_info(Cuda::stream_device(stream)).map_err(err)?;
@@ -201,7 +197,7 @@ impl MuseModel {
 
     /// Of `rows` rows of images, binary16: no more than the positions of the
     /// sequence they are in.
-    fn row_bytes(&self, rows: usize) -> usize {
+    pub(crate) fn row_bytes(&self, rows: usize) -> usize {
         size_of::<u16>() * self.hidden * rows
     }
 }

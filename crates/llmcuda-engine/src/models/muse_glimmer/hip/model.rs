@@ -216,24 +216,21 @@ impl MuseModel {
         has_free::<Hip>(stream, bytes)
     }
 
-    /// Nothing is kept that would have to make way for a sequence.
+    /// Nothing is kept that would have to make way for a request.
     pub(crate) fn make_way(
         &mut self,
         _stream: &Arc<HipStream>,
-        _max_seq: usize,
-        _growth: usize,
+        _max_seq: Option<usize>,
+        _beside: usize,
         _drafter: Option<&MuseDflash2>,
     ) -> Res<bool> {
         Ok(true)
     }
 
-    /// Nor for the rows of images, which are in host memory here.
-    pub(crate) fn make_way_for_rows(
-        &mut self,
-        _stream: &Arc<HipStream>,
-        _rows: usize,
-    ) -> Res<bool> {
-        Ok(true)
+    /// What rows of images take of the card: nothing, for they are in host
+    /// memory here.
+    pub(crate) fn row_bytes(&self, _rows: usize) -> usize {
+        0
     }
 
     /// The CUDA forward's bench and tests ask for it by room. Nothing is kept

@@ -474,7 +474,7 @@ where
     Counter<CARDS>: Footprint,
 {
     let mut asked = Vec::new();
-    let made = store.make_room_for(positions, live.iter().copied(), |card, bytes| {
+    let made = store.make_room_for(positions, 0, live.iter().copied(), |card, bytes| {
         asked.push((card, bytes));
         bytes <= free[card]
     });
@@ -583,9 +583,31 @@ fn a_drafter_context_counts_on_both_sides() {
     let drafter = Some(Arc::new(()));
     store.keep(0, state, vec![1; 45], Vec::new(), Vec::new(), drafter);
     let mut asked = Vec::new();
-    let made = store.make_room_for(150, [100].into_iter(), |_, bytes| {
+    let made = store.make_room_for(150, 0, [100].into_iter(), |_, bytes| {
         asked.push(bytes);
         true
     });
     assert_eq!((made, asked), (Ok(()), vec![500]));
+}
+
+/// A request's images are on the device beside its sequence, and none that
+/// ended goes where there is room for the one and not for both.
+#[test]
+fn what_a_request_takes_beside_its_sequence_is_asked_for_with_it() {
+    let ask = |made: &[usize], positions, beside, free| {
+        let (mut store, mut asked) = (ended(2, made), Vec::new());
+        let made = store.make_room_for(positions, beside, [100].into_iter(), |_, bytes| {
+            asked.push(bytes);
+            bytes <= free
+        });
+        (made, store.kept.len(), asked)
+    };
+    // Two and a half shares, of which the ended one gives back 1,100.
+    assert_eq!(ask(&[100], 250, 0, 1500), (Ok(()), 0, vec![1500]));
+    assert_eq!(ask(&[100], 250, 1, 1500), (Err(NoRoom), 1, vec![1501]));
+    assert_eq!(ask(&[100], 250, 1, 1501), (Ok(()), 0, vec![1501]));
+    // The ended one gives back 500 more than the sequence takes, and what is
+    // beside it may have those as well: no more than that is asked for.
+    assert_eq!(ask(&[200], 150, 500, 0), (Ok(()), 0, vec![]));
+    assert_eq!(ask(&[200], 150, 600, 99), (Err(NoRoom), 1, vec![100]));
 }

@@ -3553,8 +3553,9 @@ card is asked for a request's caches, its images' rows or a larger workspace,
 they are dropped from the last until that much is free with 1 GiB beside it,
 they count as free where kept conversations are weighed against a new one, and
 what is dropped is turned into binary16 for each product again until the server
-next starts. So the card is asked first whether all of them would be enough: a
-request that it has no room for even then is refused, and costs none. An
+next starts. So the card is asked first whether all of them would be enough,
+for the images' rows and the caches together and not for one after the other:
+a request that it has no room for even then is refused, and costs none. An
 encoder on demand gets the card as it was planned, nothing kept, and so does a
 server whose pieces are under 512 rows, which never reach the library.
 

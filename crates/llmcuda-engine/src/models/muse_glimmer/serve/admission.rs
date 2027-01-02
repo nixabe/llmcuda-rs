@@ -46,6 +46,32 @@ fn prefill_piece(
     }
 }
 
+impl MuseGlimmerRuntime {
+    /// Have room on the card for all that a request takes of it: `rows` rows
+    /// of its images, and the caches of a sequence of up to `new` positions
+    /// unless it goes on with a kept one. Whether there is.
+    ///
+    /// The caches, the drafter's among them, take the place of the oldest kept
+    /// sequences. Matrices that are kept in what nobody had asked for are room
+    /// too, and go before one of those. None of them goes if there is no room
+    /// for all of it, but for the sequence whose slot a request of no more than
+    /// a share takes: the card was planned for that, and is not asked.
+    fn make_way(&mut self, new: Option<usize>, rows: usize) -> Result<bool, RuntimeError> {
+        let mut beside = self.model.row_bytes(rows);
+        if let Some(max_seq) = new {
+            beside += self.pass.growth(&self.model, max_seq);
+            let live = self.sequences.values().map(|seq| seq.state.max_seq());
+            let has = |_, bytes| self.model.has_free(&self.stream, bytes);
+            let room = self.residents.make_room_for(max_seq, beside, live, has);
+            if room.is_err() {
+                return Ok(false);
+            }
+        }
+        let drafter = self.dflash.as_ref();
+        Ok((self.model).make_way(&self.stream, new, beside, drafter)?)
+    }
+}
+
 impl ModelRuntime for MuseGlimmerRuntime {
     fn refuse(&self, what: &str) -> RuntimeError {
         RuntimeError::Model(
@@ -89,19 +115,21 @@ impl ModelRuntime for MuseGlimmerRuntime {
             },
             full,
         );
-        // The images the prefill has still to read, encoded before any
-        // cache is taken or made: an encoder on demand needs the room, and
-        // a refusal here has nothing to undo. Their buffer is the one
-        // device allocation they make.
         let resumed = resume.map_or(0, |found| found.position);
-        // Matrices that are kept in what nobody had asked for make way, for
-        // the images' rows here and for the caches below.
+        // A kept sequence is made for a slot's whole share, so that a later,
+        // longer request can take it over.
+        let max_seq = self.residents.capacity(full);
+        // The rows of the images and the caches of a new sequence are asked
+        // for at once, and before either is made: what has gone for the one
+        // would have gone for nothing if there were no room for the other.
         let read = images.iter().filter(|image| image.is_read_from(resumed));
         let rows = read.map(|image| image.placement.tokens()).sum();
-        let no_room = RuntimeError::NoRoom { positions: full };
-        if !self.model.make_way_for_rows(&self.stream, rows)? {
-            return Err(no_room);
+        if !self.make_way(resume.is_none().then_some(max_seq), rows)? {
+            return Err(RuntimeError::NoRoom { positions: full });
         }
+        // The images the prefill has still to read, encoded before any cache
+        // is taken or made: an encoder on demand needs the room. Their buffer
+        // is the one device allocation they make.
         let encoded = match self.vision.as_mut() {
             Some(vision) => vision.encode(&self.stream, &images, resumed)?,
             None => None,
@@ -121,22 +149,6 @@ impl ModelRuntime for MuseGlimmerRuntime {
                 (resident.state, resident.checkpoints, resident.drafter)
             }
             None => {
-                // A new sequence's caches, its drafter's among them, take
-                // the place of the oldest kept.
-                // A kept sequence is made for a slot's whole share, so that
-                // a later, longer request can take it over.
-                let max_seq = self.residents.capacity(full);
-                let live = self.sequences.values().map(|seq| seq.state.max_seq());
-                let growth = self.pass.growth(&self.model, max_seq);
-                // Those matrices are room too, and go before a kept sequence.
-                let has = |_, bytes| self.model.has_free(&self.stream, bytes + growth);
-                let room = self.residents.make_room_for(max_seq, live, has);
-                let drafter = self.dflash.as_ref();
-                if room.is_err()
-                    || !(self.model).make_way(&self.stream, max_seq, growth, drafter)?
-                {
-                    return Err(no_room);
-                }
                 // The one device allocation a request can cause, here at
                 // admission: its caches, its drafter's, and split workspace
                 // for a sequence deeper than any before it.

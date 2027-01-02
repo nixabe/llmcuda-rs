@@ -59,7 +59,10 @@ impl MuseGlimmerRuntime {
     fn make_way(&mut self, new: Option<usize>, rows: usize) -> Result<bool, RuntimeError> {
         let mut beside = self.model.row_bytes(rows);
         if let Some(max_seq) = new {
-            beside += self.pass.growth(&self.model, max_seq);
+            let Some(sum) = beside.checked_add(self.pass.growth(&self.model, max_seq)) else {
+                return Ok(false);
+            };
+            beside = sum;
             let live = self.sequences.values().map(|seq| seq.state.max_seq());
             let has = |_, bytes| self.model.has_free(&self.stream, bytes);
             let room = self.residents.make_room_for(max_seq, beside, live, has);

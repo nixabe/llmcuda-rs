@@ -160,11 +160,15 @@ impl MuseModel {
         drafter: Option<&MuseDflash2>,
     ) -> Res<bool> {
         let sequence = max_seq.map_or(0, |max_seq| self.sequence_bytes(max_seq, drafter));
-        let bytes = sequence + beside;
+        let Some(bytes) = sequence.checked_add(beside) else {
+            return Ok(false);
+        };
         if bytes == 0 {
             return Ok(true);
         }
-        let wanted = bytes.saturating_add(BESIDE);
+        let Some(wanted) = bytes.checked_add(BESIDE) else {
+            return Ok(false);
+        };
         let counted = || -> Res<bool> {
             let memory = Cuda::memory_info(Cuda::stream_device(stream)).map_err(err)?;
             Ok(memory.free as usize >= wanted)

@@ -610,4 +610,13 @@ fn what_a_request_takes_beside_its_sequence_is_asked_for_with_it() {
     // beside it may have those as well: no more than that is asked for.
     assert_eq!(ask(&[200], 150, 500, 0), (Ok(()), 0, vec![]));
     assert_eq!(ask(&[200], 150, 600, 99), (Err(NoRoom), 1, vec![100]));
+    // A sum that overflows usize is refused without asking or evicting.
+    assert_eq!(
+        ask(&[100], 250, usize::MAX - 2599, usize::MAX),
+        (Err(NoRoom), 1, vec![])
+    );
+    assert_eq!(
+        ask(&[100], 250, usize::MAX - 2600, usize::MAX),
+        (Ok(()), 0, vec![usize::MAX - 1100])
+    );
 }

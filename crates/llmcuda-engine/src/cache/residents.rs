@@ -582,9 +582,15 @@ impl<S: SequenceSave + Footprint, D: Footprint> Residents<S, D> {
             return Ok(());
         }
         let like = &self.kept[0];
-        let needs = |device| like.made_for(device, positions) + beside;
         // What each device still has to have free.
-        let mut short: Vec<usize> = (0..like.state.devices()).map(needs).collect();
+        let mut short = Vec::with_capacity(like.state.devices());
+        for device in 0..like.state.devices() {
+            let need = like
+                .made_for(device, positions)
+                .checked_add(beside)
+                .ok_or(NoRoom)?;
+            short.push(need);
+        }
         let mut oldest: Vec<&Resident<S, D>> = self.kept.iter().collect();
         oldest.sort_by_key(|resident| resident.retired);
         let least = (running + 1 + oldest.len()).saturating_sub(self.retention.width);
